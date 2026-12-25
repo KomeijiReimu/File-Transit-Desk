@@ -117,7 +117,8 @@ jobs:
       - name: Verify idle shutdown, interrupted transfers and recovery on the native network stack
         working-directory: backend
         run: |
-          go test -count=1 -v ./internal/host -run '^Test(DrainIdleConnections|DrainSlowRange|StopNowUpgradesStalledUpload|DeskApplyRotatesVisitor|DeskPause|VisitorLiveResources|VisitorLiveDuringUpload|HostRunningResourceRebind|LocalAdminAccountService)$'
+          go test -count=1 -v ./internal/server -run '^TestDownloadResponse(Ownership|CleanupLifecycle|Empty|Disconnect)$'
+          go test -count=1 -v ./internal/host -run '^Test(DrainKeepaliveDeadlineReset|DrainIdleConnections|DrainSlowRange|StopNowUpgradesStalledUpload|DeskApplyRotatesVisitor|DeskPause|VisitorLiveResources|VisitorLiveDuringUpload|HostRunningResourceRebind|LocalAdminAccountService)$'
           go test -count=1 -v ./cmd/desktop -run '^Test(ControlSetupAndInbox|RevealOnlySavedDirectories|Storage)'
       - name: Sign Windows executable and verify timestamp
         id: authenticode

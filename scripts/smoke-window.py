@@ -40,11 +40,12 @@ user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
 user.SendMessageTimeoutW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, C.c_void_p]
 user.SetThreadDpiAwarenessContext.argtypes = [C.c_void_p]
 user.SetThreadDpiAwarenessContext.restype = C.c_void_p
-for fn in (user.GetDpiForWindow, user.IsIconic, user.IsWindowVisible, user.IsWindow):
+for fn in (user.GetDpiForWindow, user.IsIconic, user.IsZoomed, user.IsWindowVisible, user.IsWindow):
     fn.argtypes = [W.HWND]
 
 WM_CLOSE = 0x10
 WM_SYSCOMMAND, SC_MINIMIZE = 0x112, 0xF020
+SC_MAXIMIZE, SC_RESTORE = 0xF030, 0xF120
 TRAY_CLICK = (0x8001, 1, 0x202)  # windows_tray_windows.go: icon 1, WM_LBUTTONUP
 
 
@@ -202,12 +203,30 @@ MEASURE = r'''async button => {
 }'''
 
 
+def start_button(page):
+    sharing = page.get_by_role('region', name='局域网共享', exact=True)
+    return sharing.get_by_role('button', name='开启共享', exact=True)
+
+
+def probe_start_button(button):
+    # Playwright checks enabled, stable and receiving pointer events without dispatching
+    # a click. Also confirm the actual button center hits this control or its icon.
+    button.click(trial=True, timeout=5000)
+    require(button.evaluate('''button => {
+        const r = button.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return document.visibilityState === 'visible' && button.contains(hit) &&
+               !button.matches(':disabled, [aria-disabled="true"]') &&
+               !document.querySelector('dialog[open], [role=alert], [data-testid=host-address]');
+    }''', timeout=5000), 'Start sharing button is not actionable in the visible WebView2.')
+
+
 def capture(page, session, output, label, expected=None):
     from PIL import Image, ImageDraw, ImageStat
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
     print(f'Checking WebView2: {label}', flush=True)
-    button = page.get_by_role('button', name='开启共享', exact=True)
+    button = start_button(page)
     try:
         button.wait_for(state='visible', timeout=15000)
     except PlaywrightTimeout:
@@ -241,8 +260,7 @@ def capture(page, session, output, label, expected=None):
     for name in ('设置', '添加共享内容', '传输', '退出程序'):
         require(page.get_by_role('button', name=name, exact=True).is_visible(), 'Missing home screen action.')
     require(page.get_by_role('group', name='外观', exact=True).is_visible(), 'Missing appearance controls.')
-    # Trial checks visibility, enabled state and hit testing, but MUST NOT start sharing.
-    button.click(trial=True, timeout=5000)
+    probe_start_button(button)
     page.evaluate('window.scrollTo(0, 0)')
     return {**metrics, 'pixels': image.size}
 
@@ -415,19 +433,33 @@ def exercise(proc, launch, profile, output, playwright):
         record(label, dimensions)
 
     check('launch')
+    original = evidence['webview2']['launch']['framePixels']
+    if render:
+        require(not user.IsZoomed(main), 'Expected a normal window before maximize.')
+        for command, zoomed, label in ((SC_MAXIMIZE, True, 'native-maximized'),
+                                       (SC_RESTORE, False, 'native-unmaximized')):
+            post(proc, main, WM_SYSCOMMAND, command)
+            wait_for(proc, lambda: state('visible') and bool(user.IsZoomed(main)) == zoomed, label)
+            check(label)  # Recheck the HWND pair, actual client extent, rendered page and hit target.
+            require(bool(user.IsZoomed(main)) == zoomed, 'Native maximize state did not persist.')
+        restored_size = evidence['webview2']['native-unmaximized']['framePixels']
+        require(all(abs(a - b) <= 2 for a, b in zip(original, restored_size)),
+                'Restoring from maximized did not recover the original frame size.')
+
     post(proc, main, WM_SYSCOMMAND, SC_MINIMIZE)
     wait_for(proc, lambda: state('minimized'), 'minimize')
     # Every real tray callback dispatches reopen on its own goroutine.
     for _ in range(20):
         post(proc, tray, *TRAY_CLICK)
     check('tray-burst')
-    # Measure detection of a restored, responsive HWND, not WebView2's first rendered
-    # frame. Keep full ownership, duplicate, surface and page checks outside the timer.
+    # Both timings start at the same tray click. Check the HWND first; the test build
+    # also probes the real page before any screenshot, listener enumeration or disk I/O.
     def restored():
         require(owned(proc, main), 'Control HWND lost during warm restore.')
         return user.IsWindowVisible(main) and not user.IsIconic(main)
 
-    samples = []
+    samples, actionable = [], []
+    button = start_button(page) if render else None
     target = 300
     for index in range(5):
         time.sleep(1.2)
@@ -438,14 +470,24 @@ def exercise(proc, launch, profile, output, playwright):
         wait_for(proc, restored, 'warm HWND restore', interval=0.005)
         require(user.SendMessageTimeoutW(main, 0, 0, 0, 2, 3000, None) and restored(),
                 'Restored control HWND is unresponsive or no longer visible.')
-        samples.append(round((time.perf_counter_ns() - started) / 1_000_000, 3))
+        hwnd_ready = time.perf_counter_ns()
+        if render:
+            probe_start_button(button)
+            actionable.append(round((time.perf_counter_ns() - started) / 1_000_000, 3))
+            evidence['warmActionable'] = {
+                'measurement': 'Tray click to WebView2 start button trial and center hit test, including probe overhead; no click or screenshot',
+                'samplesMs': actionable, 'p50Ms': median(actionable), 'maxMs': max(actionable),
+            }
+        samples.append(round((hwnd_ready - started) / 1_000_000, 3))
         evidence['warmRestore'] = {
-            'measurement': 'Tray click to same visible, non-minimized HWND answering WM_NULL; not first paint',
+            'measurement': 'Tray click to same visible, non-minimized HWND answering WM_NULL; not page readiness or first paint',
             'samplesMs': samples, 'p50Ms': median(samples), 'maxMs': max(samples),
             'targetMs': target, 'overTargetCount': sum(value > target for value in samples),
         }
         check(f'tray-reopen-{index+1}')
-    print('Warm HWND restore:', json.dumps(evidence['warmRestore']), flush=True)
+    print('Warm HWND only:', json.dumps(evidence['warmRestore']), flush=True)
+    if render:
+        print('Warm WebView2 actionability:', json.dumps(evidence['warmActionable']), flush=True)
     if max(samples) > target:
         print(f'::warning::Warm HWND restore exceeded the {target} ms target; see all samples in scales.json.')
     post(proc, main, WM_CLOSE)
@@ -466,7 +508,6 @@ def exercise(proc, launch, profile, output, playwright):
         actual = evidence['webview2'][label]['framePixels']
         require(abs(actual[0] - width) <= 2 and abs(actual[1] - height) <= 2, 'Unexpected native frame size.')
 
-    original = evidence['webview2']['launch']['framePixels']
     resize(min(original[0], round(760*dpi/96)), min(original[1], round(540*dpi/96)), 'native-narrow')
     resize(*original, 'native-restored')
 
