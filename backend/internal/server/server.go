@@ -24,7 +24,11 @@ import (
 )
 
 type Server struct {
+	disableRemoteAdmin bool
+
+	visitor        *visitorAccess
 	hostPrivateDir string
+	hostPaused     []config.Dir
 	runtime        *Runtime
 	configMu       sync.RWMutex
 	configWriteMu  sync.Mutex
@@ -80,9 +84,13 @@ type Server struct {
 }
 
 type Options struct {
+	Visitor *VisitorPolicy
+	// DisableRemoteAdmin affects the account HTTP API, not local desk controls.
+	DisableRemoteAdmin bool
 	// Optional host policy runs before credentials are resolved or any API is dispatched.
 	FrontGuard       fiber.Handler
 	HostPrivateDir   string
+	HostPaused       []config.Dir
 	DevMode          bool
 	DevFrontendPort  int
 	uploadTempWalker uploadTempWalkFunc
@@ -145,12 +153,30 @@ func NewWithOptions(cfg *config.Config, st *store.Store, configPath string, opti
 	if err != nil {
 		return nil, err
 	}
+	visitor, err := newVisitorAccess(options.Visitor)
+	if err != nil {
+		return nil, err
+	}
+	if visitor != nil {
+		if err := requireVisitorStore(st); err != nil {
+			return nil, err
+		}
+		if visitor.chat {
+			cfg = visitorChatConfig(cfg)
+		}
+	}
 	bodyLimit, err := checkedFiberBodyLimit(cfg.Storage.UploadMaxMB, int64(^uint(0)>>1))
 	if err != nil {
 		return nil, err
 	}
 	if err := st.RecoverUploadOperations(); err != nil {
 		return nil, fmt.Errorf("recover upload operations: %w", err)
+	}
+	disableRemoteAdmin := visitor == nil && options.DisableRemoteAdmin
+	if disableRemoteAdmin {
+		if err := st.RevokeRemoteAdminAccess(); err != nil {
+			return nil, fmt.Errorf("revoke remote administrator access: %w", err)
+		}
 	}
 	runtime := options.runtime
 	compatibilityRuntime := runtime == nil
@@ -159,7 +185,10 @@ func NewWithOptions(cfg *config.Config, st *store.Store, configPath string, opti
 	}
 	s := &Server{runtime: runtime, config: cfg, configPath: configPath, store: st, loginLimiter: newLoginLimiter(), rateLimiter: newWindowLimiter(), auditLimiter: newWindowLimiter(), chatLimiter: newWindowLimiterWithMaxEntries(4096), chatNow: options.chatNow, transfers: newTransferRegistry(), adminVerifySlots: newAdminVerifySlots(cfg.Abuse.Login.MaxConcurrentAdminVerifications), proxyResolver: resolver, listenEndpoint: listenEndpoint, devMode: options.DevMode, devFrontendPort: options.DevFrontendPort, downloadHashSlots: make(chan struct{}, cfg.Downloads.MaxConcurrentHashes), downloadHashFlights: make(map[string]*downloadHashFlight)}
 	runtime.server = s
+	s.disableRemoteAdmin = disableRemoteAdmin
+	s.visitor = visitor
 	s.hostPrivateDir = options.HostPrivateDir
+	s.hostPaused = append([]config.Dir(nil), options.HostPaused...)
 	s.uploadTempWalker = options.uploadTempWalker
 	s.uploadTempKey, err = st.UploadTempKey()
 	if err != nil {
@@ -185,22 +214,11 @@ func NewWithOptions(cfg *config.Config, st *store.Store, configPath string, opti
 	if options.FrontGuard != nil {
 		app.Use(options.FrontGuard)
 	}
-	// 接口使用 Cookie 凭据，CORS 必须显式列出允许来源，不能依赖通配符；
-	// 同时动态允许同一主机名的开发前端端口，保证一键启动默认直连后端可用。
-	app.Use(cors.New(cors.Config{
-		AllowOriginsFunc: func(origin string) bool {
-			for _, allowed := range s.cfg().CORS.AllowOrigins {
-				if strings.TrimSpace(allowed) == origin {
-					return true
-				}
-			}
-			return s.devMode && developmentFrontendOrigin(origin, s.devFrontendPort)
-		},
-		AllowHeaders:     "Origin, Content-Type, Accept, Authorization, X-Session-Binding",
-		AllowMethods:     "GET,POST,PUT,DELETE,OPTIONS",
-		AllowCredentials: true,
-	}))
-	app.Use(s.csrfOriginGuard)
+	if s.visitor != nil {
+		app.Use(s.visitor.guard)
+	} else {
+		s.accountOriginPolicy(app)
+	}
 	s.routes(app)
 	s.static(app)
 	runtime.App = app
@@ -225,6 +243,25 @@ func NewWithOptions(cfg *config.Config, st *store.Store, configPath string, opti
 		})
 	}
 	return app, nil
+}
+
+func (s *Server) accountOriginPolicy(app *fiber.App) {
+	// 接口使用 Cookie 凭据，CORS 必须显式列出允许来源，不能依赖通配符；
+	// 同时动态允许同一主机名的开发前端端口，保证一键启动默认直连后端可用。
+	app.Use(cors.New(cors.Config{
+		AllowOriginsFunc: func(origin string) bool {
+			for _, allowed := range s.cfg().CORS.AllowOrigins {
+				if strings.TrimSpace(allowed) == origin {
+					return true
+				}
+			}
+			return s.devMode && developmentFrontendOrigin(origin, s.devFrontendPort)
+		},
+		AllowHeaders:     "Origin, Content-Type, Accept, Authorization, X-Session-Binding",
+		AllowMethods:     "GET,POST,PUT,DELETE,OPTIONS",
+		AllowCredentials: true,
+	}))
+	app.Use(s.csrfOriginGuard)
 }
 
 func NewRuntimeWithOptions(cfg *config.Config, st *store.Store, configPath string, options Options) (*Runtime, error) {
@@ -304,13 +341,29 @@ func jsonErrorHandler(c *fiber.Ctx, err error) error {
 }
 
 func (s *Server) routes(app *fiber.App) {
-	s.accountRoutes(app)
 	// /api 是登录态接口，/t 是公开分享接口；公开下载也走票据，避免 GET 预览直接消耗次数。
 	app.Get("/api/health/live", s.healthLive)
 	app.Get("/api/health/ready", s.healthReady)
 	app.Get("/api/health", s.healthReady)
+	s.publicRoutes(app)
+	s.sessionFileRoutes(app)
+	if s.chatEnabled() {
+		s.chatRoutes(app)
+	}
+	if s.visitor != nil {
+		app.Get("/api/auth/options", s.visitor.options)
+		app.Post("/api/auth/visit", s.visit)
+		// Don't let an unknown API route fall through to the SPA shell.
+		app.Use("/api", func(*fiber.Ctx) error { return fiber.ErrNotFound })
+		return
+	}
+	s.accountRoutes(app)
 	app.Post("/api/auth/login", s.login)
 	app.Post("/api/auth/admin-login", s.adminLogin)
+	s.accountServiceRoutes(app)
+}
+
+func (s *Server) sessionFileRoutes(app *fiber.App) {
 	app.Get("/api/auth/me", s.auth(s.me))
 	app.Post("/api/auth/heartbeat", s.auth(s.heartbeat))
 	app.Post("/api/auth/logout", s.auth(s.logout))
@@ -323,12 +376,18 @@ func (s *Server) routes(app *fiber.App) {
 	app.Post("/api/files/upload-lease", s.auth(s.createUploadLease))
 	app.Post("/api/files/upload-raw-by-lease", s.uploadRawByLease)
 	app.Post("/api/files/upload-by-lease", s.uploadByLease)
-	app.Post("/api/files/upload", s.auth(s.uploadFiles))
+}
+
+func (s *Server) chatRoutes(app *fiber.App) {
 	app.Get("/api/chat/capabilities", s.auth(s.chatCapabilities))
 	app.Get("/api/chat/messages", s.auth(s.chatMessages))
 	app.Get("/api/chat/changes", s.auth(s.chatChanges))
 	app.Post("/api/chat/messages", s.auth(s.createChatMessage))
 	app.Post("/api/chat/messages/:id/withdraw", s.auth(s.withdrawChatMessage))
+}
+
+func (s *Server) accountServiceRoutes(app *fiber.App) {
+	app.Post("/api/files/upload", s.auth(s.uploadFiles))
 	app.Get("/api/admin/chat/messages", s.adminOnly(s.adminChatMessages))
 	app.Get("/api/admin/chat/changes", s.adminOnly(s.adminChatChanges))
 	app.Delete("/api/admin/chat/messages/:id", s.adminOnly(s.deleteChatMessage))
@@ -352,6 +411,9 @@ func (s *Server) routes(app *fiber.App) {
 	app.Post("/api/config/resources", s.adminOnly(s.createResource))
 	app.Put("/api/config/resources/:id", s.adminOnly(s.updateResource))
 	app.Delete("/api/config/resources/:id", s.adminOnly(s.deleteResource))
+}
+
+func (s *Server) publicRoutes(app *fiber.App) {
 	app.Get("/t/upload-operation", s.uploadOperation)
 	app.Post("/t/upload-operation/cancel", s.uploadOperation)
 	app.Get("/t/:token/info", s.publicTokenInfo)

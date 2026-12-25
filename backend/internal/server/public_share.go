@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -63,7 +62,7 @@ func (s *Server) publicTokenInfo(c *fiber.Ctx) error {
 		if !ok {
 			valid = false
 			reason = "resource_unavailable"
-		} else if !resourceAuthorizationFingerprintMatches(t.ResourceFingerprint, dir) {
+		} else if !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
 			valid = false
 			reason = "resource_binding_invalid"
 		} else if t.Type == "download" && !dir.AllowDownload || t.Type == "upload" && !dir.AllowUpload {
@@ -155,8 +154,8 @@ func (s *Server) createPublicUploadLease(c *fiber.Ctx) error {
 	if name == "" || !s.extensionAllowed(name) {
 		return fiber.NewError(fiber.StatusForbidden, "该文件扩展名不允许上传")
 	}
-	if err := os.MkdirAll(dir.Path, 0755); err != nil {
-		return friendlyPathError(err, "上传目录不存在或不可访问。")
+	if err := s.prepareUploadRoot(dir); err != nil {
+		return err
 	}
 	_, safeRel, err := fsutil.ResolveForCreate(dir.Path, t.Path)
 	if err != nil {
@@ -170,7 +169,7 @@ func (s *Server) createPublicUploadLease(c *fiber.Ctx) error {
 		return err
 	}
 	currentDir, ok := s.cfg().Dir(t.DirID)
-	if !ok || !currentDir.AllowUpload || !resourceAuthorizationFingerprintMatches(t.ResourceFingerprint, currentDir) {
+	if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(t.ResourceFingerprint, currentDir) {
 		return fiber.ErrForbidden
 	}
 	now := time.Now()
@@ -290,7 +289,7 @@ func (s *Server) publicUpload(c *fiber.Ctx) error {
 	}
 	contentLength := int64(c.Request().Header.ContentLength())
 	if contentLength <= 0 {
-		return fiber.NewError(fiber.StatusLengthRequired, "公开上传需要请求头 Content-Length，请重新选择文件后再试。")
+		return fiber.NewError(fiber.StatusLengthRequired, "无法确定文件大小，请重新选择文件后再试。")
 	}
 	if contentLength > mbToBytes(s.cfg().Storage.UploadMaxMB) {
 		return fiber.NewError(fiber.StatusRequestEntityTooLarge, fmt.Sprintf("单次上传总量不能超过 %d MB", s.cfg().Storage.UploadMaxMB))
@@ -318,7 +317,7 @@ func (s *Server) publicUpload(c *fiber.Ctx) error {
 		}
 	}()
 	dir, ok := s.cfg().Dir(t.DirID)
-	if !ok || !dir.AllowUpload || !resourceAuthorizationFingerprintMatches(t.ResourceFingerprint, dir) {
+	if !ok || !dir.AllowUpload || !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
 		s.releaseTokenUse(t.ID, contentLength, "public multipart resource recheck")
 		return fiber.ErrForbidden
 	}
@@ -386,7 +385,7 @@ func (s *Server) reservePublicToken(c *fiber.Ctx, tokenType string, uploadBytes 
 		s.releaseTokenUse(t.ID, uploadBytes, "public token missing resource")
 		return t, dir, fiber.ErrForbidden
 	}
-	if !resourceAuthorizationFingerprintMatches(t.ResourceFingerprint, dir) {
+	if !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
 		s.releaseTokenUse(t.ID, uploadBytes, "public token resource fingerprint")
 		return t, dir, fiber.ErrForbidden
 	}
@@ -421,7 +420,7 @@ func (s *Server) lookupPublicToken(c *fiber.Ctx, tokenType string) (store.Token,
 	if !ok {
 		return t, dir, fiber.ErrForbidden
 	}
-	if !resourceAuthorizationFingerprintMatches(t.ResourceFingerprint, dir) {
+	if !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
 		return t, dir, fiber.ErrForbidden
 	}
 	if tokenType == "download" && !dir.AllowDownload {

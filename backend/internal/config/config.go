@@ -172,6 +172,9 @@ type ChatConfig struct {
 }
 
 type Dir struct {
+	// Host controls combine active and paused records for display. The
+	// ordinary service YAML and runtime resource lists contain only active ones.
+	Disabled      bool   `yaml:"-" json:"disabled,omitempty"`
 	ID            string `yaml:"id" json:"id"`
 	Name          string `yaml:"name" json:"name"`
 	Type          string `yaml:"type,omitempty" json:"type"`

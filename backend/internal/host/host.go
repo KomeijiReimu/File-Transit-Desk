@@ -32,10 +32,14 @@ type State struct {
 	Active          int      `json:"active"`
 	AdminConfigured bool     `json:"adminConfigured"`
 	GuestEnabled    bool     `json:"guestEnabled"`
+	ManagementID    string   `json:"managementId,omitempty"`
 }
 
 type Controller struct {
 	mu         sync.Mutex
+	desk       bool
+	applying   bool
+	disk       config.HostProfile
 	private    string
 	mode       string
 	profiles   map[string]*config.Config
@@ -45,19 +49,31 @@ type Controller struct {
 	profileErr error
 	serviceErr error
 	run        *instance
+	management deskGeneration
 }
 
 type instance struct {
-	runtime  *server.Runtime
-	store    *store.Store
-	listener net.Listener
-	stopping bool
-	served   chan error
-	done     chan struct{}
-	err      error
+	managementID string
+	runtime      *server.Runtime
+	store        *store.Store
+	listener     *readyListener
+	stopping     bool
+	served       chan error
+	done         chan struct{}
+	err          error
 }
 
 func New(dataDir string) (*Controller, error) {
+	return newController(dataDir, false)
+}
+
+// NewDesk uses the saved access policy, or a fresh upload-only inbox on first
+// use. Call Start separately so a bind error leaves settings accessible.
+func NewDesk(root string) (*Controller, error) {
+	return newController(root, true)
+}
+
+func newController(dataDir string, desk bool) (*Controller, error) {
 	if dataDir == "" || !fsutil.ValidResourcePathText(dataDir) || strings.Contains(dataDir, "?") {
 		return nil, errors.New("请选择有效的应用数据目录。")
 	}
@@ -75,7 +91,7 @@ func New(dataDir string) (*Controller, error) {
 	if !fsutil.ValidResourcePathText(root) {
 		return nil, errors.New("请选择有效的应用数据目录。")
 	}
-	c := &Controller{private: filepath.Join(root, "private")}
+	c := &Controller{private: filepath.Join(root, "private"), desk: desk}
 	for _, dir := range []string{c.private, c.inbox(quick), c.inbox(service)} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, err
@@ -92,8 +108,10 @@ func (c *Controller) State() State {
 	interfaces := localIPs()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s := State{Settings: c.profile(c.mode), Interfaces: interfaces, Addresses: []string{}, Inbox: c.inbox(c.mode),
-		AdminConfigured: c.profiles[service].Auth.Admin.PasswordHash != "", GuestEnabled: c.guest}
+	settings, guest := c.profileSnapshot(c.mode)
+	s := State{Settings: settings, Interfaces: interfaces, Addresses: []string{}, Inbox: c.inbox(c.mode),
+		AdminConfigured: c.adminConfigured(), GuestEnabled: guest}
+	s.ManagementID = c.managementIDLocked()
 	if err := errors.Join(c.lastErr, c.profileErr, c.serviceErr); err != nil {
 		s.Error = err.Error()
 	}
@@ -102,11 +120,6 @@ func (c *Controller) State() State {
 		s.Active = r.runtime.HostActive()
 		if s.Running {
 			s.Addresses = origins(s.Settings, interfaces)
-			if c.mode == service {
-				if enabled, err := r.store.HostGuestEnabled(); err == nil {
-					s.GuestEnabled = enabled
-				}
-			}
 		}
 	}
 	return s
@@ -165,6 +178,7 @@ type readyListener struct {
 	net.Listener
 	once  sync.Once
 	ready chan struct{}
+	connections
 }
 
 func (l *readyListener) Accept() (net.Conn, error) {
@@ -188,15 +202,18 @@ func (c *Controller) StartService() error {
 
 func (c *Controller) startLocked(mode string) (err error) {
 	defer func() { c.lastErr = err }()
-	if c.closed || c.run != nil {
+	if c.closed || c.applying || c.run != nil {
 		return errors.New("无法重复启动，请等待服务停止。")
 	}
-	if mode == service {
+	if c.desk || mode == service {
 		if err := errors.Join(c.profileErr, c.serviceErr); err != nil {
 			return err
 		}
 	}
 	cfg := c.profiles[mode]
+	if c.autoHost(mode) {
+		cfg.Server.Host = lanHost()
+	}
 	ep, err := listenEndpoint(cfg.Server.Host, cfg.Server.Port)
 	if err != nil {
 		return err
@@ -207,10 +224,23 @@ func (c *Controller) startLocked(mode string) (err error) {
 	options := server.Options{DevFrontendPort: 5173, HostPrivateDir: c.private}
 	db := cfg.Database.Path
 	if mode == quick {
-		options.FrontGuard = server.QuickGuard
+		if c.desk {
+			options.Visitor = &server.VisitorPolicy{Address: ep.Address()}
+			if v := c.disk.Visitor; v != nil {
+				options.Visitor.PasswordHash = v.PasswordHash
+				options.Visitor.Chat = v.Chat
+			}
+		} else {
+			options.FrontGuard = server.QuickGuard
+		}
 		db = ":memory:"
-	} else if cfg.Auth.Admin.PasswordHash == "" {
+	} else if c.desk && cfg.Auth.Admin.PasswordHash == "" {
+		return errors.New("请先保存账号登录设置。")
+	} else if !c.desk && !c.adminConfigured() {
 		return errors.New("请先设置管理员密码。")
+	} else {
+		options.HostPaused = c.disk.ServicePaused
+		options.DisableRemoteAdmin = !c.remoteAdmin()
 	}
 	listener, err := net.Listen(ep.Network, ep.Address())
 	if err != nil {
@@ -228,6 +258,7 @@ func (c *Controller) startLocked(mode string) (err error) {
 		return err
 	}
 	l := &readyListener{Listener: listener, ready: make(chan struct{})}
+	rt.App.Server().ConnState = l.track
 	r := &instance{runtime: rt, store: st, listener: l, served: make(chan error, 1), done: make(chan struct{})}
 	go func() {
 		r.served <- rt.App.Listener(l)
@@ -241,6 +272,7 @@ func (c *Controller) startLocked(mode string) (err error) {
 	case <-l.ready:
 		c.mode = mode
 		c.run = r
+		c.management = deskGeneration{}
 		return nil
 	case serveErr := <-r.served:
 		_ = listener.Close()
@@ -253,11 +285,11 @@ func (c *Controller) Link(id, kind string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// The mobile host only exposes its fixed inbox and immutable import IDs.
-	target, ok := c.profiles[quick].Dir(id)
+	target, ok := c.profiles[c.mode].Dir(id)
 	if !ok {
 		return "", errors.New("请选择要共享的内容。")
 	}
-	return c.linkLocked(target, kind)
+	return c.linkLocked(target, kind, 0, 0)
 }
 
 // LinkSelected preserves the desktop's selected resource across concurrent
@@ -265,17 +297,26 @@ func (c *Controller) Link(id, kind string) (string, error) {
 func (c *Controller) LinkSelected(expected config.Dir, kind string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.linkLocked(expected, kind)
+	return c.linkLocked(expected, kind, 0, 0)
 }
 
-func (c *Controller) linkLocked(expected config.Dir, kind string) (string, error) {
+func (c *Controller) LinkSelectedWithLimits(expected config.Dir, kind string, minutes, uses int, managementID string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if managementID == "" || managementID != c.managementIDLocked() {
+		return "", errors.New("服务已更改，请重新选择共享内容。")
+	}
+	return c.linkLocked(expected, kind, minutes, uses)
+}
+
+func (c *Controller) linkLocked(expected config.Dir, kind string, minutes, uses int) (string, error) {
 	if c.run == nil || c.run.stopping {
 		return "", errors.New("请先启动服务。")
 	}
-	if c.mode != quick {
-		return "", errors.New("请在快速共享中生成链接。")
+	if !c.desk && c.mode != quick {
+		return "", errors.New("请在控制中心生成链接。")
 	}
-	return c.run.runtime.HostLink(expected, kind)
+	return c.run.runtime.HostLinkWithLimits(expected, kind, minutes, uses)
 }
 
 func (c *Controller) Transfers() []server.HostTransfer {
@@ -312,6 +353,8 @@ func (c *Controller) stopLocked(r *instance) {
 	r.stopping = true
 	r.runtime.BeginDrain()
 	go func() {
+		r.runtime.WaitForDrain()
+		r.listener.drain()
 		err := r.runtime.Shutdown()
 		_ = r.listener.Close()
 		if serveErr := <-r.served; serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {

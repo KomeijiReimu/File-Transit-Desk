@@ -114,6 +114,34 @@ type chatCapabilitiesResponse struct {
 	ChangesMaxLimit       int `json:"changesMaxLimit"`
 }
 
+func (s *Server) chatEnabled() bool {
+	return s.visitor == nil || s.visitor.chat
+}
+
+func (s *Server) chatDisplayTag(role, tag string) string {
+	if s.visitor == nil {
+		return tag
+	}
+	if role == "admin" {
+		return "共享方"
+	}
+	return "访客"
+}
+
+func (s *Server) chatSourceIP(ip string) string {
+	if s.visitor != nil {
+		return ""
+	}
+	return ip
+}
+
+func (s *Server) chatInput(key, role, ip, body string, now time.Time) store.ChatCreateInput {
+	return store.ChatCreateInput{
+		AuthorKey: key, AuthorTag: s.chatDisplayTag(role, chatAuthorTag(key, role)), AuthorRole: role,
+		SourceIP: s.chatSourceIP(ip), Body: body, CreatedAt: now,
+	}
+}
+
 func (s *Server) chatMessages(c *fiber.Ctx) error {
 	beforeID, limit, err := parseChatHistoryQuery(c)
 	if err != nil {
@@ -241,10 +269,7 @@ func (s *Server) createChatMessage(c *fiber.Ctx) error {
 		return err
 	}
 	now := s.chatCurrentTime()
-	message, seq, err := s.store.CreateChatMessage(store.ChatCreateInput{
-		AuthorKey: authorKey, AuthorTag: chatAuthorTag(authorKey, role), AuthorRole: role,
-		SourceIP: ip, Body: body, CreatedAt: now,
-	})
+	message, seq, err := s.store.CreateChatMessage(s.chatInput(authorKey, role, ip, body, now))
 	if err != nil {
 		return err
 	}
@@ -264,7 +289,7 @@ func (s *Server) withdrawChatMessage(c *fiber.Ctx) error {
 	}
 	now := s.chatCurrentTime()
 	message, seq, err := s.store.WithdrawChatMessage(
-		id, authorKey, role, s.clientIP(c), now,
+		id, authorKey, role, s.chatSourceIP(s.clientIP(c)), now,
 		time.Duration(s.cfg().Chat.WithdrawWindowSeconds)*time.Second,
 	)
 	if err != nil {
@@ -356,7 +381,7 @@ func (s *Server) chatMessageProjection(message store.ChatMessage, viewerKey, vie
 		canWithdraw = !now.Before(message.CreatedAt) && !now.After(until)
 	}
 	return chatMessageDTO{
-		ID: message.ID, AuthorTag: message.AuthorTag, Role: message.AuthorRole, SourceIP: message.SourceIP, Body: body,
+		ID: message.ID, AuthorTag: s.chatDisplayTag(message.AuthorRole, message.AuthorTag), Role: message.AuthorRole, SourceIP: s.chatSourceIP(message.SourceIP), Body: body,
 		Status: status, IsMine: isMine, CreatedAt: message.CreatedAt.UTC(), WithdrawnAt: withdrawnAt,
 		DeletedAt: deletedAt, CanWithdraw: canWithdraw, WithdrawUntil: withdrawUntil,
 	}

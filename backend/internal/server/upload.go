@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"time"
 
@@ -78,6 +77,10 @@ func (s *Server) uploadFiles(c *fiber.Ctx) error {
 	return c.JSON(resp)
 }
 
+func (s *Server) allowsUploadPath(dir config.Dir, path string) bool {
+	return dir.AllowUpload && (s.visitor == nil || dir.AllowDownload || path == "")
+}
+
 func (s *Server) createUploadLease(c *fiber.Ctx) error {
 	sessionID := fmt.Sprint(c.Locals("sessionID"))
 	if err := s.checkLeaseCreationRate(c, "session:"+sessionID, false); err != nil {
@@ -98,7 +101,7 @@ func (s *Server) createUploadLease(c *fiber.Ctx) error {
 	if in.ResourceVersion != "" && in.ResourceVersion != resourceVersion(fingerprint) {
 		return newCodedAPIError(409, "resource_version_changed", "共享位置或权限已更改，请重新选择上传位置。")
 	}
-	if !dir.AllowUpload {
+	if !s.allowsUploadPath(dir, in.Path) {
 		return fiber.ErrForbidden
 	}
 	if in.FileSize < 0 || in.FileSize > mbToBytes(s.cfg().Storage.UploadMaxFileMB) || in.FileSize > mbToBytes(s.cfg().Storage.UploadMaxMB) {
@@ -108,8 +111,8 @@ func (s *Server) createUploadLease(c *fiber.Ctx) error {
 	if name == "" || !s.extensionAllowed(name) {
 		return fiber.NewError(fiber.StatusForbidden, "该文件扩展名不允许上传")
 	}
-	if err := os.MkdirAll(dir.Path, 0755); err != nil {
-		return friendlyPathError(err, "上传目录不存在或不可访问。")
+	if err := s.prepareUploadRoot(dir); err != nil {
+		return err
 	}
 	_, safeRel, err := fsutil.ResolveForCreate(dir.Path, in.Path)
 	if err != nil {
@@ -118,6 +121,9 @@ func (s *Server) createUploadLease(c *fiber.Ctx) error {
 	}
 	if err := s.checkUploadDiskReserve(c, dir.Path, in.FileSize); err != nil {
 		return err
+	}
+	if !s.resourceRootCurrent(dir) {
+		return fiber.ErrForbidden
 	}
 	plain, hash, err := security.NewToken()
 	if err != nil {
@@ -158,10 +164,10 @@ func (s *Server) uploadByLease(c *fiber.Ctx) error {
 		return fiber.ErrUnauthorized
 	}
 	dir, ok := s.cfg().Dir(lease.DirID)
-	if !ok || !dir.AllowUpload {
+	if !ok || !s.allowsUploadPath(dir, lease.Path) {
 		return fiber.ErrForbidden
 	}
-	if !resourceAuthorizationFingerprintMatches(lease.ResourceFingerprint, dir) {
+	if !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
 		s.criticalAudit("upload_lease_resource_changed", s.clientIP(c), fmt.Sprintf("票据 #%d，目录 %s", lease.ID, lease.DirID))
 		return fiber.NewError(fiber.StatusForbidden, "上传目标已变化，请重新开始上传。")
 	}
@@ -184,7 +190,7 @@ func (s *Server) uploadByLease(c *fiber.Ctx) error {
 		return permitErr
 	}
 	dir, ok = s.cfg().Dir(lease.DirID)
-	if !ok || !dir.AllowUpload || !resourceAuthorizationFingerprintMatches(lease.ResourceFingerprint, dir) {
+	if !ok || !s.allowsUploadPath(dir, lease.Path) || !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
 		return fiber.ErrForbidden
 	}
 	resp, err := s.saveStreamingMultipart(c, streamUploadOptions{dir: dir, rel: lease.Path, source: "upload_lease", ownerType: ownerType, ownerID: ownerID, permitID: permitID, transferID: uploadLeaseTransferID(lease.ID), lease: &lease, fixedFileName: lease.FileName, expectedSize: lease.FileSize, expectedFingerprint: lease.ResourceFingerprint})
@@ -226,19 +232,19 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 		return uploadResponse{}, fiber.ErrUnauthorized
 	}
 	dir, ok := s.cfg().Dir(lease.DirID)
-	if !ok || !dir.AllowUpload {
+	if !ok || !s.allowsUploadPath(dir, lease.Path) {
 		return uploadResponse{}, fiber.ErrForbidden
 	}
-	if !resourceAuthorizationFingerprintMatches(lease.ResourceFingerprint, dir) {
+	if !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
 		s.criticalAudit("upload_lease_resource_changed", s.clientIP(c), fmt.Sprintf("票据 #%d，目录 %s", lease.ID, lease.DirID))
 		return uploadResponse{}, fiber.NewError(fiber.StatusForbidden, "上传目标已变化，请重新开始上传。")
 	}
 	contentLength := int64(c.Request().Header.ContentLength())
 	if contentLength < 0 {
-		return uploadResponse{}, fiber.NewError(fiber.StatusLengthRequired, "原始上传需要 Content-Length。")
+		return uploadResponse{}, fiber.NewError(fiber.StatusLengthRequired, "无法确定文件大小，请重新选择文件后再试。")
 	}
 	if contentLength != lease.FileSize {
-		return uploadResponse{}, fiber.NewError(fiber.StatusBadRequest, "上传内容大小与票据不一致。")
+		return uploadResponse{}, uploadSizeMismatch()
 	}
 	currentDir := dir
 	ownerType, ownerID := uploadLeaseOwner(lease)
@@ -264,7 +270,7 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 		return uploadResponse{}, permitErr
 	}
 	currentDir, ok = s.cfg().Dir(lease.DirID)
-	if !ok || !currentDir.AllowUpload || !resourceAuthorizationFingerprintMatches(lease.ResourceFingerprint, currentDir) {
+	if !ok || !s.allowsUploadPath(currentDir, lease.Path) || !s.matchesResourceBinding(lease.ResourceFingerprint, currentDir) {
 		return uploadResponse{}, fiber.ErrForbidden
 	}
 	if wantSource == "public_token" {
@@ -280,7 +286,7 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 			return uploadResponse{}, fiber.ErrForbidden
 		}
 		currentDir, ok = s.cfg().Dir(lease.DirID)
-		if !ok || !currentDir.AllowUpload || reservedToken.DirID != lease.DirID || reservedToken.Path != lease.Path || !resourceAuthorizationFingerprintMatches(lease.ResourceFingerprint, currentDir) || !resourceAuthorizationFingerprintMatches(reservedToken.ResourceFingerprint, currentDir) {
+		if !ok || !currentDir.AllowUpload || reservedToken.DirID != lease.DirID || reservedToken.Path != lease.Path || !s.matchesResourceBinding(lease.ResourceFingerprint, currentDir) || reservedToken.ResourceFingerprint != lease.ResourceFingerprint {
 			return uploadResponse{}, fiber.ErrForbidden
 		}
 	}

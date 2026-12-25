@@ -33,27 +33,56 @@ func (b *uploadBuffer) release() {
 	uploadBuffers.Put(b)
 }
 
-func (s *Server) saveRawUpload(c *fiber.Ctx, dir config.Dir, lease store.UploadLease, permitID string) (uploadResponse, error) {
-	if err := os.MkdirAll(dir.Path, 0755); err != nil {
-		return uploadResponse{}, friendlyPathError(err, "上传目录不存在或不可访问。")
+// A host selection must already exist. Only standalone configurations may
+// create their root lazily; recreating a missing selection changes its identity.
+func (s *Server) prepareUploadRoot(dir config.Dir) error {
+	if s.hostPrivateDir != "" {
+		if !s.resourceRootCurrent(dir) {
+			return fiber.ErrForbidden
+		}
+		return nil
 	}
-	targetDir, safeRel, err := fsutil.ResolveForCreate(dir.Path, lease.Path)
+	if err := os.MkdirAll(dir.Path, 0755); err != nil {
+		return friendlyPathError(err, "上传目录不存在或不可访问。")
+	}
+	return nil
+}
+
+func (s *Server) prepareUploadTarget(c *fiber.Ctx, dir config.Dir, rel string) (string, string, error) {
+	if err := s.prepareUploadRoot(dir); err != nil {
+		return "", "", err
+	}
+	targetDir, safeRel, err := fsutil.ResolveForCreate(dir.Path, rel)
 	if err != nil {
 		s.criticalAudit("illegal_access", s.clientIP(c), fmt.Sprintf("目录 %s 上传路径校验失败", dir.ID))
-		return uploadResponse{}, fiber.ErrBadRequest
+		return "", "", fiber.ErrBadRequest
 	}
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
-		return uploadResponse{}, err
+	if s.hostPrivateDir != "" && (targetDir != filepath.Join(dir.Path, filepath.FromSlash(safeRel)) || !s.resourceRootCurrent(dir)) {
+		return "", "", fiber.ErrForbidden
+	}
+	if targetDir != dir.Path {
+		if err := os.MkdirAll(targetDir, 0755); err != nil {
+			return "", "", err
+		}
 	}
 	if err := fsutil.EnsureInside(dir.Path, targetDir); err != nil {
-		return uploadResponse{}, friendlyPathError(err, "上传目录不存在或不可访问。")
+		s.criticalAudit("illegal_access", s.clientIP(c), fmt.Sprintf("目录 %s 上传路径校验失败", dir.ID))
+		return "", "", friendlyPathError(err, "上传目录不存在或不可访问。")
+	}
+	return targetDir, safeRel, nil
+}
+
+func (s *Server) saveRawUpload(c *fiber.Ctx, dir config.Dir, lease store.UploadLease, permitID string) (uploadResponse, error) {
+	targetDir, safeRel, err := s.prepareUploadTarget(c, dir, lease.Path)
+	if err != nil {
+		return uploadResponse{}, err
 	}
 	body := c.Request().BodyStream()
 	if body == nil {
 		if lease.FileSize == 0 {
 			body = bytes.NewReader(nil)
 		} else {
-			return uploadResponse{}, fiber.NewError(fiber.StatusBadRequest, "原始上传请求流不可用，请使用直连后端上传。")
+			return uploadResponse{}, uploadStreamUnavailable()
 		}
 	}
 	ownerType, ownerID := uploadLeaseOwner(lease)
@@ -103,14 +132,14 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 	}
 	mediaType, params, err := mime.ParseMediaType(c.Get("Content-Type"))
 	if err != nil || !strings.HasPrefix(mediaType, "multipart/") || params["boundary"] == "" {
-		return uploadResponse{}, fiber.NewError(fiber.StatusBadRequest, "上传请求格式不正确，请重新选择文件后再试。")
+		return uploadResponse{}, newCodedAPIError(fiber.StatusBadRequest, "upload_invalid_format", "上传请求格式不正确，请重新选择文件后再试。")
 	}
 	body := c.Request().BodyStream()
 	if body == nil && testMultipartBodyFallback != nil {
 		body = testMultipartBodyFallback(c)
 	}
 	if body == nil {
-		return uploadResponse{}, fiber.NewError(fiber.StatusBadRequest, "上传请求流不可用，请使用直连后端上传。")
+		return uploadResponse{}, uploadStreamUnavailable()
 	}
 	if opts.lease != nil {
 		leaseBody = &leaseMultipartStream{Reader: body, remaining: int64(c.Request().Header.ContentLength()), closing: []byte("--" + params["boundary"] + "--")}
@@ -125,23 +154,9 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 		if !opts.dir.AllowUpload {
 			return "", "", fiber.ErrForbidden
 		}
-		if err := os.MkdirAll(opts.dir.Path, 0755); err != nil {
-			return "", "", friendlyPathError(err, "上传目录不存在或不可访问。")
-		}
-		targetDir, safeRel, err := fsutil.ResolveForCreate(opts.dir.Path, rel)
-		if err != nil {
-			s.criticalAudit("illegal_access", s.clientIP(c), fmt.Sprintf("目录 %s 上传路径校验失败", opts.dir.ID))
-			return "", "", fiber.ErrBadRequest
-		}
-		if err := os.MkdirAll(targetDir, 0755); err != nil {
-			return "", "", err
-		}
-		if err := fsutil.EnsureInside(opts.dir.Path, targetDir); err != nil {
-			s.criticalAudit("illegal_access", s.clientIP(c), fmt.Sprintf("目录 %s 上传路径校验失败", opts.dir.ID))
-			return "", "", friendlyPathError(err, "上传目录不存在或不可访问。")
-		}
-		targetReady = true
-		return targetDir, safeRel, nil
+		targetDir, safeRel, err := s.prepareUploadTarget(c, opts.dir, rel)
+		targetReady = err == nil
+		return targetDir, safeRel, err
 	}
 	targetDir, safeRel := "", ""
 	if opts.dir.ID != "" {
@@ -166,7 +181,7 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 			break
 		}
 		if err != nil {
-			return uploadResponse{}, fiber.NewError(fiber.StatusBadRequest, "上传请求读取失败，请重试。")
+			return uploadResponse{}, uploadReadFailed()
 		}
 		fieldName := part.FormName()
 		fileName := part.FileName()
@@ -285,6 +300,9 @@ func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part 
 	if err := s.checkUploadDiskReserve(c, dir, diskSize); err != nil {
 		return "", 0, err
 	}
+	if !s.resourceRootCurrent(opts.dir) {
+		return "", 0, fiber.ErrForbidden
+	}
 	tmp, err := s.createUploadTemp(dir)
 	if err != nil {
 		return "", 0, err
@@ -362,12 +380,12 @@ func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part 
 		}
 		if readErr != nil {
 			_ = tmp.Close()
-			return "", written, fiber.NewError(fiber.StatusBadRequest, "上传请求读取失败，请重试。")
+			return "", written, uploadReadFailed()
 		}
 	}
 	if expectedSize >= 0 && written != expectedSize {
 		_ = tmp.Close()
-		return "", written, fiber.NewError(fiber.StatusBadRequest, "上传内容大小与票据不一致。")
+		return "", written, uploadSizeMismatch()
 	}
 	if err := tmp.Chmod(0600); err != nil {
 		_ = tmp.Close()
@@ -398,6 +416,12 @@ func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part 
 func (s *Server) saveRawUniqueAtomic(c *fiber.Ctx, dir, rel, name string, reader io.Reader, source, ownerType, ownerID, permitID, transferID, dirID string, expectedSize int64, expectedFingerprint string) (string, int64, error) {
 	if err := s.checkUploadDiskReserve(c, dir, expectedSize); err != nil {
 		return "", 0, err
+	}
+	if s.hostPrivateDir != "" {
+		current, ok := s.cfg().Dir(dirID)
+		if !ok || !s.matchesResourceBinding(expectedFingerprint, current) {
+			return "", 0, fiber.ErrForbidden
+		}
 	}
 	tmp, err := s.createUploadTemp(dir)
 	if err != nil {
@@ -447,7 +471,7 @@ func (s *Server) saveRawUniqueAtomic(c *fiber.Ctx, dir, rel, name string, reader
 			written += int64(n)
 			if expectedSize >= 0 && written > expectedSize {
 				_ = tmp.Close()
-				return "", written, fiber.NewError(fiber.StatusBadRequest, "上传内容大小与票据不一致。")
+				return "", written, uploadSizeMismatch()
 			}
 			if written > mbToBytes(s.cfg().Storage.UploadMaxFileMB) {
 				_ = tmp.Close()
@@ -484,7 +508,7 @@ func (s *Server) saveRawUniqueAtomic(c *fiber.Ctx, dir, rel, name string, reader
 	}
 	if expectedSize >= 0 && written != expectedSize {
 		_ = tmp.Close()
-		return "", written, fiber.NewError(fiber.StatusBadRequest, "上传内容大小与票据不一致。")
+		return "", written, uploadSizeMismatch()
 	}
 	if err := tmp.Chmod(0600); err != nil {
 		_ = tmp.Close()

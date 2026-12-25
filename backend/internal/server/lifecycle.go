@@ -35,6 +35,7 @@ type Runtime struct {
 	activeMu    sync.Mutex
 	activeCond  *sync.Cond
 	active      int
+	forceStop   bool // guarded by server.transferGateMu
 
 	storeMaintenanceInterval time.Duration
 	chatCleanupBudget        time.Duration
@@ -83,8 +84,7 @@ func (r *Runtime) Shutdown() error {
 		return nil
 	}
 	r.shutdown.Do(func() {
-		r.BeginDrain()
-		r.waitForActiveRequests()
+		r.WaitForDrain()
 		if r.App != nil {
 			r.shutdownErr = r.App.Shutdown()
 		}
@@ -108,7 +108,7 @@ func (r *Runtime) requestAdmission(c *fiber.Ctx) error {
 	if r.draining.Load() {
 		r.activeMu.Unlock()
 		c.Set("Retry-After", "5")
-		return newCodedAPIError(fiber.StatusServiceUnavailable, "server_draining", "服务正在安全停止，请稍后重试。")
+		return newCodedAPIError(fiber.StatusServiceUnavailable, "server_draining", "服务正在停止，请稍后重试。")
 	}
 	r.active++
 	r.activeMu.Unlock()
@@ -123,7 +123,10 @@ func (r *Runtime) requestAdmission(c *fiber.Ctx) error {
 	return c.Next()
 }
 
-func (r *Runtime) waitForActiveRequests() {
+// WaitForDrain leaves the listener available for draining responses until
+// the last admitted request has finished server-side response processing.
+func (r *Runtime) WaitForDrain() {
+	r.BeginDrain()
 	r.activeMu.Lock()
 	defer r.activeMu.Unlock()
 	for r.active > 0 {

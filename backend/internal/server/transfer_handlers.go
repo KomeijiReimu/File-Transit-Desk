@@ -16,7 +16,7 @@ func (s *Server) cancelTransfer(c *fiber.Ctx) error {
 	if s.cancelActiveTransfer(c.Params("id")) {
 		return c.JSON(fiber.Map{"ok": true})
 	}
-	return fiber.NewError(fiber.StatusConflict, "无法从此处取消该传输，或传输已结束。")
+	return fiber.NewError(fiber.StatusConflict, "无法取消传输，传输可能已结束。")
 }
 
 func (s *Server) cancelActiveTransfer(id string) bool {

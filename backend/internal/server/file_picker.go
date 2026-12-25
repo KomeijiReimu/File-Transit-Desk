@@ -92,7 +92,7 @@ type resolvedPickerPath struct {
 func (s *Server) filePickerRoots(c *fiber.Ctx) error {
 	roots, err := s.filePickerRootsForRuntime()
 	if err != nil {
-		return fiber.NewError(503, "无法枚举服务端磁盘，请检查运行权限。")
+		return fiber.NewError(503, "无法读取服务端磁盘。")
 	}
 	out := make([]filePickerRootDTO, 0, len(roots))
 	for _, root := range roots {

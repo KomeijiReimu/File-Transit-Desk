@@ -114,7 +114,7 @@ func (s *Server) downloadByLease(c *fiber.Ctx) error {
 	if !ok {
 		return fiber.ErrForbidden
 	}
-	if !resourceAuthorizationFingerprintMatches(lease.ResourceFingerprint, dir) {
+	if !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
 		s.criticalAudit("download_lease_resource_changed", s.clientIP(c), fmt.Sprintf("票据 #%d，目录 %s", lease.ID, lease.DirID))
 		return fiber.NewError(fiber.StatusForbidden, "共享内容已更改，请重新获取下载链接。")
 	}
@@ -250,6 +250,9 @@ func (s *Server) downloadLeaseHashMaxBytes() int64 {
 }
 
 func (s *Server) resolveDownloadFile(dir config.Dir, rel string) (string, string, os.FileInfo, error) {
+	if !s.resourceRootCurrent(dir) {
+		return "", "", nil, fiber.ErrForbidden
+	}
 	if isFileResource(dir) {
 		safeRel, err := fsutil.CleanRel(rel)
 		if err != nil {

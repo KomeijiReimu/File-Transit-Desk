@@ -63,6 +63,7 @@ type safeConfigDTO struct {
 }
 
 type resourceRequest struct {
+	Disabled      bool   `json:"disabled"`
 	ID            string `json:"id"`
 	Name          string `json:"name"`
 	Type          string `json:"type"`
@@ -87,8 +88,12 @@ func (s *Server) dirs(c *fiber.Ctx) error {
 	resources := s.cfg().Resources()
 	out := make([]dirDTO, 0, len(resources))
 	for _, dir := range resources {
+		fingerprint := s.checkedResourceFingerprint(dir)
+		if fingerprint == "" {
+			continue
+		}
 		item := dirToDTO(dir, includeRoot)
-		item.ResourceVersion = resourceVersion(resourceAuthorizationFingerprint(dir))
+		item.ResourceVersion = resourceVersion(fingerprint)
 		out = append(out, item)
 	}
 	return c.JSON(out)
@@ -155,6 +160,9 @@ func (s *Server) safeConfig(c *fiber.Ctx) error {
 }
 
 func (s *Server) resolveResourceRequest(in resourceRequest) (config.Dir, error) {
+	if in.Disabled {
+		return config.Dir{}, fiber.NewError(fiber.StatusBadRequest, "请在本机控制中心暂停共享。")
+	}
 	if !fsutil.ValidResourcePathText(in.Path) {
 		return config.Dir{}, invalidResourcePathTextError()
 	}
@@ -290,6 +298,28 @@ func (s *Server) updateUploadPolicy(c *fiber.Ctx) error {
 	return c.JSON(uploadPolicyResponse{AllowedExtensions: saved.Storage.AllowedExtensions, BlockedExtensions: saved.Storage.BlockedExtensions})
 }
 
+func (s *Server) hostPausedID(id string) bool {
+	for _, d := range s.hostPaused {
+		if d.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Paused items remain owned by the local host. Neither a stale account edit
+// nor a new ID for the same location can silently grant access again.
+func ValidateHostPaused(active, paused []config.Dir) error {
+	for _, p := range paused {
+		for _, a := range active {
+			if same, err := fsutil.SamePath(a.Path, p.Path); a.ID == p.ID || same || err != nil {
+				return fiber.NewError(fiber.StatusConflict, "共享内容与已暂停的项目冲突。请先在本机控制中心恢复或移除该项目。")
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) updateConfigResources(mutator func([]config.Dir) ([]config.Dir, error)) error {
 	var oldResources []config.Dir
 	var changedIDs []string
@@ -299,7 +329,7 @@ func (s *Server) updateConfigResources(mutator func([]config.Dir) ([]config.Dir,
 			return err
 		}
 		next.SetResources(resources)
-		return nil
+		return ValidateHostPaused(next.Resources(), s.hostPaused)
 	}, func(old, next *config.Config) error {
 		oldResources = old.Resources()
 		changedIDs = changedResourceIDs(oldResources, next.Resources())
@@ -367,7 +397,7 @@ func (s *Server) updateConfigWithBeforePublish(mutator func(*config.Config) erro
 	if beforePublish != nil {
 		if err := beforePublish(old, normalized); err != nil {
 			log.Printf("[CRITICAL] config authorization revocation failed; prepared config aborted: %v", err)
-			return fiber.NewError(fiber.StatusInternalServerError, "配置发布前置处理失败，请稍后重试。")
+			return fiber.NewError(fiber.StatusInternalServerError, "无法保存设置，请稍后重试。")
 		}
 	}
 	gateHeld := afterPublished != nil
@@ -393,11 +423,11 @@ func (s *Server) updateConfigWithBeforePublish(mutator func(*config.Config) erro
 					log.Printf("[CRITICAL] failed to persist config sync failure audit: %v", auditErr)
 				}
 			}
-			return fiber.NewError(fiber.StatusInternalServerError, "配置已生效，但保存确认失败。请刷新确认当前配置，并检查服务端日志。")
+			return fiber.NewError(fiber.StatusInternalServerError, "设置已生效，但无法确认是否保存成功。请刷新页面并检查当前设置。")
 		} else {
 			log.Printf("[ERROR] config publish failed after authorization revocation: %v", commitErr)
 		}
-		return fiber.NewError(fiber.StatusInternalServerError, "配置发布失败，请稍后重试。")
+		return fiber.NewError(fiber.StatusInternalServerError, "无法保存设置，请稍后重试。")
 	}
 	return nil
 }

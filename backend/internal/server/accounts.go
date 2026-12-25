@@ -33,7 +33,11 @@ func (s *Server) accountRoutes(app *fiber.App) {
 
 func (s *Server) authOptions(c *fiber.Ctx) error {
 	p := s.cfg().Accounts
-	return c.JSON(fiber.Map{"accountLoginEnabled": true, "registrationEnabled": p.RegistrationEnabled, "registrationApprovalRequired": p.RegistrationApprovalRequired, "totpEnabled": p.TOTPEnabled})
+	return c.JSON(fiber.Map{
+		"access": "accounts", "accountLoginEnabled": true, "adminLoginEnabled": !s.disableRemoteAdmin,
+		"registrationEnabled": p.RegistrationEnabled, "registrationApprovalRequired": p.RegistrationApprovalRequired,
+		"totpEnabled": p.TOTPEnabled,
+	})
 }
 
 // The same non-waiting bounded pool covers administrator verification and every
@@ -47,13 +51,13 @@ func (s *Server) acquirePasswordSlot(c *fiber.Ctx) (func(), error) {
 		return func() { <-s.adminVerifySlots }, nil
 	default:
 		c.Set("Retry-After", "1")
-		return nil, newCodedAPIError(fiber.StatusServiceUnavailable, "auth_capacity_exhausted", "密码处理繁忙，请稍后重试。")
+		return nil, newCodedAPIError(fiber.StatusServiceUnavailable, "auth_capacity_exhausted", "服务繁忙，请稍后重试。")
 	}
 }
 
 func validateAccountPassword(password string) error {
-	if len(password) < 8 || len(password) > 1024 || !utf8.ValidString(password) {
-		return fiber.NewError(400, "密码长度须为 8 至 1024 字节。")
+	if password == "" || len(password) > 1024 || !utf8.ValidString(password) {
+		return fiber.NewError(400, "密码不能为空，且不能超过 1024 字节。")
 	}
 	return nil
 }
@@ -73,6 +77,10 @@ func parseAccountCreate(c *fiber.Ctx) (accountCreateRequest, error) {
 	if err := c.BodyParser(&in); err != nil {
 		return in, fiber.ErrBadRequest
 	}
+	return normalizeAccountCreate(in)
+}
+
+func normalizeAccountCreate(in accountCreateRequest) (accountCreateRequest, error) {
 	in.Username = strings.ToLower(strings.TrimSpace(in.Username))
 	if len(in.Username) < 3 || len(in.Username) > 64 {
 		return in, fiber.NewError(400, "用户名须为 3 至 64 位字母、数字、点、下划线或短横线。")

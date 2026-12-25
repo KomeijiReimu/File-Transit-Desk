@@ -39,6 +39,18 @@ func (s *Server) listFiles(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	if s.visitor != nil && !dir.AllowDownload {
+		// A drop box has a virtual empty root. Never probe its contents or
+		// disclose whether a proposed subdirectory exists.
+		if !dir.AllowUpload || c.Query("path") != "" {
+			return fiber.ErrForbidden
+		}
+		total := int64(0)
+		return c.JSON(fileListResponse{
+			Dir: dir.ID, Entries: []fsutil.Entry{}, CanUpload: true, CanDownload: false,
+			Page: page.Page, PageSize: page.PageSize, TotalKnown: true, Total: &total, ScanLimit: cfg.Storage.DirectoryListScanLimit,
+		})
+	}
 	if isFileResource(dir) {
 		if err := validateFileResourceListPath(dir, c.Query("path")); err != nil {
 			s.criticalAudit("illegal_access", s.clientIP(c), fmt.Sprintf("单文件资源 %s 路径校验失败", dir.ID))
@@ -47,6 +59,9 @@ func (s *Server) listFiles(c *fiber.Ctx) error {
 		entry, err := fileResourceEntry(dir)
 		if err != nil {
 			return err
+		}
+		if !s.resourceRootCurrent(dir) {
+			return fiber.ErrForbidden
 		}
 		entries := []fsutil.Entry{}
 		if page.Page == 1 {
@@ -63,6 +78,9 @@ func (s *Server) listFiles(c *fiber.Ctx) error {
 		}
 		s.criticalAudit("illegal_access", s.clientIP(c), fmt.Sprintf("目录 %s 列表路径校验失败", dir.ID))
 		return friendlyPathError(err, "路径不存在，请检查路径或返回上级目录。")
+	}
+	if !s.resourceRootCurrent(dir) {
+		return fiber.ErrForbidden
 	}
 	if !dir.AllowDownload {
 		for i := range result.Entries {

@@ -3,15 +3,45 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
+	"unicode"
 )
 
 type HostChange struct {
-	ID           string
-	AdminChanged bool
-	ResourceIDs  []string
-	GuestHash    string
-	DisableGuest bool
+	ID                 string
+	AdminChanged       bool
+	NewAdminUsername   string
+	RemoteAdminChanged bool
+	ResourceIDs        []string
+	GuestHash          string
+	DisableGuest       bool
+}
+
+func (s *Store) CheckHostAdminName(name string) error {
+	return checkHostAdminName(s.DB.QueryRow, name)
+}
+
+func checkHostAdminName(queryRow func(string, ...any) *sql.Row, name string) error {
+	// Ordinary usernames are ASCII and indexed with NOCASE. Account creation
+	// also uses EqualFold, which folds e.g. the Kelvin sign to ASCII K.
+	key := strings.Map(func(r rune) rune {
+		if r > unicode.MaxASCII {
+			if folded := unicode.SimpleFold(r); folded <= unicode.MaxASCII {
+				return folded
+			}
+		}
+		return r
+	}, name)
+	// Soft deletion retains the username and its unique reservation.
+	var taken bool
+	if err := queryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE username=?)`, key).Scan(&taken); err != nil {
+		return errors.New("无法核对管理员账号，请重试。")
+	}
+	if taken {
+		return errors.New("该名称已由普通账号使用，请换一个管理员账号。")
+	}
+	return nil
 }
 
 // ApplyHostChange makes the SQLite commit the sole decision point. The caller
@@ -25,8 +55,13 @@ func (s *Store) ApplyHostChange(change HostChange, publish func() error) (bool, 
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS host_commit (slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL)`); err != nil {
 		return false, err
 	}
-	if change.AdminChanged {
+	if change.AdminChanged || change.RemoteAdminChanged {
 		if err := revokeHostAdmin(tx); err != nil {
+			return false, err
+		}
+	}
+	if change.NewAdminUsername != "" {
+		if err := checkHostAdminName(tx.QueryRow, change.NewAdminUsername); err != nil {
 			return false, err
 		}
 	}
@@ -52,19 +87,6 @@ func (s *Store) ApplyHostChange(change HostChange, publish func() error) (bool, 
 		return false, err
 	}
 	return enabled, tx.Commit()
-}
-
-func revokeHostAdmin(tx *sql.Tx) error {
-	for _, query := range []string{
-		`DELETE FROM download_leases WHERE role='admin' AND source='session'`,
-		`DELETE FROM upload_leases WHERE role='admin' AND source='session'`,
-		`DELETE FROM sessions WHERE role='admin'`,
-	} {
-		if _, err := tx.Exec(query); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func applyHostGuest(tx *sql.Tx, change HostChange) (bool, error) {

@@ -22,8 +22,8 @@ func (s *Server) registerUploadTransfer(c *fiber.Ctx, rec *transferRecord, expec
 	s.transferGateMu.RLock()
 	defer s.transferGateMu.RUnlock()
 	currentDir, ok := s.cfg().Dir(rec.DirID)
-	if !ok || !currentDir.AllowUpload || !resourceAuthorizationFingerprintMatches(expectedFingerprint, currentDir) {
-		return fiber.NewError(fiber.StatusForbidden, "上传资源已变化，请重新开始上传。")
+	if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(expectedFingerprint, currentDir) {
+		return fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
 	}
 	if !s.transfers.hasBoundUploadPermit(rec.PermitID, rec.DirID, expectedFingerprint) {
 		return s.uploadAdmissionError(c, errUploadScopedCapacity)
@@ -46,10 +46,13 @@ func (s *Server) acquireUploadPermit(c *fiber.Ctx, dirID, expectedFingerprint, o
 	}}
 	s.transferGateMu.RLock()
 	defer s.transferGateMu.RUnlock()
+	if s.runtime != nil && s.runtime.forceStop {
+		return "", fiber.ErrServiceUnavailable
+	}
 	if dirID != "" {
 		currentDir, ok := s.cfg().Dir(dirID)
-		if !ok || !currentDir.AllowUpload || !resourceAuthorizationFingerprintMatches(expectedFingerprint, currentDir) {
-			return "", fiber.NewError(fiber.StatusForbidden, "上传资源已变化，请重新开始上传。")
+		if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(expectedFingerprint, currentDir) {
+			return "", fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
 		}
 	}
 	limits := s.cfg().Abuse.Uploads
@@ -63,8 +66,8 @@ func (s *Server) bindUploadPermit(c *fiber.Ctx, permitID string, dir config.Dir,
 	s.transferGateMu.RLock()
 	defer s.transferGateMu.RUnlock()
 	currentDir, ok := s.cfg().Dir(dir.ID)
-	if !ok || !currentDir.AllowUpload || !resourceAuthorizationFingerprintMatches(expectedFingerprint, currentDir) {
-		return fiber.NewError(fiber.StatusForbidden, "上传资源已变化，请重新开始上传。")
+	if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(expectedFingerprint, currentDir) {
+		return fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
 	}
 	if err := s.transfers.bindUploadPermit(permitID, dir.ID, expectedFingerprint, s.cfg().Abuse.Uploads.PerResource); err != nil {
 		return s.uploadAdmissionError(c, err)
@@ -75,9 +78,9 @@ func (s *Server) bindUploadPermit(c *fiber.Ctx, permitID string, dir config.Dir,
 func (s *Server) uploadAdmissionError(c *fiber.Ctx, err error) error {
 	c.Set("Retry-After", "5")
 	if errors.Is(err, errUploadGlobalCapacity) {
-		return newCodedAPIError(fiber.StatusServiceUnavailable, "upload_capacity_exhausted", "上传并发容量已满，请稍后重试。")
+		return newCodedAPIError(fiber.StatusServiceUnavailable, "upload_capacity_exhausted", "同时上传的任务已达上限，请稍后重试。")
 	}
-	return newCodedAPIError(fiber.StatusTooManyRequests, "upload_concurrency_limited", "当前资源或凭据的并发上传已达上限。")
+	return newCodedAPIError(fiber.StatusTooManyRequests, "upload_concurrency_limited", "同时上传的任务已达上限，请稍后重试。")
 }
 
 func (s *Server) commitUploadCandidate(ctx context.Context, permitID, dirID, expectedFingerprint string, tmp *uploadTemp, destinationPath string) (bool, error) {
@@ -85,16 +88,11 @@ func (s *Server) commitUploadCandidate(ctx context.Context, permitID, dirID, exp
 		s.beforeUploadFinalCommit()
 	}
 	stagingPath := tmp.path
-	// Check the pinned file after the hook and any durable authorization
-	// work, immediately before each no-replace operation.
-	publish := func() (bool, error) {
-		if !sameUploadFile(stagingPath, tmp.info) {
-			return false, fiber.ErrForbidden
-		}
-		return promoteUploadNoReplace(stagingPath, destinationPath)
-	}
 	s.transferGateMu.RLock()
 	defer s.transferGateMu.RUnlock()
+	if s.runtime != nil && s.runtime.forceStop {
+		return false, fiber.ErrServiceUnavailable
+	}
 	if ctx != nil {
 		select {
 		case <-ctx.Done():
@@ -104,11 +102,19 @@ func (s *Server) commitUploadCandidate(ctx context.Context, permitID, dirID, exp
 	}
 	permit, bound := s.transfers.boundUploadPermit(permitID, dirID, expectedFingerprint)
 	if !bound {
-		return false, fiber.NewError(fiber.StatusForbidden, "上传资源已变化，请重新开始上传。")
+		return false, fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
 	}
 	currentDir, ok := s.cfg().Dir(dirID)
-	if !ok || !currentDir.AllowUpload || !resourceAuthorizationFingerprintMatches(expectedFingerprint, currentDir) {
-		return false, fiber.NewError(fiber.StatusForbidden, "上传资源已变化，请重新开始上传。")
+	if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(expectedFingerprint, currentDir) {
+		return false, fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
+	}
+	// Recheck both the selection and pinned file after any durable
+	// authorization work, immediately before each no-replace operation.
+	publish := func() (bool, error) {
+		if !s.resourceRootCurrent(currentDir) || !sameUploadFile(stagingPath, tmp.info) {
+			return false, fiber.ErrForbidden
+		}
+		return promoteUploadNoReplace(stagingPath, destinationPath)
 	}
 	leaseID := permit.leaseID
 	if leaseID == 0 {
@@ -176,7 +182,7 @@ func (s *Server) checkUploadDiskReserve(c *fiber.Ctx, path string, declaredSize 
 	}
 	if available < reserve || declared > available-reserve {
 		c.Set("Retry-After", "60")
-		return newCodedAPIError(fiber.StatusServiceUnavailable, "storage_reserve_unavailable", "存储空间不足以安全开始上传，请稍后重试。")
+		return newCodedAPIError(fiber.StatusServiceUnavailable, "storage_reserve_unavailable", "存储空间不足，无法开始上传。")
 	}
 	return nil
 }

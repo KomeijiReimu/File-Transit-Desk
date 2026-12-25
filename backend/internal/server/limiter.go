@@ -57,7 +57,7 @@ func (s *Server) checkTokenCreationRate(c *fiber.Ctx, sessionID string) error {
 	cfg := s.cfg().Abuse.Creation
 	limiter := s.windowRateLimiter()
 	if allowed, retry := limiter.AllowMany([]limitSpec{{Key: "token-global", Limit: cfg.TokenGlobalPerMinute, Window: time.Minute}, {Key: "token-session:" + sessionID, Limit: cfg.TokenPerSessionPerMinute, Window: time.Minute}}); !allowed {
-		return creationRateError(c, retry, "token_create_rate_limited", "令牌创建过于频繁，请稍后重试。")
+		return creationRateError(c, retry, "token_create_rate_limited", "创建分享链接过于频繁，请稍后重试。")
 	}
 	return nil
 }
@@ -70,7 +70,7 @@ func (s *Server) checkLeaseCreationRate(c *fiber.Ctx, owner string, public bool)
 		specs = append(specs, limitSpec{Key: "lease-public-ip:" + s.clientIP(c), Limit: cfg.PublicLeasePerIPPerMinute, Window: time.Minute})
 	}
 	if allowed, retry := limiter.AllowMany(specs); !allowed {
-		return creationRateError(c, retry, "lease_create_rate_limited", "票据创建过于频繁，请稍后重试。")
+		return creationRateError(c, retry, "lease_create_rate_limited", "传输请求过于频繁，请稍后重试。")
 	}
 	return nil
 }
@@ -82,7 +82,7 @@ func creationRateError(c *fiber.Ctx, retry time.Duration, code, message string) 
 
 func outstandingLeaseError(c *fiber.Ctx) error {
 	c.Set("Retry-After", "30")
-	return newCodedAPIError(fiber.StatusTooManyRequests, "outstanding_lease_limit", "待使用票据数量已达上限，请稍后重试。")
+	return newCodedAPIError(fiber.StatusTooManyRequests, "outstanding_lease_limit", "等待开始的传输过多，请稍后重试。")
 }
 
 func (s *Server) creationStoreError(c *fiber.Ctx, err error) error {
@@ -93,7 +93,7 @@ func (s *Server) creationStoreError(c *fiber.Ctx, err error) error {
 		return outstandingLeaseError(c)
 	}
 	if errors.Is(err, store.ErrActiveTokenLimitReached) {
-		return newCodedAPIError(fiber.StatusForbidden, "active_token_limit_reached", "活跃令牌数量已达上限。")
+		return newCodedAPIError(fiber.StatusForbidden, "active_token_limit_reached", "可用的分享链接已达上限，请先撤销不再使用的链接。")
 	}
 	return err
 }

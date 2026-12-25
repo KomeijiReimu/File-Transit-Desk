@@ -172,30 +172,30 @@ func TestHostProfiles(t *testing.T) {
 	port, l := localPort(t)
 	_ = l.Close()
 	server.Port = port
-	server.Password = "weak"
+	server.Password = ""
 	if err := c.Save(server); err == nil || c.State().AdminConfigured {
-		t.Fatal("weak password accepted")
+		t.Fatal("missing initial password accepted")
 	}
-	server.Password, server.GuestPassword = "Host-test-12345", "Guest-test-12345"
+	server.Password, server.GuestPassword = "1234", "5678"
 	if err := c.Save(server); err != nil {
 		t.Fatal(err)
 	}
 	s := c.State()
 	state, _ := json.Marshal(s)
-	if !s.AdminConfigured || !s.GuestEnabled || strings.Contains(string(state), "test-12345") || strings.Contains(string(state), "argon2") {
+	if !s.AdminConfigured || !s.GuestEnabled || strings.Contains(string(state), `"password"`) || strings.Contains(string(state), `"guestPassword"`) || strings.Contains(string(state), "argon2") {
 		t.Fatal("bad credential state")
 	}
 	for _, name := range []string{"config.yaml", "settings.yaml", "host.yaml"} {
 		data, err := os.ReadFile(filepath.Join(root, "private", name))
-		if err != nil || strings.Contains(string(data), "test-12345") || strings.Contains(string(data), "argon2id") != (name == "config.yaml") {
+		if err != nil || strings.Contains(string(data), "password: 1234") || strings.Contains(string(data), "password: 5678") || strings.Contains(string(data), "argon2id") != (name == "config.yaml") {
 			t.Fatalf("credential storage: %s %v", name, err)
 		}
 	}
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
-	request(t, c, "POST", "/api/auth/admin-login", `{"username":"admin","password":"Host-test-12345"}`, 200)
-	request(t, c, "POST", "/api/auth/account-login", `{"username":"guest","password":"Guest-test-12345"}`, 200)
+	request(t, c, "POST", "/api/auth/admin-login", `{"username":"admin","password":"1234"}`, 200)
+	request(t, c, "POST", "/api/auth/account-login", `{"username":"guest","password":"5678"}`, 200)
 	stop(t, c)
 	next := c.State().Settings
 	next.Password, next.DisableGuest = "Replaced-pass-123", true

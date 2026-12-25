@@ -1,13 +1,18 @@
 package config
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 
+	"filetrans-backend/internal/security"
 	"gopkg.in/yaml.v3"
 )
 
@@ -47,12 +52,29 @@ func SaveHostConfig(path string, c *Config, credentialsChanged bool) error {
 	return writeFileAtomic(path, data, 0600)
 }
 
-// SaveHostProfile stores the mode selector and quick profile, never credentials.
+// SaveHostProfile updates the original token-only profile. Its resources are
+// deliberately separate from the ones an anonymous visitor can browse.
 func SaveHostProfile(path string, mode, host string, port int, resources []Dir) error {
-	if mode != "quick" && mode != "server" {
-		return errors.New("请选择快速分享或长期服务。")
+	p, err := LoadHostProfile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	data, err := yaml.Marshal(HostProfile{Mode: mode, Host: host, Port: port, Resources: resources})
+	p.SelectLegacy(mode, host, port, resources)
+	return p.Save(path)
+}
+
+// SelectLegacy must not reactivate a dormant visitor policy just because a
+// token-only client selected quick sharing after an account service was used.
+func (p *HostProfile) SelectLegacy(mode, host string, port int, resources []Dir) {
+	p.TokenOnly = mode == "quick" && p.Visitor != nil && (p.Mode == "server" || p.TokenOnly)
+	p.Mode, p.Host, p.Port, p.Resources = mode, host, port, resources
+}
+
+func (p HostProfile) Save(path string) error {
+	if p.Mode != "quick" && p.Mode != "server" {
+		return errors.New("请选择访问方式。")
+	}
+	data, err := yaml.Marshal(p)
 	if err != nil {
 		return err
 	}
@@ -60,10 +82,127 @@ func SaveHostProfile(path string, mode, host string, port int, resources []Dir) 
 }
 
 type HostProfile struct {
-	Mode      string
-	Host      string
-	Port      int
-	Resources []Dir
+	Mode            string
+	Host            string
+	Port            int
+	Resources       []Dir
+	TokenOnly       bool         `yaml:"token_only,omitempty"`
+	ServiceAutoHost bool         `yaml:"service_auto_host,omitempty"`
+	ServicePaused   []Dir        `yaml:"service_paused,omitempty"`
+	RemoteAdmin     *bool        `yaml:"remote_admin,omitempty"`
+	AdminLocalOnly  bool         `yaml:"admin_local_only,omitempty"`
+	Visitor         *HostVisitor `yaml:"visitor,omitempty"`
+}
+
+type HostVisitor struct {
+	Version         int
+	Access          string
+	PasswordHash    string `yaml:"password_hash,omitempty"`
+	Chat            bool   `yaml:"chat,omitempty"`
+	AutoHost        bool   `yaml:"auto_host"`
+	Host            string
+	Port            int
+	UploadMaxMB     int `yaml:"upload_max_mb"`
+	UploadMaxFileMB int `yaml:"upload_max_file_mb"`
+	Resources       []Dir
+	Paused          []Dir `yaml:"paused,omitempty"`
+}
+
+const HostVisitorVersion = 1
+
+func ValidateHostLimits(total, file int) error {
+	maxMB := maxUploadLimitMB
+	if strconv.IntSize == 32 {
+		maxMB = 2047
+	}
+	if total < 1 || total > maxMB {
+		return fmt.Errorf("每次上传的总量上限须在 1 至 %d MB 之间。", maxMB)
+	}
+	if file < 1 || file > total {
+		return errors.New("单个文件的上限至少为 1 MB，且不能超过每次上传的总量上限。")
+	}
+	return nil
+}
+
+func validHostAddress(host string, port int) bool {
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Zone() == "" && !ip.Is4In6() && (ip.IsLoopback() || ip.IsGlobalUnicast() || host == "0.0.0.0") && port >= 1 && port <= 65535
+}
+
+// Check the file's structure without opening a deactivated profile's paths.
+// Disconnected disks are not corruption, and are checked again on activation.
+func validHostResources(resources []Dir) bool {
+	seen := make(map[string]bool, len(resources))
+	for _, d := range resources {
+		if !validResourceID(d.ID) || seen[d.ID] || !filepath.IsAbs(d.Path) || !d.AllowDownload && !d.AllowUpload {
+			return false
+		}
+		if d.Type != ResourceDirectory && (d.Type != ResourceFile || d.AllowUpload) {
+			return false
+		}
+		seen[d.ID] = true
+	}
+	return resources != nil
+}
+
+func restorePaused(paused []Dir) bool {
+	if len(paused) != 0 && !validHostResources(paused) {
+		return false
+	}
+	for i := range paused {
+		paused[i].Disabled = true
+	}
+	return true
+}
+
+// A missing visitor block is legacy, not consent to publish the token profile.
+// A present but unreadable policy must never be interpreted as open access.
+func (v HostVisitor) valid() bool {
+	if v.Version != HostVisitorVersion || !validHostAddress(v.Host, v.Port) || !validHostResources(v.Resources) || ValidateHostLimits(v.UploadMaxMB, v.UploadMaxFileMB) != nil {
+		return false
+	}
+	return v.Access == "open" && v.PasswordHash == "" || v.Access == "password" && security.Validate(v.PasswordHash) == nil
+}
+
+func LoadHostProfile(path string) (HostProfile, error) {
+	var p HostProfile
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return p, err
+	}
+	if !fi.Mode().IsRegular() {
+		return p, ErrInvalidConfig
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return p, err
+	}
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	d.KnownFields(true)
+	if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF || (p.Mode != "quick" && p.Mode != "server") || !validHostAddress(p.Host, p.Port) || !validHostResources(p.Resources) {
+		return HostProfile{}, ErrInvalidConfig
+	}
+	// A generated bootstrap credential must never inherit legacy remote access.
+	if p.AdminLocalOnly && (p.RemoteAdmin == nil || *p.RemoteAdmin) {
+		return HostProfile{}, ErrInvalidConfig
+	}
+	if p.Visitor != nil {
+		if !p.Visitor.valid() || !restorePaused(p.Visitor.Paused) {
+			return HostProfile{}, ErrInvalidConfig
+		}
+	}
+	if p.Visitor == nil || p.RemoteAdmin == nil {
+		// Null decodes to nil just like an absent block. Only truly absent
+		// fields get the pre-policy defaults.
+		var fields map[string]yaml.Node
+		if yaml.Unmarshal(data, &fields) != nil || p.Visitor == nil && fields["visitor"].Kind != 0 || p.RemoteAdmin == nil && fields["remote_admin"].Kind != 0 {
+			return HostProfile{}, ErrInvalidConfig
+		}
+	}
+	if !restorePaused(p.ServicePaused) {
+		return HostProfile{}, ErrInvalidConfig
+	}
+	return p, nil
 }
 
 const hostMarker = ".host-pending.json"
@@ -71,8 +210,8 @@ const hostBackup = ".host-rollback"
 
 var hostFiles = [...]string{"config.yaml", "settings.yaml", "settings.yaml.bak", "host.yaml"}
 
-// HostJournal only stores file identities. Credential bytes remain in a private
-// bootstrap copy, never in the marker, the quick profile, or settings.yaml.
+// HostJournal stores only file identities. Hashes remain in the private copies
+// of the bootstrap and visitor profiles, never in the marker or settings.yaml.
 type HostJournal struct {
 	ID       string
 	HadDB    bool
@@ -114,7 +253,7 @@ func BeginHostSave(dir, id string) (*HostJournal, error) {
 	if fi, err := os.Lstat(filepath.Join(dir, "server.db")); err == nil && fi.Mode().IsRegular() {
 		j.HadDB = true
 	} else if !os.IsNotExist(err) {
-		return nil, errors.New("长期服务数据库不可用。")
+		return nil, errors.New("账号数据库不可用。")
 	}
 	if !j.HadDB {
 		for _, suffix := range []string{"-journal", "-shm", "-wal"} {

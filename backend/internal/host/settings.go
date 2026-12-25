@@ -1,14 +1,15 @@
 package host
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"filetrans-backend/internal/config"
@@ -16,7 +17,6 @@ import (
 	"filetrans-backend/internal/security"
 	"filetrans-backend/internal/server"
 	"filetrans-backend/internal/store"
-	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -25,20 +25,52 @@ const (
 )
 
 type Settings struct {
-	Mode          string       `json:"mode"`
-	Host          string       `json:"host"`
-	Port          int          `json:"port"`
-	Username      string       `json:"username"`
-	Password      string       `json:"password,omitempty"`
-	Resources     []config.Dir `json:"resources"`
-	GuestPassword string       `json:"guestPassword,omitempty"`
-	DisableGuest  bool         `json:"disableGuest,omitempty"`
+	Revision                     string       `json:"revision,omitempty" yaml:"-"`
+	RegistrationEnabled          bool         `json:"registrationEnabled"`
+	RegistrationApprovalRequired bool         `json:"registrationApprovalRequired"`
+	TOTPEnabled                  bool         `json:"totpEnabled"`
+	TOTPConfigured               bool         `json:"totpConfigured"`
+	RemoteAdmin                  bool         `json:"remoteAdmin"`
+	VisitorChat                  bool         `json:"visitorChat,omitempty"`
+	Mode                         string       `json:"mode"`
+	Access                       string       `json:"access"`
+	AccessPassword               string       `json:"accessPassword,omitempty"`
+	AutoHost                     bool         `json:"autoHost"`
+	UploadMaxMB                  int          `json:"uploadMaxMB"`
+	UploadMaxFileMB              int          `json:"uploadMaxFileMB"`
+	Host                         string       `json:"host"`
+	Port                         int          `json:"port"`
+	Username                     string       `json:"username"`
+	Password                     string       `json:"password,omitempty"`
+	Resources                    []config.Dir `json:"resources"`
+	GuestPassword                string       `json:"guestPassword,omitempty"`
+	DisableGuest                 bool         `json:"disableGuest,omitempty"`
+}
+
+func (s Settings) accountPolicy() config.AccountPolicy {
+	return config.AccountPolicy{RegistrationEnabled: s.RegistrationEnabled,
+		RegistrationApprovalRequired: s.RegistrationApprovalRequired, TOTPEnabled: s.TOTPEnabled}
+}
+
+func (c *Controller) adminConfigured() bool {
+	return !c.disk.AdminLocalOnly && c.profiles[service].Auth.Admin.PasswordHash != ""
+}
+
+func (c *Controller) remoteAdmin() bool {
+	if c.disk.RemoteAdmin != nil {
+		return *c.disk.RemoteAdmin
+	}
+	// An existing pre-policy account service was remotely managed. A new
+	// one only enables remote administration by explicit opt-in.
+	return !c.desk || c.adminConfigured()
 }
 
 func (c *Controller) inbox(mode string) string {
 	name := "inbox"
 	if mode == service {
 		name = "server-inbox"
+	} else if c.desk {
+		name = "desk-inbox"
 	}
 	return filepath.Join(filepath.Dir(c.private), name)
 }
@@ -63,43 +95,79 @@ func (c *Controller) profilePath() string { return filepath.Join(c.private, "hos
 func (c *Controller) loadProfiles() {
 	c.mode = quick
 	c.profiles = map[string]*config.Config{quick: c.defaults(quick), service: c.defaults(service)}
+	c.disk = config.HostProfile{Mode: quick, Host: "127.0.0.1", Port: c.profiles[quick].Server.Port, Resources: []config.Dir{}}
+	if !c.desk {
+		c.disk.Resources = c.profiles[quick].Resources()
+	}
 	if _, err := c.recoverHostSave(); err != nil {
 		c.blockServiceRecovery(err)
 		return
 	}
-	data, err := os.ReadFile(c.profilePath())
-	var p config.HostProfile
-	if err == nil && yaml.Unmarshal(data, &p) == nil && c.profiles[p.Mode] != nil && p.Host != "" && p.Port > 0 && p.Port <= 65535 {
-		c.mode = p.Mode
+	p, err := config.LoadHostProfile(c.profilePath())
+	if err == nil {
+		c.mode, c.disk = p.Mode, p
+		if c.desk && p.TokenOnly {
+			c.mode = service
+		}
 		cfg := c.profiles[quick]
-		cfg.Server.Host, cfg.Server.Port = p.Host, p.Port
-		cfg.SetResources(p.Resources)
+		if !c.desk {
+			cfg.Server.Host, cfg.Server.Port = p.Host, p.Port
+			cfg.SetResources(p.Resources)
+		} else if v := p.Visitor; v != nil {
+			cfg.Server.Host, cfg.Server.Port = v.Host, v.Port
+			cfg.Storage.UploadMaxMB, cfg.Storage.UploadMaxFileMB = v.UploadMaxMB, v.UploadMaxFileMB
+			cfg.SetResources(v.Resources)
+			if err := server.ValidateHostPaused(cfg.Resources(), v.Paused); err != nil {
+				c.profileErr = err
+			}
+		}
 	} else if !os.IsNotExist(err) {
-		c.profileErr = fmt.Errorf("无法读取 %s。本次只能临时使用快速分享，修复后请重启应用。", c.profilePath())
+		c.profileErr = fmt.Errorf("无法读取 %s。请修复设置后重启应用。", c.profilePath())
 	}
 	// Orphaned settings or a database are a damaged service profile, not a new one.
-	for _, file := range []string{"config.yaml", "settings.yaml", "server.db"} {
-		if _, err := os.Lstat(filepath.Join(c.private, file)); c.mode == service || !os.IsNotExist(err) {
+	for _, file := range []string{"config.yaml", "settings.yaml", "settings.yaml.bak", "server.db", "server.db-wal", "server.db-shm", "server.db-journal"} {
+		if _, err := os.Lstat(filepath.Join(c.private, file)); c.mode == service || c.disk.AdminLocalOnly || c.disk.ServiceAutoHost || len(c.disk.ServicePaused) != 0 || !os.IsNotExist(err) {
+			if c.desk && c.disk.Visitor == nil {
+				c.mode = service
+			}
 			c.refreshService()
-			return
+			break
+		}
+	}
+	if c.desk {
+		host := lanHost()
+		for mode, cfg := range c.profiles {
+			if c.autoHost(mode) {
+				cfg.Server.Host = host
+			}
 		}
 	}
 }
 
 func (c *Controller) refreshService() {
 	if err := c.loadService(); err != nil {
-		c.mode = quick
-		c.serviceErr = fmt.Errorf("无法读取长期服务配置或数据库，已切换到快速分享。请检查 %s 下的 config.yaml、settings.yaml 和 server.db，修复后重启应用。", c.private)
+		if !c.desk {
+			c.mode = quick
+		}
+		c.serviceErr = fmt.Errorf("无法读取账号设置或数据库。请检查 %s 下的 config.yaml、settings.yaml 和 server.db，修复后重启应用。", c.private)
 	}
 }
 
 func (c *Controller) loadService() error {
+	for _, file := range []string{"config.yaml", "settings.yaml", "server.db"} {
+		if fi, err := os.Lstat(filepath.Join(c.private, file)); err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+			return config.ErrInvalidConfig
+		}
+	}
 	cfg, err := config.Load(c.bootstrap())
 	if err != nil {
 		return err
 	}
 	if cfg.Legacy() || cfg.Database.Path != filepath.Join(c.private, "server.db") {
-		return errors.New("长期服务需要独立的管理员配置和本机数据库。")
+		return errors.New("账号登录需要独立的管理员配置和本机数据库。")
+	}
+	if err := server.ValidateHostPaused(cfg.Resources(), c.disk.ServicePaused); err != nil {
+		return err
 	}
 	st, err := store.Open(cfg.Database.Path, cfg.Audit.Retain)
 	if err != nil {
@@ -117,25 +185,74 @@ func (c *Controller) loadService() error {
 func (c *Controller) Profile(mode string) (Settings, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if mode == service && (c.serviceErr != nil || c.profileErr != nil) {
+	if (c.desk || mode == service) && (c.serviceErr != nil || c.profileErr != nil) {
 		return Settings{}, errors.Join(c.serviceErr, c.profileErr)
 	}
 	if c.profiles[mode] == nil {
-		return Settings{}, errors.New("请选择快速分享或长期服务。")
+		return Settings{}, errors.New("请选择访问方式。")
 	}
 	return c.profile(mode), nil
 }
 
 func (c *Controller) profile(mode string) Settings {
-	cfg := c.profiles[mode]
-	resources := cfg.Resources()
-	if c.run != nil && c.mode == mode {
-		resources = c.run.runtime.HostResources()
-	}
-	return Settings{Mode: mode, Host: cfg.Server.Host, Port: cfg.Server.Port, Username: cfg.Auth.Admin.Username, Resources: resources}
+	out, _ := c.profileSnapshot(mode)
+	return out
 }
 
-func (c *Controller) Save(in Settings) (err error) {
+func (c *Controller) profileSnapshot(mode string) (Settings, bool) {
+	cfg := c.profiles[mode]
+	guest := c.guest
+	resources := cfg.Resources()
+	policy, configured := cfg.Accounts, cfg.Auth.TOTPSecret != ""
+	total, file := cfg.Storage.UploadMaxMB, cfg.Storage.UploadMaxFileMB
+	if c.run != nil && c.mode == mode {
+		resources, total, file, policy, configured = c.run.runtime.HostResourceSnapshot()
+		if mode == service && !c.run.stopping {
+			if enabled, err := c.run.store.HostGuestEnabled(); err == nil {
+				guest = enabled
+			}
+		}
+	}
+	out := Settings{Mode: mode, Host: cfg.Server.Host, Port: cfg.Server.Port, Username: cfg.Auth.Admin.Username, Resources: resources,
+		AutoHost: c.autoHost(mode), UploadMaxMB: total, UploadMaxFileMB: file}
+	if mode == service {
+		out.Access = "accounts"
+		out.RegistrationEnabled = policy.RegistrationEnabled
+		out.RegistrationApprovalRequired = policy.RegistrationApprovalRequired
+		out.TOTPEnabled, out.TOTPConfigured = policy.TOTPEnabled, configured
+		out.RemoteAdmin = c.remoteAdmin()
+		out.Resources = append(out.Resources, c.disk.ServicePaused...)
+	} else if c.desk {
+		out.Access = "open"
+		if v := c.disk.Visitor; v != nil {
+			out.Access = v.Access
+			out.VisitorChat = v.Chat
+			out.Resources = append(out.Resources, v.Paused...)
+		}
+	}
+	if c.desk {
+		// Only hash the password-free output, never the input draft or disk
+		// profile. The generation invalidates drafts across restarts and moves.
+		data, _ := json.Marshal(struct {
+			Settings                                      Settings
+			Generation                                    string
+			AdminConfigured, AdminLocalOnly, GuestEnabled bool
+		}{out, c.managementIDLocked(), c.adminConfigured(), c.disk.AdminLocalOnly, guest})
+		sum := sha256.Sum256(data)
+		out.Revision = hex.EncodeToString(sum[:])
+	}
+	return out, guest
+}
+
+var errSettingsChanged = errors.New("设置已更改。请重新打开设置，确认最新内容后再保存。")
+
+func (c *Controller) Save(in Settings) error { return c.apply(in, false) }
+
+// Apply validates the proposed settings before retiring an idle runtime. A
+// visitor restart drops the whole in-memory identity and capability store.
+func (c *Controller) Apply(in Settings) error { return c.apply(in, true) }
+
+func (c *Controller) apply(in Settings, restart bool) (err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer func() {
@@ -145,26 +262,53 @@ func (c *Controller) Save(in Settings) (err error) {
 			c.lastErr = nil
 		}
 	}()
-	if c.closed || c.run != nil {
+	if c.closed || c.applying || c.run != nil && (!restart || c.run.stopping) {
 		return errors.New("请先停止服务，再保存设置。")
 	}
-	if in.Mode == service && c.serviceErr != nil {
+	if (c.desk || in.Mode == service) && c.serviceErr != nil {
 		return c.serviceErr
 	}
-	if in.Mode == service && c.profileErr != nil {
+	if (c.desk || in.Mode == service) && c.profileErr != nil {
 		return c.profileErr
 	}
-	old := c.profiles[in.Mode]
-	if old == nil {
-		return errors.New("请选择快速分享或长期服务。")
+	if c.profiles[in.Mode] == nil {
+		return errors.New("请选择访问方式。")
+	}
+	before := c.profile(c.mode)
+	target := before
+	if in.Mode != c.mode {
+		target = c.profile(in.Mode)
+	}
+	if in.Revision != "" && in.Revision != target.Revision {
+		return errSettingsChanged
+	}
+	if c.desk && in.Mode == service && in.TOTPEnabled && !target.TOTPConfigured {
+		return errors.New("请先配置动态口令密钥，再启用动态口令。")
+	}
+	if err := c.validateAccess(in); err != nil {
+		return err
+	}
+	if c.desk && in.AutoHost {
+		in.Host = lanHost()
 	}
 	endpoint, err := listenEndpoint(in.Host, in.Port)
 	if err != nil {
 		return err
 	}
-	resources := slices.Clone(in.Resources)
+	resources, paused, err := splitResources(target.Resources, in.Resources)
+	if err != nil {
+		return err
+	}
+	if len(paused) != 0 && !c.desk && in.Mode == quick {
+		return errors.New("请在控制中心暂停共享。")
+	}
+	savedPaths := make(map[string]string, len(target.Resources))
+	for _, saved := range target.Resources {
+		savedPaths[saved.ID] = saved.Path
+	}
 	for i := range resources {
 		d := &resources[i]
+		unchangedPath := d.ID != "" && savedPaths[d.ID] == d.Path
 		if d.ID == "" {
 			id, _, err := security.NewToken()
 			if err != nil {
@@ -182,51 +326,144 @@ func (c *Controller) Save(in Settings) (err error) {
 		if err != nil || !fsutil.ValidResourcePathText(real) {
 			return fmt.Errorf("无法打开共享路径：%s", d.Path)
 		}
+		// Only a new or explicitly changed selection may follow an alias.
+		// Re-resolving a saved canonical path must not silently retarget it.
+		if unchangedPath && real != d.Path {
+			return errors.New("共享路径已改变，请重新选择。")
+		}
 		d.Path = real
 		if strings.TrimSpace(d.Name) == "" {
 			d.Name = filepath.Base(real)
 		}
 	}
-	next := old.Clone()
-	next.Server.Host, next.Server.Port = endpoint.Host, endpoint.Port
+	next := c.profiles[in.Mode].Clone()
 	next.SetResources(resources)
 	if err := server.ValidateHostResources(next, c.bootstrap()); err != nil {
 		return err
 	}
-	if in.Mode == service {
-		return c.saveService(in, old, next)
+	if err := server.ValidateHostPaused(next.Resources(), paused); err != nil {
+		return err
 	}
-	if c.profileErr == nil {
-		if err := config.SaveHostProfile(c.profilePath(), in.Mode, next.Server.Host, next.Server.Port, next.Resources()); err != nil {
+	running := c.run != nil
+	if running {
+		// Filesystem validation may take time. Check again immediately before
+		// draining; stopForApply also catches writes finishing during drain.
+		if in.Revision != "" && c.profile(in.Mode).Revision != in.Revision {
+			return errSettingsChanged
+		}
+		if handled, err := c.applyVisitorResources(before, in, next, paused); handled {
 			return err
 		}
+		if err := c.stopForApply(before); err != nil {
+			return err
+		}
+		// Account settings can also be edited from the web. Use the freshly
+		// reloaded layered baseline so unrelated changes survive this save.
+		next = c.profiles[in.Mode].Clone()
+		next.SetResources(resources)
 	}
-	c.mode, c.profiles[quick] = in.Mode, next
+	next.Server.Host, next.Server.Port = endpoint.Host, endpoint.Port
+	if c.desk {
+		next.Storage.UploadMaxMB, next.Storage.UploadMaxFileMB = in.UploadMaxMB, in.UploadMaxFileMB
+	}
+	if in.Mode == service {
+		if err := c.saveService(in, c.profiles[service], next, paused); err != nil {
+			return err
+		}
+	} else if err := c.saveQuick(in, next, paused); err != nil {
+		return err
+	}
+	if running {
+		if err := c.startLocked(c.mode); err != nil {
+			return fmt.Errorf("设置已保存，但服务未启动：%w", err)
+		}
+	}
 	return nil
 }
 
-func (c *Controller) saveService(in Settings, old, next *config.Config) error {
+func (c *Controller) validateAccess(in Settings) error {
+	if c.desk {
+		if err := config.ValidateHostLimits(in.UploadMaxMB, in.UploadMaxFileMB); err != nil {
+			return err
+		}
+	}
+	if in.Mode == quick {
+		if !c.desk && in.Access == "" && in.AccessPassword == "" {
+			return nil
+		}
+		if !c.desk || in.Password != "" || in.GuestPassword != "" || in.DisableGuest {
+			return errors.New("请在账号登录设置中修改账号密码。")
+		}
+		switch in.Access {
+		case "open":
+			if in.AccessPassword != "" {
+				return errors.New("要设置访问密码，请选择「访问密码」。")
+			}
+		case "password":
+			if in.AccessPassword == "" && c.disk.Visitor != nil && c.disk.Visitor.Access == "password" {
+				return nil
+			}
+			if !validPassword(in.AccessPassword) {
+				return errors.New("请输入访问密码，最长 1024 字节。")
+			}
+		default:
+			return errors.New("请选择访问方式。")
+		}
+		return nil
+	}
+	if in.AccessPassword != "" || in.Access != "accounts" && (c.desk || in.Access != "") {
+		return errors.New("请选择账号登录。")
+	}
 	name := strings.TrimSpace(in.Username)
 	if name == "" || len(name) > 128 || strings.EqualFold(name, "guest") {
-		return errors.New("请输入管理员用户名，不能使用 guest。")
+		return errors.New("请输入管理员账号，不能使用 guest，且不能超过 128 字节。")
 	}
 	if in.DisableGuest && in.GuestPassword != "" {
-		return errors.New("停用 guest 时无需设置密码。")
+		return errors.New("停用访客账号时无需设置密码。")
 	}
-	if in.GuestPassword != "" && !validPassword(in.GuestPassword, 8) {
-		return errors.New("guest 密码至少需要 8 个字符，最长 1024 字节。")
+	if in.GuestPassword != "" && !validPassword(in.GuestPassword) {
+		return errors.New("访客密码不能为空，且不能超过 1024 字节。")
 	}
-	if in.Password != "" || old.Auth.Admin.PasswordHash == "" {
-		if !strongPassword(in.Password) || strings.EqualFold(in.Password, name) {
-			return errors.New("管理员密码至少需要 12 个字符，包含字母、数字、符号中的至少两类，且不能与用户名相同。")
+	if in.Password == "" && (!c.desk || in.RemoteAdmin) && !c.adminConfigured() {
+		return errors.New("请先设置管理员密码。")
+	}
+	if in.Password != "" && !validPassword(in.Password) {
+		return errors.New("请输入管理员密码，最长 1024 字节。")
+	}
+	// Reject known collisions before draining the account service. Registration
+	// may still finish during drain, so the save transaction rechecks the name.
+	if c.run != nil && c.mode == service && name != c.profiles[service].Auth.Admin.Username {
+		return c.run.store.CheckHostAdminName(name)
+	}
+	return nil
+}
+
+func (c *Controller) saveService(in Settings, old, next *config.Config, paused []config.Dir) error {
+	if c.desk {
+		next.Accounts = in.accountPolicy()
+	}
+	password := in.Password
+	localOnly := c.disk.AdminLocalOnly
+	if password != "" {
+		localOnly = false
+	} else if c.desk && !in.RemoteAdmin && old.Auth.Admin.PasswordHash == "" {
+		// The layered bootstrap requires a hash even when web administration
+		// is off. Never attach the generated secret to settings or responses.
+		var err error
+		password, _, err = security.NewToken()
+		if err != nil {
+			return err
 		}
-		hash, err := security.Hash([]byte(in.Password))
+		localOnly = true
+	}
+	if password != "" {
+		hash, err := security.Hash([]byte(password))
 		if err != nil {
 			return err
 		}
 		next.Auth.Admin.PasswordHash = hash
 	}
-	next.Auth.Admin.Username = name
+	next.Auth.Admin.Username = strings.TrimSpace(in.Username)
 	if _, err := next.NormalizedClone(); err != nil {
 		return err
 	}
@@ -234,35 +471,43 @@ func (c *Controller) saveService(in Settings, old, next *config.Config) error {
 	if err != nil {
 		return err
 	}
-	change := store.HostChange{ID: id, AdminChanged: old.Auth.Admin != next.Auth.Admin,
-		ResourceIDs: server.ChangedHostResourceIDs(old, next), DisableGuest: in.DisableGuest}
+	// Revoke at save time even if the service never starts disabled. On
+	// re-enable, also clear any grants left by an older version.
+	change := store.HostChange{
+		ID:                 id,
+		AdminChanged:       old.Auth.Admin != next.Auth.Admin,
+		RemoteAdminChanged: c.desk && c.remoteAdmin() != in.RemoteAdmin,
+		ResourceIDs:        server.ChangedHostResourceIDs(old, next),
+		DisableGuest:       in.DisableGuest,
+	}
+	// Older profiles can already have a colliding name. They must still be
+	// able to change the password, disable web administration or edit shares.
+	if old.Auth.Admin.Username != next.Auth.Admin.Username {
+		change.NewAdminUsername = next.Auth.Admin.Username
+	}
 	if in.GuestPassword != "" {
 		change.GuestHash, err = security.Hash([]byte(in.GuestPassword))
 		if err != nil {
 			return err
 		}
 	}
-	return c.commitService(next, change)
+	previous := c.disk
+	c.disk.AdminLocalOnly = localOnly
+	if c.desk {
+		// Keep the bool separate so the pointer never retains the input
+		// settings (which may contain plaintext credentials).
+		remote := in.RemoteAdmin
+		c.disk.RemoteAdmin = &remote
+	}
+	c.disk.Mode, c.disk.ServiceAutoHost, c.disk.TokenOnly = service, in.AutoHost, false
+	c.disk.ServicePaused = paused
+	if err := c.commitService(next, change); err != nil {
+		c.disk = previous
+		return err
+	}
+	return nil
 }
 
-func validPassword(value string, minLen int) bool {
-	return len(value) <= 1024 && utf8.ValidString(value) && utf8.RuneCountInString(strings.TrimSpace(value)) >= minLen
-}
-
-func strongPassword(password string) bool {
-	if !validPassword(password, 12) {
-		return false
-	}
-	var letter, number, symbol bool
-	for _, r := range password {
-		switch {
-		case unicode.IsLetter(r):
-			letter = true
-		case unicode.IsNumber(r):
-			number = true
-		case unicode.IsPunct(r) || unicode.IsSymbol(r):
-			symbol = true
-		}
-	}
-	return letter && number || letter && symbol || number && symbol
+func validPassword(value string) bool {
+	return len(value) <= 1024 && utf8.ValidString(value) && strings.TrimSpace(value) != ""
 }

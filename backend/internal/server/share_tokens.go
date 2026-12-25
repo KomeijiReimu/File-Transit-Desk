@@ -89,6 +89,9 @@ func (s *Server) listTokens(c *fiber.Ctx) error {
 	now := time.Now()
 	uploadMaxBytes := s.tokenUploadMaxBytes()
 	for _, t := range tokens {
+		if s.hostPausedID(t.DirID) {
+			continue
+		}
 		dto := tokenToDTO(t, now, uploadMaxBytes)
 		if dto.Valid {
 			if t.ResourceFingerprint == "" {
@@ -99,7 +102,7 @@ func (s *Server) listTokens(c *fiber.Ctx) error {
 				if !ok {
 					dto.Valid = false
 					dto.Reason = "resource_unavailable"
-				} else if !resourceAuthorizationFingerprintMatches(t.ResourceFingerprint, dir) {
+				} else if !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
 					dto.Valid = false
 					dto.Reason = "resource_binding_invalid"
 				} else if t.Type == "download" && !dir.AllowDownload || t.Type == "upload" && !dir.AllowUpload {
@@ -125,6 +128,9 @@ func (s *Server) createToken(c *fiber.Ctx) error {
 	dir, ok := s.cfg().Dir(dirID)
 	if !ok {
 		return fiber.ErrBadRequest
+	}
+	if !s.resourceRootCurrent(dir) {
+		return fiber.ErrForbidden
 	}
 	if in.Type != "download" && in.Type != "upload" {
 		return fiber.ErrBadRequest
@@ -160,7 +166,11 @@ func (s *Server) createToken(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	t := &store.Token{Hash: hash, Type: in.Type, DirID: dirID, Path: safePath, ResourceFingerprint: resourceAuthorizationFingerprint(dir), MaxUses: maxInt(in.MaxUses, in.MaxUsesOld), ExpiresAt: tokenExpiry(s.cfg(), in)}
+	fingerprint := s.checkedResourceFingerprint(dir)
+	if fingerprint == "" {
+		return fiber.ErrForbidden
+	}
+	t := &store.Token{Hash: hash, Type: in.Type, DirID: dirID, Path: safePath, ResourceFingerprint: fingerprint, MaxUses: maxInt(in.MaxUses, in.MaxUsesOld), ExpiresAt: tokenExpiry(s.cfg(), in)}
 	if err := s.store.CreateTokenLimited(t, s.cfg().Abuse.Creation.MaxActiveTokens); err != nil {
 		return s.creationStoreError(c, err)
 	}

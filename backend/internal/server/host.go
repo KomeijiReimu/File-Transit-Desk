@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"math"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"filetrans-backend/internal/config"
 	"filetrans-backend/internal/fsutil"
@@ -135,6 +137,18 @@ func (r *Runtime) HostActive() int {
 
 func (r *Runtime) HostResources() []config.Dir { return r.server.cfg().Resources() }
 
+// HostResourceSnapshot reads from one published configuration so a concurrent
+// web edit cannot produce a mixed revision. Never return the TOTP secret.
+func (r *Runtime) HostResourceSnapshot() ([]config.Dir, int, int, config.AccountPolicy, bool) {
+	cfg := r.server.cfg()
+	return cfg.Resources(), cfg.Storage.UploadMaxMB, cfg.Storage.UploadMaxFileMB, cfg.Accounts, cfg.Auth.TOTPSecret != ""
+}
+
+func (r *Runtime) HostUploadLimits() (totalMB, fileMB int) {
+	storage := r.server.cfg().Storage
+	return storage.UploadMaxMB, storage.UploadMaxFileMB
+}
+
 // HostTransfer deliberately excludes request, client and authorization details.
 type HostTransfer struct {
 	ID          string `json:"id"`
@@ -198,10 +212,25 @@ func (r *Runtime) HostCancel(id string) bool { return r.server.cancelActiveTrans
 // HostLink issues an ordinary short-lived public token. This entry point never
 // accepts a relative path, a directory listing, or an account session.
 func (r *Runtime) HostLink(expected config.Dir, kind string) (string, error) {
+	return r.HostLinkWithLimits(expected, kind, 0, 0)
+}
+
+// Zero keeps the configured TTL and unlimited uses. Unlike the web API,
+// reject a requested lifetime above policy instead of silently shortening it.
+func (r *Runtime) HostLinkWithLimits(expected config.Dir, kind string, minutes, uses int) (string, error) {
 	s := r.server
 	s.configWriteMu.Lock()
 	defer s.configWriteMu.Unlock()
 	cfg := s.cfg()
+	if minutes < 0 || int64(minutes) > math.MaxInt64/int64(time.Minute) ||
+		cfg.Tokens.MaxTTLSeconds > 0 && int64(minutes) > cfg.Tokens.MaxTTLSeconds/60 ||
+		minutes == 0 && cfg.Tokens.DefaultTTLSeconds > math.MaxInt64/int64(time.Second) {
+		return "", errors.New("分享有效期超出允许范围。")
+	}
+	// The desktop bridge and public token information use JSON numbers.
+	if uses < 0 || int64(uses) > 1<<53-1 {
+		return "", errors.New("分享次数超出允许范围。")
+	}
 	dir, ok := cfg.Dir(expected.ID)
 	if !ok || dir != expected {
 		return "", errors.New("共享内容已更改，请重新选择。")
@@ -223,7 +252,8 @@ func (r *Runtime) HostLink(expected config.Dir, kind string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	token := &store.Token{Hash: hash, Type: kind, DirID: dir.ID, ResourceFingerprint: resourceAuthorizationFingerprint(dir), ExpiresAt: tokenExpiry(cfg, tokenRequest{})}
+	token := &store.Token{Hash: hash, Type: kind, DirID: dir.ID, ResourceFingerprint: resourceAuthorizationFingerprint(dir),
+		MaxUses: uses, ExpiresAt: tokenExpiry(cfg, tokenRequest{TTLMinutes: int64(minutes)})}
 	if err := s.store.CreateTokenLimited(token, cfg.Abuse.Creation.MaxActiveTokens); err != nil {
 		return "", err
 	}

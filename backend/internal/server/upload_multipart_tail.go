@@ -41,7 +41,7 @@ func (r *leaseMultipartStream) Read(buf []byte) (int, error) {
 func (s *Server) readUploadField(part *multipart.Part, total *int64) ([]byte, error) {
 	value, err := io.ReadAll(io.LimitReader(part, 4097))
 	if err != nil {
-		return nil, fiber.NewError(fiber.StatusBadRequest, "上传请求读取失败，请重试。")
+		return nil, uploadReadFailed()
 	}
 	if len(value) > 4096 {
 		return nil, fiber.NewError(fiber.StatusRequestEntityTooLarge, "上传表单字段过大。")
@@ -63,10 +63,10 @@ func (s *Server) validateLeaseMultipartTail(reader *multipart.Reader, total int6
 			return nil
 		}
 		if err != nil {
-			return fiber.NewError(fiber.StatusBadRequest, "上传请求读取失败，请重试。")
+			return uploadReadFailed()
 		}
 		if part.FileName() != "" {
-			return fiber.NewError(fiber.StatusRequestEntityTooLarge, "每张上传票据只能上传一个文件。")
+			return fiber.NewError(fiber.StatusRequestEntityTooLarge, "这次传输只能上传一个文件。")
 		}
 		if _, err := s.readUploadField(part, &total); err != nil {
 			return err

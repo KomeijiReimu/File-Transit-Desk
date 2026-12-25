@@ -53,8 +53,9 @@ func (c *Controller) publishService(next *config.Config, change store.HostChange
 		if err := config.SaveHostConfig(c.bootstrap(), next, change.AdminChanged); err != nil {
 			return err
 		}
-		q := c.profiles[quick]
-		if err := config.SaveHostProfile(c.profilePath(), service, q.Server.Host, q.Server.Port, q.Resources()); err != nil {
+		p := c.disk
+		p.Mode = service
+		if err := p.Save(c.profilePath()); err != nil {
 			return err
 		}
 		// Keep the new layered baseline for future web edits, without opening
@@ -64,7 +65,7 @@ func (c *Controller) publishService(next *config.Config, change store.HostChange
 			return err
 		}
 		if cfg.Legacy() || cfg.Database.Path != next.Database.Path || cfg.Auth.Admin != next.Auth.Admin {
-			return errors.New("长期服务设置写入后校验失败。")
+			return errors.New("账号设置写入后校验失败。")
 		}
 		loaded = cfg
 		return nil
@@ -105,5 +106,5 @@ func (c *Controller) recoverHostSave() (bool, error) {
 
 func (c *Controller) blockServiceRecovery(err error) {
 	c.mode = quick
-	c.profileErr = fmt.Errorf("上次保存的长期服务设置尚未恢复，无法确认口令是否已变更。请检查 %s 并重启应用。本次仅可临时使用快速分享：%w", c.private, err)
+	c.profileErr = fmt.Errorf("上次保存的账号设置尚未恢复，无法确认密码是否已更改。请检查 %s 并重启应用：%w", c.private, err)
 }

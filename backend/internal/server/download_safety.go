@@ -102,10 +102,10 @@ func downloadFileSafetyError(err error) error {
 func downloadHashRequestError(c *fiber.Ctx, err error) error {
 	if errors.Is(err, errDownloadHashCapacity) {
 		c.Set("Retry-After", "2")
-		return newCodedAPIError(fiber.StatusServiceUnavailable, "download_hash_capacity_exhausted", "下载内容校验繁忙，请稍后重试。")
+		return newCodedAPIError(fiber.StatusServiceUnavailable, "download_hash_capacity_exhausted", "下载服务繁忙，请稍后重试。")
 	}
 	if errors.Is(err, errDownloadHashPanicked) {
-		return newCodedAPIError(fiber.StatusInternalServerError, "download_hash_failed", "下载内容校验失败，请稍后重试。")
+		return newCodedAPIError(fiber.StatusInternalServerError, "download_hash_failed", "无法验证下载文件，请稍后重试。")
 	}
 	return downloadFileSafetyError(err)
 }

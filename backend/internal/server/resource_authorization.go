@@ -331,7 +331,10 @@ func (s *Server) warnLegacyResourcesOutsideAllowlist() {
 }
 
 func resourceAuthorizationFingerprint(dir config.Dir) string {
-	canonical := canonicalResourcePath(dir.Path)
+	return fingerprintAtPath(dir, canonicalResourcePath(dir.Path))
+}
+
+func fingerprintAtPath(dir config.Dir, canonical string) string {
 	material := strings.Join([]string{
 		"v1",
 		dir.ID,
@@ -360,8 +363,35 @@ func resourceVersion(fingerprint string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func resourceAuthorizationFingerprintMatches(stored string, dir config.Dir) bool {
-	return stored != "" && stored == resourceAuthorizationFingerprint(dir)
+// The host saves a canonical selection, not a link to follow. Check the
+// original spelling before resolving any child against a possibly new root.
+// Standalone configuration files may deliberately use aliases or lazy roots.
+func (s *Server) resourceRootCurrent(dir config.Dir) bool {
+	if s.hostPrivateDir == "" {
+		return true
+	}
+	real, err := filepath.EvalSymlinks(dir.Path)
+	if err != nil || real != dir.Path {
+		return false
+	}
+	info, err := os.Lstat(real)
+	return err == nil && (dir.Type == config.ResourceDirectory && info.IsDir() || dir.Type == config.ResourceFile && info.Mode().IsRegular())
+}
+
+// Hosted roots are already canonical. Never recompute a binding from a new
+// symlink target, or fall back to the saved string when the root is missing.
+func (s *Server) checkedResourceFingerprint(dir config.Dir) string {
+	if s.hostPrivateDir == "" {
+		return resourceAuthorizationFingerprint(dir)
+	}
+	if !s.resourceRootCurrent(dir) {
+		return ""
+	}
+	return fingerprintAtPath(dir, dir.Path)
+}
+
+func (s *Server) matchesResourceBinding(stored string, dir config.Dir) bool {
+	return stored != "" && stored == s.checkedResourceFingerprint(dir)
 }
 
 func canonicalResourcePath(path string) string {
@@ -391,6 +421,9 @@ func (s *Server) dirByID(dirID string) (config.Dir, error) {
 	dir, ok := s.cfg().Dir(dirID)
 	if !ok {
 		return dir, fiber.ErrNotFound
+	}
+	if !s.resourceRootCurrent(dir) {
+		return config.Dir{}, fiber.ErrForbidden
 	}
 	return dir, nil
 }

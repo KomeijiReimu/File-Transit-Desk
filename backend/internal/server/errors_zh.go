@@ -2,6 +2,18 @@ package server
 
 import "net/http"
 
+func uploadStreamUnavailable() error {
+	return newCodedAPIError(http.StatusBadRequest, "upload_stream_unavailable", "上传连接不可用，请稍后重试。")
+}
+
+func uploadReadFailed() error {
+	return newCodedAPIError(http.StatusBadRequest, "upload_read_failed", "上传请求读取失败，请重试。")
+}
+
+func uploadSizeMismatch() error {
+	return newCodedAPIError(http.StatusBadRequest, "upload_size_mismatch", "文件大小与开始上传时不一致，请重新选择文件。")
+}
+
 func localizedHTTPError(status int, message string) string {
 	if message != http.StatusText(status) {
 		return message
@@ -10,7 +22,7 @@ func localizedHTTPError(status int, message string) string {
 	case 400:
 		return "请求参数无效，请检查后重试。"
 	case 401:
-		return "登录状态或访问凭据无效，请重新登录或获取新的访问链接。"
+		return "访问状态已失效，请重新打开共享页面或获取新链接。"
 	case 403:
 		return "没有执行此操作的权限。"
 	case 404:

@@ -52,6 +52,9 @@ func (s *Server) startUploadLease(hash, permitID string) (store.UploadLease, err
 	// redemption won first, even when the body has not started streaming yet.
 	s.transferGateMu.RLock()
 	defer s.transferGateMu.RUnlock()
+	if s.runtime != nil && s.runtime.forceStop {
+		return store.UploadLease{}, fiber.ErrServiceUnavailable
+	}
 	lease, err := s.store.ReserveUploadLease(hash, time.Now())
 	if err == nil && permitID != "" {
 		s.transfers.attachUploadLease(permitID, lease.ID)

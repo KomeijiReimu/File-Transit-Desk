@@ -64,7 +64,7 @@ func (s *Server) triggerUploadTempCleanup(request uploadTempCleanupRequest) bool
 		default:
 		}
 	}
-	request.Roots = canonicalCleanupRoots(request.Roots)
+	request.Roots = s.canonicalCleanupRoots(request.Roots)
 	s.uploadCleanupMu.Lock()
 	if s.uploadCleanupRunning {
 		s.mergePendingUploadCleanupLocked(request)
@@ -131,14 +131,14 @@ func (s *Server) mergePendingUploadCleanupLocked(request uploadTempCleanupReques
 	}
 }
 
-func canonicalCleanupRoots(roots []config.Dir) []config.Dir {
+func (s *Server) canonicalCleanupRoots(roots []config.Dir) []config.Dir {
 	unique := make(map[string]config.Dir, len(roots))
 	for _, dir := range roots {
 		if dir.Type != config.ResourceDirectory || strings.TrimSpace(dir.Path) == "" {
 			continue
 		}
 		canonical, err := fsutil.Canonical(dir.Path)
-		if err != nil {
+		if err != nil || s.hostPrivateDir != "" && canonical != dir.Path {
 			continue
 		}
 		dir.Path = canonical
@@ -183,7 +183,7 @@ func (s *Server) runUploadTempCleanup(ctx context.Context, request uploadTempCle
 		return errUploadTempCleanupStopped
 	}
 	for _, dir := range request.Roots {
-		if dir.Type != config.ResourceDirectory || strings.TrimSpace(dir.Path) == "" || !dir.AllowUpload {
+		if dir.Type != config.ResourceDirectory || strings.TrimSpace(dir.Path) == "" || !dir.AllowUpload || !s.resourceRootCurrent(dir) {
 			continue
 		}
 		err := walk(dir.Path, func(path string, entry fs.DirEntry, walkErr error) error {

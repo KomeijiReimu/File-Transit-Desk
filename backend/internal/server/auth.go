@@ -30,9 +30,16 @@ type loginAttempt struct {
 	blockedTil time.Time
 }
 
+func (s *Server) sessionCookieName() string {
+	if s.visitor != nil {
+		return "visitor_sid"
+	}
+	return "sid"
+}
+
 func (s *Server) auth(next fiber.Handler) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		id := c.Cookies("sid")
+		id := c.Cookies(s.sessionCookieName())
 		if id == "" {
 			s.sampledRequestAudit(c, "unauthorized", "", "缺少会话凭据")
 			return fiber.ErrUnauthorized
@@ -43,6 +50,9 @@ func (s *Server) auth(next fiber.Handler) fiber.Handler {
 			sess, err = s.lookupSession(id)
 		} else {
 			sess, err = s.store.Session(id)
+		}
+		if err == nil && !s.acceptsSession(sess) {
+			err = sql.ErrNoRows
 		}
 		now := time.Now()
 		grace := time.Duration(s.cfg().Auth.IdleGraceSeconds) * time.Second
@@ -72,19 +82,33 @@ func (s *Server) auth(next fiber.Handler) fiber.Handler {
 			}
 			return fiber.ErrUnauthorized
 		}
-		c.Locals("sessionID", sess.ID)
-		c.Locals("sessionExpiresAt", sess.ExpiresAt)
-		c.Locals("sessionIdleExpiresAt", sess.IdleExpiresAt)
-		c.Locals("sessionBinding", binding)
-		c.Locals("role", sess.Role)
-		c.Locals("name", sess.Name)
-		c.Locals("authMethod", sess.AuthMethod)
-		c.Locals("authVersion", sess.AuthVersion)
-		c.Locals("username", sess.Username)
-		if sess.UserID.Valid {
-			c.Locals("userID", sess.UserID.Int64)
-		}
+		setSessionLocals(c, sess, binding)
 		return next(c)
+	}
+}
+
+func (s *Server) acceptsSession(sess store.Session) bool {
+	if s.visitor != nil {
+		return sess.AuthMethod == "visitor" && sess.Role == "user" && !sess.UserID.Valid
+	}
+	if s.disableRemoteAdmin && (sess.Role == "admin" || sess.AuthMethod == "admin") {
+		return false
+	}
+	return sess.AuthMethod != "visitor"
+}
+
+func setSessionLocals(c *fiber.Ctx, sess store.Session, binding string) {
+	c.Locals("sessionID", sess.ID)
+	c.Locals("sessionExpiresAt", sess.ExpiresAt)
+	c.Locals("sessionIdleExpiresAt", sess.IdleExpiresAt)
+	c.Locals("sessionBinding", binding)
+	c.Locals("role", sess.Role)
+	c.Locals("name", sess.Name)
+	c.Locals("authMethod", sess.AuthMethod)
+	c.Locals("authVersion", sess.AuthVersion)
+	c.Locals("username", sess.Username)
+	if sess.UserID.Valid {
+		c.Locals("userID", sess.UserID.Int64)
 	}
 }
 
@@ -144,6 +168,9 @@ func (s *Server) login(c *fiber.Ctx) error {
 }
 
 func (s *Server) adminLogin(c *fiber.Ctx) error {
+	if s.disableRemoteAdmin {
+		return fiber.NewError(fiber.StatusForbidden, "已关闭网页管理员登录，请在主控端管理。")
+	}
 	ip := s.clientIP(c)
 	if err := s.checkLoginAdmission(c, "admin", ip); err != nil {
 		return err
@@ -295,7 +322,7 @@ func (s *Server) clientIP(c *fiber.Ctx) string {
 
 func (s *Server) setSessionCookie(c *fiber.Ctx, value string, expiresAt time.Time) {
 	c.Cookie(&fiber.Cookie{
-		Name:     "sid",
+		Name:     s.sessionCookieName(),
 		Value:    value,
 		Path:     "/",
 		HTTPOnly: true,
@@ -307,7 +334,7 @@ func (s *Server) setSessionCookie(c *fiber.Ctx, value string, expiresAt time.Tim
 
 func (s *Server) clearSessionCookie(c *fiber.Ctx) {
 	c.Cookie(&fiber.Cookie{
-		Name:     "sid",
+		Name:     s.sessionCookieName(),
 		Value:    "",
 		Path:     "/",
 		HTTPOnly: true,
@@ -320,6 +347,10 @@ func (s *Server) clearSessionCookie(c *fiber.Ctx) {
 func (s *Server) me(c *fiber.Ctx) error {
 	out := fiber.Map{"authenticated": true, "role": c.Locals("role")}
 	out["authMethod"] = c.Locals("authMethod")
+	if s.visitor != nil {
+		out["access"] = s.visitor.access()
+		out["visitorChat"] = s.visitor.chat
+	}
 	if id, ok := c.Locals("userID").(int64); ok {
 		out["userId"] = id
 		out["username"] = c.Locals("username")
@@ -353,7 +384,7 @@ func (s *Server) heartbeat(c *fiber.Ctx) error {
 	}
 	idleExpiresAt := s.sessionIdleExpiresAt(now, expiresAt)
 	// 心跳只在前端确认用户活跃时发送，用来延长空闲登录态；已开始的下载不依赖这个状态。
-	if err := s.store.TouchSession(c.Cookies("sid"), now, idleExpiresAt); err != nil {
+	if err := s.store.TouchSession(c.Cookies(s.sessionCookieName()), now, idleExpiresAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fiber.ErrUnauthorized
 		}
@@ -363,7 +394,7 @@ func (s *Server) heartbeat(c *fiber.Ctx) error {
 }
 
 func (s *Server) logout(c *fiber.Ctx) error {
-	if err := s.store.DeleteSession(c.Cookies("sid")); err != nil {
+	if err := s.store.DeleteSession(c.Cookies(s.sessionCookieName())); err != nil {
 		return err
 	}
 	s.clearSessionCookie(c)
