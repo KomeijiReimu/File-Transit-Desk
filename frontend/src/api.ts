@@ -160,6 +160,14 @@ function sessionSubjectChangedError(details?: unknown) {
   return new ApiError('登录身份已变化，本次操作未执行。', 409, details, 'session_subject_changed')
 }
 
+// The server returned success, but the response belongs to an earlier session.
+function staleResponseError(method = 'GET') {
+  const message = /^(GET|HEAD)$/i.test(method)
+    ? '登录状态已变化，请刷新页面。'
+    : '登录状态已变化，请先核对操作结果。'
+  return new ApiError(message, 409, { stale: true }, 'session_subject_changed')
+}
+
 function sessionBindingRequiredError() {
   return new ApiError('正在确认登录状态，请稍后重试。', 409, { bindingRequired: true }, 'session_binding_required')
 }
@@ -242,7 +250,7 @@ async function request<T>(url: string, options: ApiRequestInit = {}): Promise<T>
   try {
     const value = await execute()
     if (subjectBoundRequest && (authenticationEpoch() !== requestEpoch || requestBindingTracksLocalSubject && currentSessionBinding() !== requestBinding)) {
-      throw sessionSubjectChangedError({ stale: true })
+      throw staleResponseError(fetchOptions.method)
     }
     return value
   } catch (err) {
@@ -294,7 +302,7 @@ async function request<T>(url: string, options: ApiRequestInit = {}): Promise<T>
         }
         const value = await execute()
         if (authenticationEpoch() !== requestEpoch || requestBindingTracksLocalSubject && currentSessionBinding() !== requestBinding) {
-          throw sessionSubjectChangedError({ stale: true })
+          throw staleResponseError(fetchOptions.method)
         }
         return value
       } catch (retryError) {

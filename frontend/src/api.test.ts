@@ -1028,6 +1028,39 @@ describe('request credentials and authentication handling', () => {
     expect(routerMocks.replace).not.toHaveBeenCalled()
   })
 
+  it('discards stale reads without implying the user tried to change data', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse([])))
+    const request = api.dirs()
+    advanceAuthenticationEpoch()
+    await expect(request).rejects.toMatchObject({
+      code: 'session_subject_changed', details: { stale: true }, message: '登录状态已变化，请刷新页面。',
+    })
+  })
+
+  it.each([false, true])('does not report a completed write as unexecuted after a session change (recovery: %s)', async recover => {
+    const response = deferred<Response>()
+    const dispatched = deferred<void>()
+    let writes = 0
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/api/auth/heartbeat') return Promise.resolve(jsonResponse({ ok: true }))
+      writes++
+      if (recover && writes === 1) return Promise.resolve(jsonResponse({ code: 'session_idle_recoverable' }, 401))
+      dispatched.resolve()
+      return response.promise
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const request = api.updateUser(7, { status: 'disabled' })
+    await dispatched.promise
+    advanceAuthenticationEpoch()
+    response.resolve(jsonResponse({ ok: true }))
+    await expect(request).rejects.toMatchObject({
+      status: 409, code: 'session_subject_changed', details: { stale: true },
+      message: '登录状态已变化，请先核对操作结果。',
+    })
+    expect(writes).toBe(recover ? 2 : 1)
+    expect(authState.status).toBe('authenticated')
+  })
+
   it('replays a modifying JSON request at most once in the same epoch', async () => {
     let updateCalls = 0
     let handlerExecutions = 0
