@@ -70,9 +70,15 @@ func TestUploadTempCleanupEntryAndTimeBounds(t *testing.T) {
 	}
 }
 
-func abandonedUploadTemp(t *testing.T, s *Server, root string, age time.Duration) string {
+func abandonedUploadTemp(t *testing.T, s *Server, root string) string {
 	t.Helper()
-	tmp, err := s.createUploadTemp(root)
+	// Match the production upload path before signing the directory. An OS
+	// temp path can contain symlinks or Windows short names.
+	dir, _, err := fsutil.ResolveForCreate(root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := s.createUploadTemp(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,11 +94,13 @@ func abandonedUploadTemp(t *testing.T, s *Server, root string, age time.Duration
 	if !strings.HasPrefix(filepath.Base(tmp.path), uploadTempPrefix) {
 		t.Fatal("fixture needs verifiable staging ownership")
 	}
-	modified := time.Now().Add(-age)
-	if err := os.Chtimes(tmp.path, modified, modified); err != nil {
-		t.Fatal(err)
-	}
 	return tmp.path
+}
+
+// Advancing the observer's clock leaves the signed birth time intact. On
+// macOS backdating mtime can also backdate the file's birth time.
+func cleanupAfter(age time.Duration) func() time.Time {
+	return func() time.Time { return time.Now().Add(age) }
 }
 
 func uploadTempOwner(t *testing.T, st *store.Store) *Server {
@@ -105,12 +113,16 @@ func uploadTempOwner(t *testing.T, st *store.Store) *Server {
 }
 
 func TestUploadTempCleanupCancellationAndActiveTemp(t *testing.T) {
-	root := t.TempDir()
+	root, err := fsutil.Canonical(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := testConfig(root)
 	cfg.Storage.UploadTempRetentionSeconds = 60
 	s := &Server{config: cfg, transfers: newTransferRegistry(), uploadTempKey: make([]byte, 32)}
-	activePath := abandonedUploadTemp(t, s, root, 2*time.Hour)
-	stalePath := abandonedUploadTemp(t, s, root, 2*time.Hour)
+	s.maintenanceNow = cleanupAfter(2 * time.Hour)
+	activePath := abandonedUploadTemp(t, s, root)
+	stalePath := abandonedUploadTemp(t, s, root)
 	s.transfers.add(&transferRecord{ID: "active", Type: "upload", Status: transferActive, TempPath: activePath})
 	stats, err := s.runUploadTempCleanup(context.Background(), uploadTempCleanupRequest{Source: uploadCleanupSourcePeriodic, Roots: cfg.Resources()})
 	if err != nil || stats.Removed != 1 || stats.Skipped != 1 {
@@ -168,23 +180,23 @@ func TestUploadTempCleanupCancellationAndActiveTemp(t *testing.T) {
 }
 
 func TestUploadTempCleanupRequiresOwnership(t *testing.T) {
-	root := t.TempDir()
+	root, err := fsutil.Canonical(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := testConfig(root)
 	cfg.Storage.UploadTempRetentionSeconds = 60
 	s := &Server{config: cfg, transfers: newTransferRegistry(), uploadTempKey: make([]byte, 32)}
+	s.maintenanceNow = cleanupAfter(time.Hour)
 	other := &Server{uploadTempKey: []byte(strings.Repeat("x", 32))}
-	foreign := abandonedUploadTemp(t, other, root, time.Hour)
-	replaced := abandonedUploadTemp(t, s, root, time.Hour)
+	foreign := abandonedUploadTemp(t, other, root)
+	replaced := abandonedUploadTemp(t, s, root)
 	if err := os.Remove(replaced); err != nil {
 		t.Fatal(err)
 	}
 	userPaths := []string{replaced, filepath.Join(root, ".upload-user.tmp"), filepath.Join(root, uploadTempPrefix+strings.Repeat("a", 32)+"-"+strings.Repeat("b", 32)+".tmp")}
-	old := time.Now().Add(-time.Hour)
 	for _, path := range userPaths {
 		if err := os.WriteFile(path, []byte("user"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, old, old); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -193,9 +205,6 @@ func TestUploadTempCleanupRequiresOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer live.discard()
-	if err := os.Chtimes(live.path, old, old); err != nil {
-		t.Fatal(err)
-	}
 	// No entry in this worker's transfer registry: the guard alone protects it.
 	stats, err := s.runUploadTempCleanup(context.Background(), uploadTempCleanupRequest{Roots: cfg.Resources()})
 	if err != nil || stats.Removed != 0 || !stats.Complete {
@@ -233,8 +242,9 @@ func TestUploadTempQuickModeOnlyCleansOwnHandle(t *testing.T) {
 	if err != nil || stats.Scanned != 0 || !stats.Complete {
 		t.Fatalf("quick mode scanned upload root: %+v err=%v", stats, err)
 	}
+	path := tmp.path
 	tmp.discard()
-	if _, err := os.Stat(tmp.path); !os.IsNotExist(err) {
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("quick mode left staging file: %v", err)
 	}
 }

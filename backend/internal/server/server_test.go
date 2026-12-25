@@ -3553,7 +3553,7 @@ func TestUploadLeaseInvalidatedWhenResourceChanges(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.DB.Close()
-	oldTmp := abandonedUploadTemp(t, uploadTempOwner(t, st), oldRoot, 48*time.Hour)
+	oldTmp := abandonedUploadTemp(t, uploadTempOwner(t, st), oldRoot)
 	cfg := testConfig(base)
 	cfg.Storage.Dirs[0].Path = oldRoot
 	cfg.Auth.DevAllowFixedCode = true
@@ -3561,7 +3561,10 @@ func TestUploadLeaseInvalidatedWhenResourceChanges(t *testing.T) {
 	if err := config.SaveAtomic(cfgPath, cfg); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
-	app := NewWithConfigPath(cfg, st, cfgPath)
+	app, err := NewWithOptions(cfg, st, cfgPath, Options{DevFrontendPort: 5173, maintenanceNow: cleanupAfter(48 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := st.CreateSession("user-sid", time.Now().Add(time.Hour), "user", ""); err != nil {
 		t.Fatalf("create user session: %v", err)
 	}
@@ -4165,8 +4168,12 @@ func TestStartupUploadTempCleanupHonorsRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := uploadTempOwner(t, previous)
-	oldTmp := abandonedUploadTemp(t, owner, root, 2*time.Hour)
-	newTmp := abandonedUploadTemp(t, owner, root, 0)
+	oldTmp := abandonedUploadTemp(t, owner, root)
+	newTmp := abandonedUploadTemp(t, owner, root)
+	now := cleanupAfter(2 * time.Hour)
+	if err := os.Chtimes(newTmp, now(), now()); err != nil {
+		t.Fatal(err)
+	}
 	if err := previous.DB.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -4177,7 +4184,9 @@ func TestStartupUploadTempCleanupHonorsRetention(t *testing.T) {
 	defer st.DB.Close()
 	cfg := testConfig(root)
 	cfg.Storage.UploadTempRetentionSeconds = 60
-	_ = New(cfg, st)
+	if _, err := NewWithOptions(cfg, st, "", Options{DevFrontendPort: 5173, maintenanceNow: now}); err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		_, statErr := os.Stat(oldTmp)
