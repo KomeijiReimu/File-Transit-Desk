@@ -1,4 +1,5 @@
 export type Mode = 'quick' | 'server'
+export type Access = 'open' | 'password' | 'accounts'
 
 export interface Resource {
   id: string
@@ -7,23 +8,37 @@ export interface Resource {
   path: string
   allowDownload: boolean
   allowUpload: boolean
+  disabled?: boolean
 }
 
 export interface Settings {
+  revision?: string
   mode: Mode
+  access: Access
+  autoHost: boolean
+  uploadMaxMB: number
+  uploadMaxFileMB: number
   host: string
   port: number
   username: string
+  registrationEnabled?: boolean
+  registrationApprovalRequired?: boolean
+  remoteAdmin?: boolean
+  visitorChat?: boolean
+  totpEnabled?: boolean
+  totpConfigured?: boolean
   resources: Resource[]
 }
 
 export interface SaveRequest extends Settings {
+  accessPassword?: string
   password?: string
   guestPassword?: string
   disableGuest?: boolean
 }
 
 export interface HostState {
+  managementId: string
   settings: Settings
   running: boolean
   stopping: boolean
@@ -34,6 +49,86 @@ export interface HostState {
   active: number
   adminConfigured: boolean
   guestEnabled: boolean
+}
+
+export interface StorageInfo {
+  root: string
+  portable: string
+  system: string
+  existing: boolean
+  problem?: string
+  fixed: boolean
+}
+
+export interface InboxItem {
+  name: string
+  size: number
+  modifiedAt: string
+}
+
+export interface HostAccount {
+  id: number
+  username: string
+  displayName: string
+  status: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AccountList {
+  users: HostAccount[]
+  total: number
+  page: number
+  hostGuestId?: number
+}
+
+export interface AccountRequest {
+  action: 'create' | 'disable' | 'enable' | 'delete' | 'reset'
+  id?: number
+  username?: string
+  password?: string
+}
+
+export interface HostSession {
+  name: string
+  method: string
+  lastSeenAt: string
+  expiresAt: string
+}
+
+export interface HostEvent {
+  action: string
+  ip: string
+  createdAt: string
+  detail: string
+}
+
+export interface HostActivity {
+  sessions: HostSession[]
+  events: HostEvent[]
+}
+
+export interface HostMessage {
+  id: number
+  author: string
+  body: string
+  createdAt: string
+  mine: boolean
+}
+
+export interface HostLink {
+  id: number
+  type: string
+  dirId: string
+  expiresAt: string
+  maxUses: number
+  uses: number
+  valid: boolean
+}
+
+export interface LinkOptions {
+  ttlMinutes?: number
+  maxUses?: number
 }
 
 export interface SystemInfo {
@@ -112,11 +207,18 @@ async function request<T>(endpoint: string, payload?: object, signal?: AbortSign
   const data = await response.json()
   if (!response.ok) {
     const message = typeof data?.error === 'string' ? data.error : ''
-    const { password, guestPassword } = (payload ?? {}) as Partial<SaveRequest>
-    const sensitive = [session, password, guestPassword].some(value => value && message.includes(value))
+    const { password, guestPassword, accessPassword } = (payload ?? {}) as Partial<SaveRequest>
+    const sensitive = [session, password, guestPassword, accessPassword].some(value => value && message.includes(value))
     throw new ControlError(!sensitive && message || '操作未完成，请重试。')
   }
   return data as T
+}
+
+function managed<T>(endpoint: string, managementId: string, payload?: object, signal?: AbortSignal, page?: number) {
+  if (!managementId) return Promise.reject(new ControlError('服务已更改，请重新打开。'))
+  const params = new URLSearchParams({ managementId })
+  if (page !== undefined) params.set('page', String(page))
+  return request<T>(`${endpoint}?${params}`, payload, signal)
 }
 
 export const control = {
@@ -129,14 +231,28 @@ export const control = {
   },
   state: (signal: AbortSignal) => request<HostState>('state', undefined, signal),
   system: (signal: AbortSignal) => request<SystemInfo>('system', undefined, signal),
-  profile: (mode: Mode) => request<Settings>(`profile?mode=${mode}`),
-  save: (settings: SaveRequest) => request('save', settings),
-  command: (name: 'start' | 'stop' | 'quit') => request(name, {}),
+  storage: (signal?: AbortSignal) => request<StorageInfo>('storage', undefined, signal),
+  setStorage: (path: string, migrate = false) => request<{ ok: boolean }>('storage', { path, migrate }),
+  profile: (mode: Mode, signal?: AbortSignal) => request<Settings>(`profile?mode=${mode}`, undefined, signal),
+  save: (settings: SaveRequest, signal?: AbortSignal) => request('save', settings, signal),
+  command: (name: 'start' | 'stop' | 'stop-now' | 'quit', signal?: AbortSignal) => request(name, {}, signal),
   integration: (name: 'autostart' | 'contextMenu', enabled: boolean) => request(name === 'autostart' ? name : 'context-menu', { enabled }),
   transfers: (signal: AbortSignal) => request<{ items: HostTransfer[] }>('transfers', undefined, signal),
   cancel: (id: string) => request('cancel', { id }),
   update: (signal: AbortSignal) => request<Release>('update', undefined, signal),
-  importFile: (file: File) => request<{ path: string }>(`import?name=${encodeURIComponent(file.name)}`, file),
-  pick: (type: Resource['type']) => request<{ path: string }>('pick', { type }),
-  link: (expected: Resource, kind: 'upload' | 'download') => request<{ path: string }>('link', { id: expected.id, kind, expected }),
+  importFile: (file: File, signal?: AbortSignal) => request<{ path: string }>(`import?name=${encodeURIComponent(file.name)}`, file, signal),
+  pick: (type: Resource['type'], signal?: AbortSignal) => request<{ path: string }>('pick', { type }, signal),
+  async link(expected: Resource, kind: 'upload' | 'download', managementId: string, options?: LinkOptions, signal?: AbortSignal) {
+    if (expected.disabled) throw new ControlError('已暂停共享，请先恢复共享。')
+    return request<{ path: string }>('link', { id: expected.id, kind, expected, managementId, ttlMinutes: options?.ttlMinutes, maxUses: options?.maxUses }, signal)
+  },
+  inbox: (signal?: AbortSignal) => request<{ items: InboxItem[]; path: string; truncated: boolean }>('inbox', undefined, signal),
+  reveal: (id?: string) => request('reveal', { id }),
+  accounts: (managementId: string, page = 1, signal?: AbortSignal) => managed<AccountList>('accounts', managementId, undefined, signal, page),
+  account: (managementId: string, input: AccountRequest) => managed('account', managementId, input),
+  activity: (managementId: string, signal?: AbortSignal) => managed<HostActivity>('activity', managementId, undefined, signal),
+  messages: (managementId: string, signal?: AbortSignal) => managed<{ items: HostMessage[] }>('messages', managementId, undefined, signal),
+  message: (managementId: string, body: string) => managed('message', managementId, { body }),
+  links: (managementId: string, signal?: AbortSignal) => managed<{ items: HostLink[] }>('links', managementId, undefined, signal),
+  revoke: (managementId: string, id: number) => managed('revoke', managementId, { id }),
 }

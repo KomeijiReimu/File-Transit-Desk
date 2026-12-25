@@ -10,30 +10,28 @@
 
 /* Keep accessibility overrides last, including for animated component styles. */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: .01ms !important;
-    animation-iteration-count: 1 !important;
-    animation-delay: 0s !important;
-    transition-duration: .01ms !important;
-    transition-delay: 0s !important;
+  *, *::before, *::after, dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
     scroll-behavior: auto !important;
   }
+  :where(.web-frame, .dialog-backdrop, .picker-backdrop) :where(button, a):active { scale: none; }
 }
 
 @media (prefers-reduced-transparency: reduce), (forced-colors: active) {
-  .sidebar, .primary-nav, .sidebar-extras.is-open, .login-form-area, .theme-switch.entry-theme, .content .transfer-dock {
+  .settings-body, .confirm-dialog, .picker-dialog, .glass-select-menu, .web-frame .entry-theme, .content .transfer-dock {
     background: var(--surface);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
-  .dialog-backdrop, .picker-backdrop { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .workspace-settings::backdrop, .dialog-backdrop, .picker-backdrop { -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
 
 @media (forced-colors: active) {
-  .nav-list .router-link-active, .tab.active, [aria-pressed='true'], .glass-select-option[data-active='true'] {
+  .web-frame .router-link-active:not(.brand), .tab.active, [aria-pressed='true'], .glass-select-option[data-active='true'] {
     outline: 2px solid Highlight;
     outline-offset: -3px;
   }
-  .upload-progress, .file-type-ico, .resource-icon span { border: 1px solid CanvasText; }
+  .upload-progress, .web-frame button, .dialog-backdrop button, .picker-backdrop button { border: 1px solid ButtonText; }
   .upload-progress span { background: Highlight; forced-color-adjust: none; }
 }

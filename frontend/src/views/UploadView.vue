@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ApiError, api } from '@/api'
+import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import GlassSelect from '@/components/GlassSelect.vue'
 import StateBlock from '@/components/StateBlock.vue'
@@ -30,6 +31,7 @@ const {
   sessionNotice,
   summary,
   uploading,
+  currentUpload,
   busy: uploadBusy,
   hasPendingUploads,
   totalBytes,
@@ -104,8 +106,9 @@ function validateFiles(files: File[]) {
   if (!policy) return ''
   for (const file of files) {
     const ext = fileExtension(file.name)
-    if (policy.blockedExtensions.includes(ext)) return `“${file.name}” 的扩展名不允许上传。`
-    if (policy.allowedExtensions.length && !policy.allowedExtensions.includes(ext)) return `“${file.name}” 不在允许上传的扩展名范围内。`
+    if (policy.blockedExtensions.includes(ext) || (policy.allowedExtensions.length && !policy.allowedExtensions.includes(ext))) {
+      return `不允许上传“${file.name}”这种文件类型。`
+    }
     if (file.size > policy.uploadMaxFileBytes) return `“${file.name}” 大小为 ${formatBytes(file.size)}，超过单文件上限 ${formatBytes(policy.uploadMaxFileBytes)}。`
     if (file.size > policy.uploadMaxBytes) return `“${file.name}” 超过单次上传上限 ${formatBytes(policy.uploadMaxBytes)}。`
   }
@@ -181,19 +184,19 @@ watch(() => route.query, () => {
       <h1>我的传输</h1>
       <div class="header-actions">
         <button v-if="hasBlockedTarget" class="ghost-btn" type="button" :disabled="loading || uploadBusy" @click="loadDirs">刷新共享位置</button>
-        <RouterLink class="ghost-btn" :to="filesRoute">查看文件</RouterLink>
+        <RouterLink class="ghost-btn" :to="filesRoute"><AppIcon name="folder" :size="18" />查看文件</RouterLink>
       </div>
     </header>
 
     <StateBlock :loading="loading" :error="error" :retry-label="!dirs.length ? '重新加载' : ''" @retry="loadDirs" />
     <div v-if="sessionNotice" class="alert info" role="status" aria-live="polite">{{ sessionNotice }}</div>
 
-    <EmptyState v-if="!loading && !error && !dirs.length && !uploadQueue.length" title="还没有可用目录" />
+    <EmptyState v-if="!loading && !error && !dirs.length && !uploadQueue.length" title="没有可上传的共享位置" />
 
     <template v-else-if="selectedDir || uploadQueue.length">
       <div class="upload-workbench">
       <aside v-if="selectedDir" class="upload-target-card">
-        <h2>保存位置</h2>
+        <h2><AppIcon name="monitor" />保存位置</h2>
         <label>共享位置
           <GlassSelect :model-value="selectedDirId" :options="dirOptions" aria-label="选择保存位置" placeholder="选择共享位置" :disabled="uploadBusy" @update:model-value="requestDirectoryChange" />
           <small v-if="selectedDir.description">{{ selectedDir.description }}</small>
@@ -213,7 +216,7 @@ watch(() => route.query, () => {
       </aside>
 
       <div class="upload-panel">
-        <div class="section-heading"><h2>{{ uploading ? '正在上传' : uploadQueue.length ? '上传队列' : '选择文件' }}<span v-if="uploadQueue.length" class="count-badge">{{ uploadQueue.length }}</span></h2></div>
+        <div v-if="uploadQueue.length" class="section-heading"><h2>{{ uploading ? '正在上传' : '上传队列' }}<span class="count-badge">{{ uploadQueue.length }}</span></h2></div>
         <section
           v-if="selectedDir"
           class="dropzone compact"
@@ -223,10 +226,10 @@ watch(() => route.query, () => {
           @dragleave="dragOver = false"
           @drop="onDrop"
         >
-          <div class="dropzone-symbol" aria-hidden="true"><span /></div>
+          <div class="dropzone-symbol"><AppIcon name="upload" :size="24" /></div>
           <strong>将文件拖到这里</strong>
-          <button class="upload-btn" type="button" :disabled="uploadBusy || !canUpload || !!pathError" @click="chooseFiles">选择文件</button>
-          <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="uploadBusy || !canUpload || !!pathError" @change="onFileChange" />
+          <button class="upload-btn" type="button" :disabled="uploadBusy || !canUpload || !!pathError" @click="chooseFiles"><AppIcon name="plus" />选择文件</button>
+          <input ref="fileInput" hidden type="file" multiple :disabled="uploadBusy || !canUpload || !!pathError" @change="onFileChange" />
         </section>
 
         <div v-if="uploadQueue.length" class="upload-summary">
@@ -236,15 +239,16 @@ watch(() => route.query, () => {
           </div>
           <div class="upload-progress wide" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
           <button class="primary-btn" type="button" :disabled="!hasPendingUploads || uploadBusy || !canUpload" @click="uploadAll">{{ uploading ? '上传中…' : '开始上传' }}</button>
-          <button v-if="uploading" class="ghost-btn danger" type="button" @click="cancelCurrentUpload">取消当前上传</button>
+          <button v-if="uploading" class="ghost-btn danger" type="button" :aria-description="currentUpload?.file.name" @click="cancelCurrentUpload">取消当前上传</button>
         </div>
 
         <ul v-if="uploadQueue.length" class="upload-queue">
           <li v-for="item in uploadQueue" :key="item.id" :data-status="item.status">
+            <AppIcon class="q-icon" :name="item.status === 'success' ? 'check' : item.status === 'error' ? 'alert-triangle' : 'file'" />
             <div class="q-file">
               <strong>{{ item.savedName || item.file.name }}</strong>
               <small>保存到 {{ item.dirName }}/{{ item.path }}</small>
-              <small>{{ formatBytes(item.file.size) }} · {{ item.status === 'queued' ? '待上传' : item.status === 'uploading' ? item.progress >= 100 ? '处理中…' : `上传中 ${item.progress}%` : item.status === 'success' ? '已完成' : item.error }}</small>
+              <small>{{ formatBytes(item.file.size) }} · <span class="q-status">{{ item.status === 'queued' ? '待上传' : item.status === 'uploading' ? item.progress >= 100 ? '处理中…' : `上传中 ${item.progress}%` : item.status === 'success' ? '已完成' : item.error }}</span></small>
               <div class="upload-progress" role="progressbar" :aria-valuenow="item.status === 'success' ? 100 : item.progress" aria-valuemin="0" aria-valuemax="100" :aria-label="`${item.file.name} 上传进度 ${item.status === 'success' ? 100 : item.progress}%`">
                 <span :style="{ width: `${item.status === 'success' ? 100 : item.progress}%` }" />
               </div>
@@ -253,10 +257,10 @@ watch(() => route.query, () => {
               </small>
             </div>
             <div class="q-actions">
-              <button v-if="item.status === 'error'" class="mini-btn" type="button" :disabled="uploadBusy" @click="retryUpload(item)">重试</button>
-              <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
-              <button v-if="item.status === 'uploading'" class="mini-btn danger" type="button" @click="cancelUpload(item)">取消上传</button>
-              <button v-if="item.status !== 'uploading'" class="mini-btn danger" type="button" :disabled="uploadBusy" @click="removeUpload(item.id)">移除</button>
+              <button v-if="item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryUpload(item)">重试</button>
+              <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
+              <button v-if="item.status === 'uploading'" class="mini-btn danger" type="button" :aria-description="item.file.name" @click="cancelUpload(item)">取消上传</button>
+              <button v-if="item.status !== 'uploading'" class="mini-btn danger" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeUpload(item.id)">移除</button>
             </div>
           </li>
         </ul>

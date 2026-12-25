@@ -112,7 +112,7 @@ export function parseErrorPayload(status: number, headers: HeaderReader, body?: 
     'Method Not Allowed': '不支持此操作。',
     'Request Timeout': '请求超时，请重试。',
     Conflict: '当前状态已变化，请刷新后重试。',
-    'Request Entity Too Large': '上传内容超过服务允许的大小。',
+    'Request Entity Too Large': '请求内容超过服务允许的大小。',
     'Requested Range Not Satisfiable': '请求的下载范围无效，请重新获取下载链接。',
     'Too Many Requests': '操作过于频繁，请稍后重试。',
     'Internal Server Error': '服务处理失败，请稍后重试。',
@@ -203,7 +203,7 @@ async function request<T>(url: string, options: ApiRequestInit = {}): Promise<T>
   const capabilityPath = /^(?:\/t\/|\/api\/files\/(?:download|upload(?:-raw)?)-by-lease(?:[/?]|$))/.test(url)
   const bearerAuth = /^Bearer\s+/i.test(headers.get('Authorization') || '')
   const capabilityAuth = capabilityPath || bearerAuth || fetchOptions.credentials === 'omit'
-  const identityBootstrapPath = /^\/api\/auth\/(?:options|register|account-login|login|admin-login|me)(?:[/?]|$)/.test(url)
+  const identityBootstrapPath = /^\/api\/auth\/(?:options|visit|register|account-login|login|admin-login|me)(?:[/?]|$)/.test(url)
   const localSessionBinding = currentSessionBinding()?.trim() || undefined
   const requestBinding = expectedSessionBinding?.trim() || localSessionBinding
   const requestBindingTracksLocalSubject = localSessionBinding !== undefined && requestBinding === localSessionBinding
@@ -411,6 +411,15 @@ export interface AuditFilter {
 
 export const api = {
   authOptions: () => request<AuthOptions>('/api/auth/options', { suppressAuthRedirect: true, sessionRecovery: false }),
+  visit: (password?: string) =>
+    request<UserInfo>('/api/auth/visit', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+      credentials: 'same-origin',
+      mode: 'same-origin',
+      suppressAuthRedirect: true,
+      sessionRecovery: false,
+    }),
   register: (payload: RegisterPayload) =>
     request<RegisterResponse>('/api/auth/register', {
       method: 'POST',

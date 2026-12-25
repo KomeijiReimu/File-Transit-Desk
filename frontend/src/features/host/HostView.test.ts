@@ -1,18 +1,26 @@
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toDataURL } from 'qrcode'
 import HostView from '@/views/HostView.vue'
-import type { HostState, Resource, SaveRequest, Settings, SystemInfo } from './control'
+import type { HostState, HostTransfer, Resource, SaveRequest, Settings, StorageInfo, SystemInfo } from './control'
 import ResourceEditor from './ResourceEditor.vue'
-import { isAbsolutePath, readOnlyFile, shareKind, validAdminPassword } from './sharing'
+import { isAbsolutePath, readOnlyFile, shareKind, validPassword } from './sharing'
 
 vi.mock('qrcode', () => ({ toDataURL: vi.fn(async () => 'data:image/png;base64,qr') }))
 
 const origin = 'http://192.168.1.9:17878'
+const loopback = 'http://127.0.0.1:17878'
+const address = '[data-testid="host-address"]'
+const mainQR = 'img[alt="局域网共享二维码"]'
+const linkQR = 'img[alt="临时收件二维码"], img[alt="临时下载二维码"]'
+const rows = '[data-testid="host-resource"]'
+const transfer = '[data-testid="host-transfer"]'
 let wrapper: VueWrapper
 let state: HostState
 let server: Settings
 let system: SystemInfo
+let storage: StorageInfo
+let transfers: HostTransfer[]
 let calls: { endpoint: string; request: RequestInit }[]
 let saveError = ''
 let afterSave: (() => void) | undefined
@@ -20,9 +28,9 @@ let afterStart: (() => void) | undefined
 let afterLink: (() => void) | undefined
 let delayed: Partial<Record<string, Promise<Response>>>
 const requests = (name: string) => calls.filter(call => call.endpoint === name)
-const payload = (name: string) => JSON.parse(requests(name)[0].request.body as string)
+const payload = (name: string, index = 0) => JSON.parse(requests(name)[index].request.body as string)
 
-function holdRequest(endpoint: 'quit' | 'cancel') {
+function holdRequest(endpoint: string) {
   let resolve!: (response: Response) => void
   delayed[endpoint] = new Promise<Response>(done => { resolve = done })
   return resolve
@@ -34,46 +42,79 @@ function fixture(endpoint: string, request: RequestInit) {
   switch (endpoint) {
     case 'exchange': return Response.json({ session: 'session-for-tab' })
     case 'state': return Response.json(state)
-    case 'system': return Response.json(system)
+    case 'storage':
+      if (request.method === 'GET') return Response.json(storage)
+      storage.root = JSON.parse(request.body as string).path
+      break
+    case 'system': {
+      const next = Response.json(system)
+      delete system.pendingFile
+      return next
+    }
     case 'profile?mode=server': return Response.json(server)
     case 'profile?mode=quick': return Response.json(state.settings)
-    case 'start': state.running = true; afterStart?.(); break
-    case 'stop': state.running = false; break
+    case 'start':
+      state.running = true
+      state.managementId = `generation-${requests('start').length}`
+      afterStart?.()
+      break
+    case 'stop':
+    case 'stop-now':
+      state.running = false
+      state.stopping = endpoint === 'stop' && state.active > 0
+      if (!state.stopping) state.active = 0
+      break
     case 'save': {
       if (saveError) return Response.json({ error: saveError }, { status: 409 })
-      const { mode, host, port, username, resources } = JSON.parse(request.body as string) as SaveRequest
+      const { password, guestPassword, accessPassword, disableGuest, resources, ...settings } = JSON.parse(request.body as string) as SaveRequest
+      if (password) state.adminConfigured = true
+      if (guestPassword || disableGuest) state.guestEnabled = !disableGuest
       // Match Go SetResources + Resources: allocate IDs first, read directories before files.
       const assigned = resources.map((r, i) => ({ ...r, id: r.id || `new${i}` }))
       const ordered = [...assigned.filter(r => r.type === 'directory'), ...assigned.filter(r => r.type === 'file')]
-      state.settings = { mode, host, port, username, resources: ordered }
+      state.settings = { ...settings, resources: ordered }
       afterSave?.()
       break
     }
     case 'pick': return Response.json({ path: '/home/slides.pdf' })
     case 'link': afterLink?.(); return Response.json({ path: '/share/share-token' })
-    case 'transfers': return Response.json({ items: [{ id: 't', direction: 'upload', fileName: 'a.txt', bytes: 10, total: 20, cancellable: true }] })
+    case 'transfers': return Response.json({ items: transfers })
+    case 'messages?managementId=generation-1':
+    case 'messages?managementId=generation-2': return Response.json({ items: [
+      { id: 1, body: `消息来自 ${state.managementId}`, createdAt: '2026-01-01T00:00:00Z', mine: true, author: 'admin' },
+    ] })
     case 'update': return Response.json({ version: 'v2', url: 'https://example.org/v2', current: false })
     case 'import?name=A%20%26%20B.pdf': return Response.json({ path: '/data/copies/123.pdf' })
+    case 'import?name=extra.txt': return Response.json({ path: '/data/copies/456.txt' })
   }
   return Response.json({ ok: true })
 }
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  vi.mocked(toDataURL).mockClear()
   sessionStorage.clear()
   history.replaceState({ current: '/control#key=once' }, '', '/control#key=once')
   state = {
     settings: {
-      mode: 'quick', host: '192.168.1.9', port: 17878, username: 'admin',
+      mode: 'quick', access: 'open', host: '192.168.1.9', port: 17878, username: '',
+      autoHost: true, uploadMaxMB: 128, uploadMaxFileMB: 64,
       resources: [
         { id: 'inbox', name: '收件箱', type: 'directory', path: '/home/inbox', allowUpload: true, allowDownload: false },
         { ...readOnlyFile('/home/notes.txt'), id: 'notes' },
       ],
     },
-    active: 0, running: false, stopping: false, addresses: [origin], interfaces: ['127.0.0.1', '192.168.1.9'],
+    managementId: '', active: 0, running: false, stopping: false, addresses: [origin], interfaces: ['127.0.0.1', '192.168.1.9'],
     inbox: '/home/inbox', adminConfigured: false, guestEnabled: false,
   }
-  server = { ...state.settings, mode: 'server', resources: [{ ...readOnlyFile('/home/server.txt'), id: 'long' }] }
+  server = {
+    ...state.settings, mode: 'server', access: 'accounts', username: 'admin',
+    registrationEnabled: false, registrationApprovalRequired: false, remoteAdmin: false,
+    totpEnabled: false, totpConfigured: false,
+    resources: [{ ...readOnlyFile('/home/server.txt'), id: 'long' }],
+  }
+  storage = { root: '/data', portable: '/app/data', system: '/home/user/data', fixed: false, existing: false }
+  transfers = [{ id: 't', direction: 'upload', fileName: 'a.txt', bytes: 10, total: 20, cancellable: true }]
   system = { autostart: false, autostartSupported: true, contextMenu: false, contextMenuSupported: true, platform: 'windows', version: 'v1' }
   calls = []
   saveError = ''
@@ -92,31 +133,116 @@ afterEach(() => {
 })
 
 function openDesk() {
+  if (state.running && !state.managementId) state.managementId = 'generation-1'
   wrapper = mount(HostView, { attachTo: document.body })
   return flushPromises()
 }
 
-async function click(text: string) {
-  const button = wrapper.findAll('button').find(button => button.text() === text)
-  if (!button) throw new Error(`找不到按钮：${text}`)
-  await button.trigger('click')
+// Vue Test Utils has no getByRole. Resolve the label sources used by our
+// native forms, keeping row actions and duplicated dialog buttons scoped.
+type Scope = Pick<VueWrapper, 'findAll'>
+
+function nameOf(element: Element) {
+  const ids = element.getAttribute('aria-labelledby')
+  if (ids) return ids.split(/\s+/).map(id => document.getElementById(id)?.textContent?.trim()).join(' ')
+  const label = element.getAttribute('aria-label')
+  if (label) return label
+  const source = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement
+    ? element.labels?.[0] ?? element.closest('label') : element
+  if (!source) return
+  const copy = source.cloneNode(true) as Element
+  copy.querySelectorAll('[aria-hidden="true"]').forEach(node => node.remove())
+  return copy.textContent?.trim()
+}
+
+function named<T extends Element>(selector: string, name: string, scope: Scope = wrapper) {
+  const options = scope.findAll<T>(selector)
+  const matches = options.filter(item => nameOf(item.element) === name)
+  expect(matches, `${selector}「${name}」，可选：${options.map(item => nameOf(item.element)).join('、')}`).toHaveLength(1)
+  return matches[0]
+}
+
+const button = (name: string, scope?: Scope) => named<HTMLButtonElement>('button', name, scope)
+const dialog = (name: string) => named('dialog', name)
+const field = (name: string) => named<HTMLInputElement | HTMLTextAreaElement>('dialog input:not([type="radio"]), dialog textarea', name)
+const radio = (name: string) => named<HTMLInputElement>('dialog input[type="radio"]', name)
+const toggle = (name: string) => named<HTMLInputElement>('dialog [role="switch"]', name)
+const switchNames = () => dialog('设置').findAll('[role="switch"]').map(control => nameOf(control.element))
+const resourceSwitch = (name: string) => named<HTMLInputElement>('[role="switch"]', `共享 ${name}`, row(name))
+
+function expectAdminFieldsHidden() {
+  expect(toggle('允许浏览器登录管理员账号').element.checked).toBe(false)
+  const names = dialog('设置').findAll('input').map(input => nameOf(input.element))
+  expect(names).not.toContain('管理员账号')
+  expect(names).not.toContain('管理员密码')
+}
+
+async function press(control: DOMWrapper<HTMLElement>) {
+  expect(control.element.matches(':disabled, [aria-disabled="true"]')).toBe(false)
+  control.element.focus()
+  await control.trigger('click')
   await flushPromises()
 }
 
+const click = (name: string, scope?: Scope) => press(button(name, scope))
+
+function row(name: string) {
+  const matches = wrapper.findAll(rows).filter(item => item.findAll('button[aria-pressed]').some(b => nameOf(b.element) === name))
+  expect(matches, `共享文件：${name}`).toHaveLength(1)
+  return matches[0]
+}
+
+function selectedName() {
+  const selected = wrapper.findAll(`${rows} button[aria-pressed="true"]`)
+  expect(selected.length).toBeLessThanOrEqual(1)
+  return selected.length ? nameOf(selected[0].element) : null
+}
+
+async function newDirectory() {
+  await click('添加共享内容')
+  dialog('添加共享内容')
+  await press(radio('文件夹'))
+  await field('允许浏览和下载').setValue(false)
+  await field('允许上传').setValue(true)
+  return field('文件夹路径')
+}
+
 async function addDirectory(path: string) {
-  await click('添加')
-  await wrapper.get('#hd-path').setValue(path)
-  await wrapper.get('dialog form').trigger('submit')
+  await (await newDirectory()).setValue(path)
+  await click('应用')
+}
+
+async function openLink(name: string, kind: '收件' | '下载') {
+  await click(`生成${kind}链接`, row(name))
+  expect(selectedName()).toBe(name)
+  return dialog(`临时${kind}链接`)
+}
+
+async function issue(name: string, kind: '收件' | '下载') {
+  await openLink(name, kind)
+  await click('生成链接')
+}
+
+function expectLink(target: Resource, index = 0) {
+  expect(payload('link', index)).toMatchObject({
+    id: target.id, kind: target.type === 'file' ? 'download' : 'upload', expected: target, managementId: state.managementId,
+  })
+  expect(payload('link', index).expected).toEqual(target)
+}
+
+function expectNoTemporaryLink() {
+  expect(wrapper.find(linkQR).exists()).toBe(false)
+  expect(wrapper.findAll('input, textarea').some(input => (input.element as HTMLInputElement).value.includes('share-token'))).toBe(false)
+}
+
+async function poll() {
+  await vi.advanceTimersByTimeAsync(3100)
+  await flushPromises()
 }
 
 async function confirmQuit() {
   await click('退出程序')
-  await wrapper.get('dialog .hd-stop').trigger('click')
-  await flushPromises()
-}
-
-function selectedPath() {
-  return wrapper.find('.hd-resource[aria-pressed="true"]').attributes('title')
+  await click('确认退出', dialog('退出文件传输台？'))
 }
 
 describe('本机控制中心', () => {
@@ -147,43 +273,326 @@ describe('本机控制中心', () => {
     expect(wrapper.text()).toContain('程序已退出')
   })
 
+  it('首次打开只读取数据位置；确认默认程序目录后进入主页，不启动共享', async () => {
+    storage.root = ''
+    await openDesk()
+    dialog('选择数据位置')
+    expect(radio('程序所在目录').element.checked).toBe(true)
+    expect(calls.map(call => call.endpoint)).toEqual(['exchange', 'storage'])
+    await click('继续')
+    expect(payload('storage', 1)).toEqual({ path: storage.portable, migrate: false })
+    expect(calls.map(call => call.endpoint)).toEqual(['exchange', 'storage', 'storage', 'storage', 'state', 'system'])
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(button('开启共享').element.disabled).toBe(false)
+  })
+
+  it('存在旧数据时，按用户所选路径和迁移选项提交；失败不加载主页', async () => {
+    storage.root = ''
+    storage.existing = true
+    await openDesk()
+    expect(radio('系统数据目录').element.checked).toBe(true)
+    await press(radio('自定义位置'))
+    const path = '/home/共享 数据'
+    await field('数据文件夹').setValue(path)
+    await field('迁移现有数据').setValue(true)
+    delayed.storage = Promise.resolve(Response.json({ error: '目录不可写' }, { status: 409 }))
+    await click('继续')
+    expect(payload('storage', 1)).toEqual({ path, migrate: true })
+    expect(dialog('选择数据位置').get('[role="alert"]').text()).toContain('目录不可写')
+    expect(requests('state')).toHaveLength(0)
+    delete delayed.storage
+    await press(radio('系统数据目录'))
+    expect(wrapper.find('dialog input[type="checkbox"]').exists()).toBe(false)
+    await click('继续')
+    expect(payload('storage', 2)).toEqual({ path: storage.system, migrate: false })
+    expect(requests('start')).toHaveLength(0)
+  })
+
+  it('已选数据位置即使有既有数据也不重复询问；无需密码一键启动，只生成主地址二维码', async () => {
+    storage.existing = true
+    await openDesk()
+    expect(requests('storage').map(call => call.request.method)).toEqual(['GET'])
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(toDataURL).not.toHaveBeenCalled()
+    await click('开启共享')
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(requests('start')).toHaveLength(1)
+    expect(requests('save')).toHaveLength(0)
+    expect(wrapper.get(address).text()).toBe(origin)
+    expect(wrapper.get(mainQR).attributes('src')).toBe('data:image/png;base64,qr')
+    expect(toDataURL).toHaveBeenCalledWith(origin, expect.objectContaining({ margin: 4 }))
+    await poll()
+    expect(requests('link')).toHaveLength(0)
+    await click('停止共享')
+    expect(requests('stop')).toHaveLength(1)
+    expect(requests('stop-now')).toHaveLength(0)
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(wrapper.find(mainQR).exists()).toBe(false)
+    expect(wrapper.find(address).exists()).toBe(false)
+  })
+
+  it('在设置中手动指定网络并改为访问密码 1234；保存不会自行启动或签发', async () => {
+    state.settings.host = '127.0.0.1'
+    const original = state.settings
+    await openDesk()
+    await click('设置')
+    dialog('设置')
+    await press(toggle('自动选择网络'))
+    await field('本机 IP 地址').setValue('192.168.1.9')
+    await field('端口').setValue('17878')
+    await click('访问方式')
+    expect(wrapper.find('input[type="password"]').exists()).toBe(false)
+    await press(radio('访问密码'))
+    await field('访问密码').setValue('1234')
+    await click('保存设置')
+    expect(payload('save')).toEqual({ ...original, access: 'password', accessPassword: '1234', autoHost: false, host: '192.168.1.9' })
+    expect(requests('start')).toHaveLength(0)
+    expect(wrapper.html()).not.toContain('1234')
+    await click('开启共享')
+    expect(wrapper.get(address).text()).toBe(origin)
+    expect(requests('start')).toHaveLength(1)
+    expect(requests('link')).toHaveLength(0)
+  })
+
+  it('共享中改为访问密码，等待保存及状态回读才恢复操作；切回无需密码不夹带旧密码', async () => {
+    await openDesk()
+    await click('开启共享')
+    await click('设置')
+    await click('访问方式')
+    expect(radio('无需密码').element.checked).toBe(true)
+    await press(radio('访问密码'))
+    await field('访问密码').setValue('1234')
+    const saved = holdRequest('save')
+    const before = requests('state').length
+    await click('保存设置')
+    expect(payload('save')).toEqual({ ...state.settings, access: 'password', accessPassword: '1234' })
+    expect(dialog('设置').get<HTMLButtonElement>('button[type="submit"]').element.disabled).toBe(true)
+    await poll()
+    expect(requests('state')).toHaveLength(before)
+    expect(requests('save')).toHaveLength(1)
+    const refreshed = holdRequest('state')
+    saved(Response.json({ ok: true }))
+    await flushPromises()
+    expect(requests('state')).toHaveLength(before + 1)
+    expect(button('设置').element.disabled).toBe(true)
+    expect(button('生成下载链接', row('notes.txt')).element.disabled).toBe(true)
+    state.settings.access = 'password'
+    state.managementId = 'generation-2'
+    refreshed(Response.json(state))
+    delete delayed.state
+    delete delayed.save
+    await flushPromises()
+    await click('设置')
+    await click('访问方式')
+    expect(radio('访问密码').element.checked).toBe(true)
+    expect(field('访问密码').element.value).toBe('')
+    await field('访问密码').setValue('discard-me')
+    await press(radio('无需密码'))
+    expect(wrapper.find('input[type="password"]').exists()).toBe(false)
+    const expected = { ...state.settings, access: 'open' }
+    await click('保存设置')
+    expect(payload('save', 1)).toEqual(expected)
+    expect(requests('start')).toHaveLength(1)
+    expect(requests('link')).toHaveLength(0)
+  })
+
+  it('切换账号配置的响应返回前不可保存；失败不覆盖原共享列表或提交跨域凭证', async () => {
+    const finish = holdRequest('profile?mode=server')
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    await press(radio('账号登录'))
+    expect(button('保存设置').element.disabled).toBe(true)
+    await dialog('设置').get('form').trigger('submit')
+    expect(requests('save')).toHaveLength(0)
+    finish(Response.json({ error: '读取账号配置失败' }, { status: 409 }))
+    await flushPromises()
+    expect(dialog('设置').get('[role="alert"]').text()).toContain('读取账号配置失败')
+    expect(radio('无需密码').element.checked).toBe(true)
+    expect(radio('账号登录').element.checked).toBe(false)
+    await click('取消')
+    expect(row('notes.txt').exists()).toBe(true)
+    expect(requests('save')).toHaveLength(0)
+  })
+
+  it('更改访客访问保留其余访问开关和版本；迟到的旧状态不能覆盖保存后的配置', async () => {
+    state.settings = {
+      ...server, revision: 'v1', registrationEnabled: true, registrationApprovalRequired: true,
+      remoteAdmin: false, totpEnabled: true, totpConfigured: true,
+    }
+    state.adminConfigured = true
+    const original = state.settings
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    await press(toggle('允许访客访问'))
+    await field('访客密码').setValue('1234')
+    const oldResponse = Response.json(state)
+    const stale = holdRequest('state')
+    await poll()
+    expect(requests('state')).toHaveLength(2)
+    delete delayed.state
+    afterSave = () => { state.settings.revision = 'v2' }
+    await click('保存设置')
+    expect(payload('save')).toEqual({ ...original, guestPassword: '1234' })
+    expect(requests('state')).toHaveLength(3)
+    stale(oldResponse)
+    await flushPromises()
+    await click('设置')
+    await click('访问方式')
+    expect(toggle('允许访客访问').element.checked).toBe(true)
+    expect(field('访客密码').element.value).toBe('')
+    await press(toggle('允许访客访问'))
+    await click('保存设置')
+    expect(payload('save', 1)).toEqual({ ...original, revision: 'v2', disableGuest: true })
+  })
+
+  it('账号登录按注册状态显示审批开关；启用、回读和关闭各项访问权限不修改密码', async () => {
+    state.settings = { ...server, totpConfigured: true }
+    state.adminConfigured = true
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    expect(switchNames()).not.toContain('允许访客发送消息')
+    expect(switchNames()).not.toContain('新账号需要审批')
+    const switches = ['允许注册', '新账号需要审批', '允许浏览器登录管理员账号', '允许使用动态验证码']
+    for (const name of switches) {
+      expect(toggle(name).element.checked).toBe(false)
+      await press(toggle(name))
+    }
+    expect(requests('save')).toHaveLength(0)
+    await click('保存设置')
+    expect(payload('save')).toEqual({
+      ...server, registrationEnabled: true, registrationApprovalRequired: true,
+      remoteAdmin: true, totpEnabled: true, totpConfigured: true,
+    })
+    await click('设置')
+    await click('访问方式')
+    for (const name of [...switches].reverse()) {
+      expect(toggle(name).element.checked).toBe(true)
+      await press(toggle(name))
+    }
+    expect(switchNames()).not.toContain('新账号需要审批')
+    await click('保存设置')
+    expect(payload('save', 1)).toEqual({ ...server, totpConfigured: true })
+    expect(requests('start')).toHaveLength(0)
+  })
+
+  it('未设置密钥时不得启用动态验证码；允许浏览器登录管理员账号不隐式开启其他权限', async () => {
+    state.settings = server
+    state.adminConfigured = true
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    await press(toggle('允许浏览器登录管理员账号'))
+    expect(field('管理员账号').element.value).toBe(server.username)
+    expect(field('管理员密码').element.value).toBe('')
+    const usable = dialog('设置').findAll('[role="switch"]:not(:disabled):not([aria-disabled="true"])')
+    expect(usable.map(control => nameOf(control.element))).not.toContain('允许使用动态验证码')
+    await click('保存设置')
+    expect(payload('save')).toEqual({ ...server, remoteAdmin: true })
+  })
+
+  it.each(['open', 'password'] as const)('%s 访问方式可以单独启停访客消息，不能更改账号权限或重置密码', async access => {
+    const original = { ...state.settings, access, visitorChat: false }
+    state.settings = original
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    for (const name of ['允许注册', '新账号需要审批', '允许浏览器登录管理员账号', '允许使用动态验证码', '允许访客访问']) {
+      expect(switchNames()).not.toContain(name)
+    }
+    expect(toggle('允许访客发送消息').element.checked).toBe(false)
+    await press(toggle('允许访客发送消息'))
+    expect(requests('save')).toHaveLength(0)
+    await click('保存设置')
+    expect(payload('save')).toEqual({ ...original, visitorChat: true })
+    await click('设置')
+    await click('访问方式')
+    expect(toggle('允许访客发送消息').element.checked).toBe(true)
+    await press(toggle('允许访客发送消息'))
+    await click('保存设置')
+    expect(payload('save', 1)).toEqual(original)
+  })
+
+  it('未保存的访客消息开关不能带入账号配置，账号开关以异步返回的配置为准', async () => {
+    const quick = { ...state.settings, visitorChat: false }
+    state.settings = quick
+    state.adminConfigured = true
+    const finish = holdRequest('profile?mode=server')
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    await press(toggle('允许访客发送消息'))
+    await press(radio('账号登录'))
+    expect(button('保存设置').element.disabled).toBe(true)
+    const accounts = { ...server, registrationEnabled: true, registrationApprovalRequired: true, remoteAdmin: true }
+    finish(Response.json(accounts))
+    await flushPromises()
+    expect(switchNames()).not.toContain('允许访客发送消息')
+    expect(toggle('允许注册').element.checked).toBe(true)
+    expect(toggle('新账号需要审批').element.checked).toBe(true)
+    expect(toggle('允许浏览器登录管理员账号').element.checked).toBe(true)
+    await click('保存设置')
+    expect(payload('save')).toEqual(accounts)
+  })
+
+  it('设置打开后其他窗口已提交新版本，不能把旧访问方式覆盖到新配置上', async () => {
+    state.settings.revision = 'v1'
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    await press(radio('访问密码'))
+    await field('访问密码').setValue('1234')
+    state.settings.revision = 'v2'
+    state.settings.resources[1].disabled = true
+    await poll()
+    await click('保存设置')
+    expect(dialog('设置').get('[role="alert"]').text()).toContain('设置已更改')
+    expect(requests('save')).toHaveLength(0)
+    await click('取消')
+    expect(resourceSwitch('notes.txt').element.checked).toBe(false)
+  })
+
   it('确认退出后即使缓存传输数为零也撤下二维码，保留会话和可重新打开的传输列表', async () => {
     const finishQuit = holdRequest('quit')
     const finishCancel = holdRequest('cancel')
     await openDesk()
-    await click('开始共享')
-    expect(wrapper.find('.hd-code').exists()).toBe(true)
-    expect(wrapper.get('.hd-activity strong').text()).toBe('0')
+    await click('开启共享')
+    expect(wrapper.find(mainQR).exists()).toBe(true)
+    expect(state.active).toBe(0)
     await confirmQuit()
     expect(requests('quit')).toHaveLength(1)
-    expect(wrapper.find('.hd-code').exists()).toBe(false)
-    expect(wrapper.find('.hd-access-tools').exists()).toBe(false)
-    expect(wrapper.find('.hd-make-link').exists()).toBe(false)
-    expect(wrapper.get('dialog').text()).toContain('传输结束后将退出')
-    expect(wrapper.get('dialog').text()).toContain('a.txt')
+    expect(wrapper.find(mainQR).exists()).toBe(false)
+    expect(wrapper.find(address).exists()).toBe(false)
+    expect(button('生成收件链接', row('收件箱')).element.disabled).toBe(true)
+    expect(dialog('传输').get('[data-testid="host-draining"][role="status"]').text()).toContain('正在等待传输完成')
+    expect(dialog('传输').get(transfer).text()).toContain('a.txt')
     expect(wrapper.text()).not.toContain('程序已退出')
     expect(sessionStorage.length).toBe(1)
     await wrapper.get('dialog').trigger('cancel')
     await flushPromises()
     expect(wrapper.find('dialog').exists()).toBe(false)
-    expect(document.activeElement).toBe(wrapper.get('.hd-activity').element)
-    expect(wrapper.get('.hd-caption').text()).toContain('传输结束后将退出')
-    expect(wrapper.get('.hd-power').attributes('disabled')).toBeDefined()
-    await click('查看传输')
+    expect(document.activeElement).toBe(button('传输').element)
+    await click('传输')
     await click('取消传输')
     expect(requests('cancel')).toHaveLength(0)
-    await click('确认取消')
+    await click('确认取消', dialog('取消传输？'))
     expect(payload('cancel')).toEqual({ id: 't' })
     expect(new Headers(requests('cancel')[0].request.headers).get('Authorization')).toBe('Bearer session-for-tab')
-    await wrapper.get('dialog button[aria-label="关闭"]').trigger('click')
-    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(button('确认取消', dialog('取消传输？')).element.disabled).toBe(true)
+    expect(sessionStorage.length).toBe(1)
     finishCancel(Response.json({ ok: true }))
     await flushPromises()
+    expect(requests('cancel')).toHaveLength(1)
+    await click('关闭', dialog('传输'))
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    const count = requests('transfers').length
     await vi.advanceTimersByTimeAsync(6100)
-    expect(requests('transfers')).toHaveLength(2)
+    expect(requests('transfers')).toHaveLength(count)
     expect(sessionStorage.length).toBe(1)
     expect(wrapper.text()).not.toContain('程序已退出')
-    await click('查看传输')
+    await click('传输')
     finishQuit(Response.json({ ok: true }))
     await flushPromises()
     expect(wrapper.find('dialog').exists()).toBe(false)
@@ -191,16 +600,17 @@ describe('本机控制中心', () => {
     expect(sessionStorage.length).toBe(0)
   })
 
-  it('长期服务退出等待期间隐藏管理入口，退出失败后刷新状态并恢复操作', async () => {
+  it('账号登录时退出等待期间禁用管理入口，退出失败后刷新状态并恢复操作', async () => {
     const finishQuit = holdRequest('quit')
     state.settings = server
     state.running = true
     state.active = 1
     await openDesk()
-    expect(wrapper.get('.hd-url-actions a').attributes('href')).toBe(origin)
+    expect(wrapper.get(address).text()).toBe(origin)
+    expect(button('账号').element.disabled).toBe(false)
     await confirmQuit()
-    expect(wrapper.find('.hd-access-tools').exists()).toBe(false)
-    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    expect(wrapper.findAll('button').some(b => nameOf(b.element) === '账号' && !b.element.disabled)).toBe(false)
+    expect(wrapper.find(mainQR).exists()).toBe(false)
     await vi.advanceTimersByTimeAsync(2100)
     expect(requests('transfers')).toHaveLength(2)
     state.active = 2
@@ -209,130 +619,345 @@ describe('本机控制中心', () => {
     expect(wrapper.find('dialog').exists()).toBe(false)
     expect(wrapper.get('[role="alert"]').text()).toContain('退出失败，请重试。')
     expect(wrapper.text()).not.toContain('程序已退出')
-    expect(wrapper.get('.hd-url-actions a').attributes('href')).toBe(origin)
-    expect(wrapper.get('.hd-activity strong').text()).toBe('2')
-    expect(wrapper.get('.hd-power').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get(address).text()).toBe(origin)
+    expect(requests('state')).toHaveLength(2)
+    expect(button('停止共享').element.disabled).toBe(false)
+    expect(button('账号').element.disabled).toBe(false)
     expect(sessionStorage.length).toBe(1)
     delete delayed.quit
     await confirmQuit()
     expect(wrapper.text()).toContain('程序已退出')
   })
 
-  it('退出失败后不恢复旧的快速共享链接，允许重新生成', async () => {
+  it('退出失败后不恢复旧的临时链接，允许重新生成', async () => {
     const finishQuit = holdRequest('quit')
     await openDesk()
-    await click('开始共享')
+    await click('开启共享')
+    await issue('收件箱', '收件')
+    expect(wrapper.find(linkQR).exists()).toBe(true)
+    await click('关闭')
     await confirmQuit()
     await wrapper.get('dialog').trigger('cancel')
     finishQuit(Response.json({ error: '程序仍在运行。' }, { status: 409 }))
     await flushPromises()
-    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    expectNoTemporaryLink()
     expect(requests('link')).toHaveLength(1)
-    await click('生成收件链接')
+    await openLink('收件箱', '收件')
+    expectNoTemporaryLink()
+    await click('生成链接')
     expect(requests('link')).toHaveLength(2)
-    expect(wrapper.find('.hd-code').exists()).toBe(true)
+    expect(wrapper.find(linkQR).exists()).toBe(true)
   })
 
-  it('启动后只为当前项生成一次链接；切换和停服立即撤下二维码', async () => {
-    state.settings.host = '127.0.0.1'
+  it('只为明确选中的行签发一次，保留主二维码和焦点，切换目标不复用旧链接', async () => {
     await openDesk()
-    expect(toDataURL).not.toHaveBeenCalled()
-    await wrapper.get('select[aria-label="选择局域网 IP"]').setValue('192.168.1.9')
-    await click('保存并启动')
-    expect(payload('save').host).toBe('192.168.1.9')
-    expect(payload('link')).toEqual({ id: 'inbox', kind: 'upload', expected: state.settings.resources[0] })
+    await click('开启共享')
+    const trigger = button('生成下载链接', row('notes.txt'))
+    await openLink('notes.txt', '下载')
+    await field('有效期（分钟）').setValue('15')
+    await field('可用次数').setValue('3')
+    expect(requests('link')).toHaveLength(0)
+    await click('生成链接')
+    expectLink(state.settings.resources[1])
+    expect(payload('link')).toMatchObject({ ttlMinutes: 15, maxUses: 3 })
+    expect(field('临时链接').element.readOnly).toBe(true)
+    expect(field('临时链接').element.value).toBe(`${origin}/share/share-token`)
+    expect(wrapper.find('img[alt="临时下载二维码"]').exists()).toBe(true)
+    expect(wrapper.get(address).text()).toBe(origin)
+    expect(wrapper.find(mainQR).exists()).toBe(true)
     expect(toDataURL).toHaveBeenCalledWith(`${origin}/share/share-token`, expect.objectContaining({ margin: 4 }))
-    expect(wrapper.get('button[aria-label="服务设置"]').attributes('disabled')).toBeDefined()
-    await vi.advanceTimersByTimeAsync(6100)
+    await poll()
     expect(requests('link')).toHaveLength(1)
-    await wrapper.findAll('.hd-resource')[1].trigger('click')
-    expect(wrapper.find('.hd-code').exists()).toBe(false)
-    await click('生成下载链接')
-    expect(JSON.parse(requests('link')[1].request.body as string)).toEqual({ id: 'notes', kind: 'download', expected: state.settings.resources[1] })
-    await click('停止共享')
-    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    await click('关闭')
+    expect(document.activeElement).toBe(trigger.element)
+    await openLink('收件箱', '收件')
+    expectNoTemporaryLink()
+    await click('生成链接')
+    expectLink(state.settings.resources[0], 1)
+    expect(wrapper.find('img[alt="临时收件二维码"]').exists()).toBe(true)
+  })
+
+  it('临时链接仅显示一次，剪贴板拒绝后可手动复制并重试', async () => {
+    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValueOnce(new Error('denied')).mockResolvedValueOnce(undefined)
+    try {
+      await openDesk()
+      await click('开启共享')
+      await openLink('notes.txt', '下载')
+      await click('生成链接')
+      const panel = dialog('临时下载链接')
+      expect(panel.text()).toContain('请在关闭前复制链接')
+      await click('复制链接', panel)
+      expect(panel.get('[role="alert"]').text()).toContain('请手动复制链接')
+      expect(document.activeElement).toBe(field('临时链接').element)
+      await click('复制链接', panel)
+      expect(panel.find('[role="alert"]').exists()).toBe(false)
+      expect(panel.text()).toContain('已复制')
+      expect(requests('link')).toHaveLength(1)
+    } finally { copy.mockRestore() }
+  })
+
+  it('仅运行中有权限且未暂停的目录和文件分别提供收件和下载入口', async () => {
+    const [folder, file] = state.settings.resources
+    state.settings.resources.push(
+      { ...folder, id: 'read-only', name: '只读目录', allowDownload: true, allowUpload: false },
+      { ...folder, id: 'paused', name: '暂停目录', disabled: true },
+      { ...file, id: 'hidden', name: '禁止下载', allowDownload: false },
+      { ...file, id: 'paused-file', name: '暂停文件', disabled: true },
+    )
+    const actions = (name: string) => row(name).findAll('button').map(b => nameOf(b.element)).filter(label => label?.startsWith('生成'))
+    await openDesk()
+    expect(actions(folder.name)).toEqual([])
+    expect(actions(file.name)).toEqual([])
+    await click('开启共享')
+    expect(actions(folder.name)).toEqual(['生成收件链接'])
+    expect(actions(file.name)).toEqual(['生成下载链接'])
+    for (const entry of state.settings.resources.slice(2)) expect(actions(entry.name)).toEqual([])
+    expect(requests('link')).toHaveLength(0)
   })
 
   it('新建收件目录后立即启动，按服务端分配的 ID 发收件链接，绝不误发重排后的私人文件', async () => {
     await openDesk()
     await addDirectory('/home/drop')
-    expect(selectedPath()).toBe('/home/drop')
-    await click('保存并启动')
+    expect(selectedName()).toBe('drop')
+    await click('开启共享')
     const directory = { ...state.settings.resources[0], name: 'drop', path: '/home/drop', id: 'new2' }
     expect(state.settings.resources.map(r => r.id)).toEqual(['inbox', 'new2', 'notes'])
-    expect(selectedPath()).toBe('/home/drop')
+    expect(selectedName()).toBe('drop')
+    await issue('drop', '收件')
     expect(requests('link')).toHaveLength(1)
-    expect(payload('link')).toEqual({ id: 'new2', kind: 'upload', expected: directory })
-    expect(wrapper.get('.hd-code img').attributes('alt')).toBe('临时收件二维码')
+    expectLink(directory)
+    expect(wrapper.find('img[alt="临时收件二维码"]').exists()).toBe(true)
   })
 
   it('单独保存后，轮询、移除前一行与再次启动都跟随选择，不跟随行号', async () => {
     await openDesk()
     await addDirectory('/home/drop')
-    await click('保存更改')
     state.settings.resources.reverse()
-    await vi.advanceTimersByTimeAsync(3100)
-    expect(selectedPath()).toBe('/home/drop')
-    await wrapper.get('[aria-label="移除notes.txt"]').trigger('click')
+    await poll()
+    expect(selectedName()).toBe('drop')
+    await click('移除', row('notes.txt'))
     state.settings.resources.reverse()
-    await vi.advanceTimersByTimeAsync(3100)
-    await click('移除')
-    expect(selectedPath()).toBe('/home/drop')
-    expect(wrapper.get('.hd-items').text()).not.toContain('notes.txt')
+    await poll()
+    await click('确认移除', dialog('移除共享内容？'))
+    expect(selectedName()).toBe('drop')
+    expect(state.settings.resources.map(r => r.id)).toEqual(['inbox', 'new2'])
     afterStart = () => state.settings.resources.reverse()
-    await click('保存并启动')
-    expect(payload('link')).toEqual({ id: 'new2', kind: 'upload', expected: state.settings.resources[0] })
+    await click('开启共享')
+    expect(selectedName()).toBe('drop')
+    await issue('drop', '收件')
+    expectLink(state.settings.resources[0])
     state.settings.resources.reverse()
-    await vi.advanceTimersByTimeAsync(3100)
-    expect(selectedPath()).toBe('/home/drop')
-    expect(wrapper.find('.hd-code').exists()).toBe(true)
+    await poll()
+    expect(selectedName()).toBe('drop')
+    expect(wrapper.find(linkQR).exists()).toBe(true)
     expect(requests('link')).toHaveLength(1)
   })
 
   it('编辑时列表重排仍修改原目标，选择跟随明确提交的新类型与权限', async () => {
     await openDesk()
-    await wrapper.get('[aria-label="编辑收件箱"]').trigger('click')
+    await click('编辑', row('收件箱'))
     state.settings.resources.reverse()
     await vi.advanceTimersByTimeAsync(3100)
     const replacement = { ...readOnlyFile('/home/new.txt'), id: 'inbox' }
     wrapper.getComponent(ResourceEditor).vm.$emit('apply', replacement)
     await flushPromises()
-    expect(selectedPath()).toBe('/home/new.txt')
-    await click('保存并启动')
+    expect(selectedName()).toBe('new.txt')
+    await click('开启共享')
     expect(state.settings.resources.map(r => r.id)).toEqual(['notes', 'inbox'])
-    expect(payload('link')).toEqual({ id: 'inbox', kind: 'download', expected: replacement })
+    await issue('new.txt', '下载')
+    expectLink(replacement)
   })
 
   it('删除所选项后不默认改选其他文件，直到用户重新选择', async () => {
     await openDesk()
-    await wrapper.get('[aria-label="移除收件箱"]').trigger('click')
-    await click('移除')
-    await click('保存并启动')
-    await vi.advanceTimersByTimeAsync(3100)
-    expect(wrapper.find('.hd-item.is-selected').exists()).toBe(false)
+    await click('移除', row('收件箱'))
+    await click('确认移除', dialog('移除共享内容？'))
+    await click('开启共享')
+    await poll()
+    expect(selectedName()).toBeNull()
     expect(requests('link')).toHaveLength(0)
-    await wrapper.get('.hd-resource').trigger('click')
-    await click('开始共享')
+    await issue('notes.txt', '下载')
     expect(payload('link').id).toBe('notes')
   })
 
-  it('多个相同草稿无法唯一匹配服务端分配的 ID 时不签发', async () => {
+  it('暂停只提交目标行，保存失败保持原权限；成功后禁止编辑与签发，恢复后才重新开放', async () => {
+    state.running = true
+    state.settings.visitorChat = true
     await openDesk()
-    await addDirectory('/home/duplicate')
-    await addDirectory('/home/duplicate')
-    await click('保存并启动')
+    const name = 'notes.txt'
+    const [folder, file] = state.settings.resources
+    const finish = holdRequest('save')
+    await press(resourceSwitch(name))
+    const confirm = dialog('暂停共享这项内容？')
+    expect(confirm.text()).toContain(name)
+    expect(confirm.text()).toContain('所有访客需重新连接')
+    expect(confirm.text()).toContain('访客消息会清空')
+    expect(confirm.text()).toContain('所有临时链接将失效')
+    expect(requests('save')).toHaveLength(0)
+    await click('确认暂停', confirm)
+    expect(payload('save').resources).toEqual([folder, { ...file, disabled: true }])
+    expect(resourceSwitch(name).element.disabled).toBe(true)
+    expect(button('生成下载链接', row(name)).element.disabled).toBe(true)
+    expect(button('确认暂停').element.disabled).toBe(true)
+    finish(Response.json({ error: '保存失败' }, { status: 409 }))
+    delete delayed.save
+    await flushPromises()
+    expect(confirm.get('[role="alert"]').text()).toContain('保存失败')
+    expect(resourceSwitch(name).element.checked).toBe(true)
+    expect(button('生成下载链接', row(name)).element.disabled).toBe(false)
+    afterSave = () => state.settings.resources.reverse()
+    await click('确认暂停', confirm)
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(resourceSwitch(name).element.checked).toBe(false)
+    expect(row(name).findAll('button').map(b => nameOf(b.element))).not.toContain('编辑')
+    expect(row(name).findAll('button').map(b => nameOf(b.element))).not.toContain('生成下载链接')
+    await press(resourceSwitch(name))
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(payload('save', 2).resources).toEqual([{ ...file, disabled: false }, folder])
+    expect(resourceSwitch(name).element.checked).toBe(true)
+    expect(button('生成下载链接', row(name)).element.disabled).toBe(false)
     expect(requests('link')).toHaveLength(0)
-    expect(wrapper.find('.hd-item.is-selected').exists()).toBe(false)
+  })
+
+  it('访问密码模式下取消暂停不会保存；确认时拒绝旧版本，关闭后显示最新内容', async () => {
+    state.running = true
+    state.settings = { ...state.settings, revision: 'v1', access: 'password', visitorChat: false }
+    await openDesk()
+    await press(resourceSwitch('收件箱'))
+    const text = dialog('暂停共享这项内容？').text()
+    expect(text).toContain('所有访客需重新连接')
+    expect(text).toContain('所有临时链接将失效')
+    expect(text).not.toContain('访客消息')
+    await click('取消')
+    expect(resourceSwitch('收件箱').element.checked).toBe(true)
+    expect(requests('save')).toHaveLength(0)
+    await press(resourceSwitch('收件箱'))
+    state.settings.revision = 'v2'
+    state.settings.resources[0].name = '新的收件箱'
+    await poll()
+    await click('确认暂停')
+    expect(requests('save')).toHaveLength(0)
+    expect(dialog('暂停共享这项内容？').get('[role="alert"]').text()).toContain('重新打开')
+    await click('取消')
+    expect(resourceSwitch('新的收件箱').element.checked).toBe(true)
+  })
+
+  it('访客仅在移除已发布项、修改路径或权限时提示重启，不给新增、改名或移除暂停项误报', async () => {
+    state.running = true
+    state.settings.visitorChat = true
+    state.settings.resources[1].disabled = true
+    await openDesk()
+    await click('添加共享内容')
+    expect(dialog('添加共享内容').text()).not.toContain('重启')
+    await click('取消')
+    await click('移除', row('notes.txt'))
+    expect(dialog('移除共享内容？').text()).not.toMatch(/重启|失效|清空/)
+    await click('取消')
+    await click('移除', row('收件箱'))
+    expect(dialog('移除共享内容？').text()).toContain('访客消息会清空，所有临时链接将失效')
+    await click('取消')
+    await click('编辑', row('收件箱'))
+    const form = dialog('编辑共享内容')
+    await field('显示名称').setValue('新名字')
+    expect(form.text()).not.toContain('重启')
+    await field('文件夹路径').setValue('/home/drop')
+    expect(form.text()).toContain('所有访客需重新连接')
+    await field('文件夹路径').setValue('/home/inbox')
+    expect(form.text()).not.toContain('重启')
+    await field('允许浏览和下载').setValue(true)
+    expect(form.text()).toContain('访客消息会清空，所有临时链接将失效')
+    await click('应用')
+    expect(requests('save')).toHaveLength(1)
+    expect(wrapper.find('dialog').exists()).toBe(false)
+  })
+
+  it('账号模式保存会重启服务，仅在撤销访问时提示这项内容的链接失效', async () => {
+    state.running = true
+    state.settings = server
+    await openDesk()
+    await click('编辑', row('server.txt'))
+    const form = dialog('编辑共享内容')
+    await field('显示名称').setValue('新名称')
+    expect(form.text()).toContain('共享服务将重启')
+    expect(form.text()).not.toMatch(/链接将失效|访客消息/)
+    await field('文件路径').setValue('/other.txt')
+    expect(form.text()).toContain('这项内容的临时链接将失效')
+    await click('取消')
+    await press(resourceSwitch('server.txt'))
+    const text = dialog('暂停共享这项内容？').text()
+    expect(text).toContain('共享服务将重启')
+    expect(text).toContain('这项内容的临时链接将失效')
+    expect(text).not.toMatch(/所有临时链接|访客消息/)
+    await click('确认暂停')
+    await press(resourceSwitch('server.txt'))
+    const restore = dialog('恢复共享这项内容？')
+    expect(restore.text()).toContain('共享服务将重启')
+    expect(restore.text()).not.toContain('失效')
+    await click('确认恢复')
+    expect(resourceSwitch('server.txt').element.checked).toBe(true)
+  })
+
+  it('共享未启动时不提示重启；账号模式移除仍会撤销该项已有的链接', async () => {
+    state.settings = server
+    await openDesk()
+    await click('移除', row('server.txt'))
+    const text = dialog('移除共享内容？').text()
+    expect(text).not.toMatch(/重启|重新连接|所有临时链接/)
+    expect(text).toContain('这项内容的临时链接将失效')
+  })
+
+  it('设置保存只提示正在运行的访客服务实际会丢失的内容', async () => {
+    state.running = true
+    state.settings.visitorChat = false
+    await openDesk()
+    await click('设置')
+    const form = dialog('设置')
+    expect(form.text()).not.toContain('重启')
+    await field('端口').setValue('18888')
+    expect(form.text()).toContain('所有临时链接将失效')
+    expect(form.text()).not.toContain('访客消息')
+    await field('端口').setValue('17878')
+    expect(form.text()).not.toContain('重启')
+    await click('取消')
+    state.settings.visitorChat = true
+    await poll()
+    await click('设置')
+    await click('访问方式')
+    await press(toggle('允许访客发送消息'))
+    expect(dialog('设置').text()).toContain('访客消息会清空，所有临时链接将失效')
+  })
+
+  it('保存后多个新增项与草稿相同，无法唯一匹配时不认领任何 ID', async () => {
+    await openDesk()
+    afterSave = () => {
+      const duplicate = state.settings.resources.find(r => r.id === 'new2')!
+      state.settings.resources.push({ ...duplicate, id: 'another' })
+    }
+    await addDirectory('/home/duplicate')
+    await click('开启共享')
+    expect(requests('link')).toHaveLength(0)
+    expect(selectedName()).toBeNull()
   })
 
   it('服务端未返回新增目标时，不能认领原来同路径、同名的资源', async () => {
     state.settings.resources[0].name = 'inbox'
     await openDesk()
-    await addDirectory('/home/inbox')
     afterSave = () => { state.settings.resources = state.settings.resources.filter(r => r.id !== 'new2') }
-    await click('保存并启动')
+    await addDirectory('/home/inbox')
+    await click('开启共享')
     expect(requests('link')).toHaveLength(0)
-    expect(wrapper.find('.hd-item.is-selected').exists()).toBe(false)
+    expect(selectedName()).toBeNull()
+  })
+
+  it('启动时替换同 ID 的内容，不保留过期选择或改选其他文件', async () => {
+    await openDesk()
+    expect(selectedName()).toBe('收件箱')
+    afterStart = () => { state.settings.resources[0].path = '/home/private' }
+    await click('开启共享')
+    await poll()
+    expect(selectedName()).toBeNull()
+    expect(requests('link')).toHaveLength(0)
+    expectNoTemporaryLink()
   })
 
   it.each([
@@ -342,88 +967,86 @@ describe('本机控制中心', () => {
     ['同 ID 更换名称', (rows: Resource[]) => { rows[0].name = '新收件箱' }],
     ['同 ID 更换权限', (rows: Resource[]) => { rows[0].allowDownload = true }],
     ['同 ID 改为文件', (rows: Resource[]) => { rows[0] = { ...rows[1], id: 'inbox' } }],
-  ] as const)('启动过程中其他窗口%s，不再自动签发', async (_, mutate) => {
+    ['同 ID 暂停共享', (rows: Resource[]) => { rows[0].disabled = true }],
+    ['重复使用 ID', (rows: Resource[]) => { rows[1].id = rows[0].id }],
+  ] as const)('签发前其他窗口%s，清除选择并拒绝签发', async (_, mutate) => {
+    state.running = true
     await openDesk()
-    afterStart = () => { mutate(state.settings.resources) }
-    await click('开始共享')
+    await openLink('收件箱', '收件')
+    mutate(state.settings.resources)
+    await click('生成链接')
     expect(requests('link')).toHaveLength(0)
-    expect(toDataURL).not.toHaveBeenCalled()
-    expect(wrapper.find('.hd-item.is-selected').exists()).toBe(false)
+    expectNoTemporaryLink()
+    expect(selectedName()).toBeNull()
   })
 
   it('手动生成前后重新核对目标，期间同 ID 内容变化不显示返回的二维码', async () => {
     state.running = true
     await openDesk()
-    state.settings.resources[0].path = '/home/replaced'
-    await click('生成收件链接')
-    expect(requests('link')).toHaveLength(0)
-    await wrapper.findAll('.hd-resource')[1].trigger('click')
     const expected = { ...state.settings.resources[1] }
     afterLink = () => { state.settings.resources[1].path = '/home/private.pdf' }
-    await click('生成下载链接')
-    expect(payload('link')).toEqual({ id: 'notes', kind: 'download', expected })
-    expect(toDataURL).not.toHaveBeenCalled()
-    expect(wrapper.find('.hd-url-actions').exists()).toBe(false)
+    await issue('notes.txt', '下载')
+    expectLink(expected)
+    expectNoTemporaryLink()
+    expect(toDataURL).not.toHaveBeenCalledWith(`${origin}/share/share-token`, expect.anything())
   })
 
   it('轮询发现同 ID 内容变化时丢弃旧链接，即使内容恢复也不再显示', async () => {
     await openDesk()
-    await click('开始共享')
-    expect(wrapper.find('.hd-code').exists()).toBe(true)
+    await click('开启共享')
+    await issue('收件箱', '收件')
+    expect(wrapper.find(linkQR).exists()).toBe(true)
     state.settings.resources[0].path = '/home/replaced'
-    await vi.advanceTimersByTimeAsync(3100)
-    expect(wrapper.find('.hd-code').exists()).toBe(false)
-    expect(wrapper.find('.hd-url-actions').exists()).toBe(false)
+    await poll()
+    expectNoTemporaryLink()
     state.settings.resources[0].path = '/home/inbox'
-    await vi.advanceTimersByTimeAsync(3100)
-    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    await poll()
+    expectNoTemporaryLink()
     expect(requests('link')).toHaveLength(1)
   })
 
-  it('绑定所有网卡时不预选地址，也不暴露空白分享链接', async () => {
+  it('绑定所有网卡时优先选择局域网地址；切换至回环地址同步撤下二维码', async () => {
     state.settings.host = '0.0.0.0'
-    state.addresses.unshift('http://127.0.0.1:17878')
+    state.settings.autoHost = false
+    state.addresses.unshift(loopback)
     await openDesk()
-    await click('开始共享')
+    await click('开启共享')
     expect(requests('link')).toHaveLength(0)
-    expect(wrapper.find('.hd-url-actions').exists()).toBe(false)
-    await wrapper.get('select[aria-label="本机地址"]').setValue(origin)
-    await click('生成收件链接')
-    expect(wrapper.find('.hd-code').exists()).toBe(true)
-    await wrapper.get('select[aria-label="本机地址"]').setValue('http://127.0.0.1:17878')
-    expect(wrapper.find('.hd-code').exists()).toBe(false)
-    expect(wrapper.get('#hd-access-title').text()).toBe('仅本机可访问')
-    expect(wrapper.get('.hd-caption h3').text()).toBe('收件链接已生成')
-    await wrapper.get('select[aria-label="本机地址"]').setValue(origin)
+    const select = named<HTMLSelectElement>('select', '本机地址')
+    expect(select.element.value).toBe(origin)
+    expect(wrapper.get(address).text()).toBe(origin)
+    expect(wrapper.find(mainQR).exists()).toBe(true)
+    await select.setValue(loopback)
+    expect(wrapper.get(address).text()).toBe(loopback)
+    expect(wrapper.find(mainQR).exists()).toBe(false)
+    await select.setValue(origin)
     await flushPromises()
-    expect(wrapper.find('.hd-device').exists()).toBe(false)
-    expect(wrapper.get('.hd-code img').attributes('alt')).toBe('临时收件二维码')
+    expect(wrapper.find(mainQR).exists()).toBe(true)
+    await issue('收件箱', '收件')
+    expect(field('临时链接').element.value).toBe(`${origin}/share/share-token`)
   })
 
   it('仅本机共享在启动和生成链接后切换状态，不显示回环二维码', async () => {
     state.settings.host = '127.0.0.1'
-    state.addresses = ['http://127.0.0.1:17878']
+    state.settings.autoHost = false
+    state.addresses = [loopback]
     await openDesk()
-    expect(wrapper.find('.hd-orbit').exists()).toBe(true)
-    await click('开始共享')
-    expect(wrapper.get('#hd-access-title').text()).toBe('仅本机可访问')
-    expect(wrapper.find('.hd-orbit').exists()).toBe(false)
+    await click('开启共享')
+    expect(wrapper.get(address).text()).toBe(loopback)
     expect(requests('link')).toHaveLength(0)
-    await click('生成收件链接')
-    expect(wrapper.get('.hd-caption h3').text()).toBe('收件链接已生成')
-    expect(wrapper.get('.hd-link-target').text()).toBe('收件箱')
-    expect(wrapper.get('.hd-url-actions').text()).toContain('复制链接')
-    await wrapper.findAll('.hd-resource')[1].trigger('click')
-    expect(wrapper.find('.hd-link-target').exists()).toBe(false)
-    await click('生成下载链接')
-    expect(wrapper.get('.hd-caption h3').text()).toBe('下载链接已生成')
-    expect(wrapper.get('.hd-link-target').text()).toBe('notes.txt')
-    expect(wrapper.html()).not.toContain('share-token')
+    await issue('收件箱', '收件')
+    expect(field('临时链接').element.value).toBe(`${loopback}/share/share-token`)
+    expect(button('复制链接', dialog('临时收件链接')).element.disabled).toBe(false)
+    expect(wrapper.find(linkQR).exists()).toBe(false)
+    await click('关闭')
+    await issue('notes.txt', '下载')
+    expect(field('临时链接').element.value).toBe(`${loopback}/share/share-token`)
     expect(toDataURL).not.toHaveBeenCalled()
-    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    expect(wrapper.find(linkQR).exists()).toBe(false)
+    await click('关闭')
     await click('停止共享')
-    expect(wrapper.find('.hd-orbit').exists()).toBe(true)
-    expect(wrapper.find('.hd-url-actions').exists()).toBe(false)
+    expect(wrapper.find(address).exists()).toBe(false)
+    expectNoTemporaryLink()
   })
 
   describe('路径原样校验', () => {
@@ -432,7 +1055,7 @@ describe('本机控制中心', () => {
       await wrapper.get('dialog form').trigger('submit')
       expect(editor.emitted('apply')).toBeUndefined()
       expect(wrapper.get('dialog [role="alert"]').text()).not.toBe('')
-      expect(wrapper.get('#hd-path').attributes('aria-invalid')).toBe('true')
+      expect(wrapper.get('dialog textarea').attributes('aria-invalid')).toBe('true')
       expect(requests('save')).toHaveLength(0)
       expect(requests('start')).toHaveLength(0)
       expect(requests('link')).toHaveLength(0)
@@ -440,8 +1063,8 @@ describe('本机控制中心', () => {
 
     it('原生选择异常、空结果和非法文件名不能沿用之前的文件，重新选择后只分享新文件', async () => {
       await openDesk()
-      await wrapper.get('[aria-label="编辑notes.txt"]').trigger('click')
-      const field = wrapper.get<HTMLTextAreaElement>('#hd-path')
+      await click('编辑', row('notes.txt'))
+      const path = field('文件路径')
       for (const response of [
         Response.json({ error: '文件路径不受支持。' }, { status: 400 }),
         Response.json({ path: '' }),
@@ -450,102 +1073,170 @@ describe('本机控制中心', () => {
         Response.json({ path: '/home/no\0tes.txt' }),
         Response.json({ path: '/home/\ud800.txt' }),
       ]) {
-        await field.setValue('/home/notes.txt')
+        await path.setValue('/home/notes.txt')
         delayed.pick = Promise.resolve(response)
-        await click('浏览…')
-        expect(field.element.value).toBe('')
-        await wrapper.get('dialog input[placeholder="默认使用文件名"]').setValue('文件')
+        await click('浏览')
+        expect(path.element.value).toBe('')
+        await field('显示名称').setValue('文件')
         await expectBlocked()
       }
       const valid = '/home/简报 🗂️ 01.txt'
       delayed.pick = Promise.resolve(Response.json({ path: valid }))
-      await click('浏览…')
-      expect(field.element.value).toBe(valid)
-      await wrapper.get('dialog form').trigger('submit')
-      await wrapper.get('[title="/home/简报 🗂️ 01.txt"]').trigger('click')
-      await click('保存并启动')
+      await click('浏览')
+      expect(path.element.value).toBe(valid)
+      await click('应用')
+      await click('开启共享')
+      await issue('文件', '下载')
       expect(payload('save').resources[1].path).toBe(valid)
       expect(payload('link')).toMatchObject({ id: 'notes', kind: 'download', expected: { path: valid } })
     })
 
     it('手输目录拒绝首尾空白、控制符和无效字符，纠正后原样保留内部空格、Unicode 和尾斜杠', async () => {
       await openDesk()
-      await click('添加')
-      const field = wrapper.get('#hd-path')
+      const path = await newDirectory()
       for (const invalid of [
         '/home/inbox ', ' /home/inbox', '/home/inbox\u3000', '/home/in\rbox', '/home/in\nbox',
         '/home/in\0box', '/home/in\tbox', '/home/in\ufffdbox', '/home/in\ud800box', '/home/in\udcffbox',
       ]) {
-        await field.setValue(invalid)
+        await path.setValue(invalid)
         await expectBlocked()
       }
       const valid = '/home/收件 📥 订单/'
-      await field.setValue(valid)
-      await wrapper.get('dialog form').trigger('submit')
-      expect(selectedPath()).toBe(valid)
-      await click('保存并启动')
+      await path.setValue(valid)
+      await click('应用')
+      expect(selectedName()).toBe('收件 📥 订单')
+      await click('开启共享')
+      await issue('收件 📥 订单', '收件')
       expect(payload('save').resources[2].path).toBe(valid)
       expect(payload('link')).toMatchObject({ kind: 'upload', expected: { path: valid } })
     })
 
     it('粘贴多行路径时阻止浏览器拼接或回退到旧目录，随后可原样选择 Windows 目录', async () => {
       await openDesk()
-      await click('添加')
-      const field = wrapper.get<HTMLTextAreaElement>('#hd-path')
+      const path = await newDirectory()
       for (const separator of ['\r', '\n', '\r\n']) {
-        await field.setValue('/home/inbox')
-        field.element.select()
+        await path.setValue('/home/inbox')
+        path.element.select()
         const paste = new Event('paste', { bubbles: true, cancelable: true })
         Object.defineProperty(paste, 'clipboardData', { value: { getData: () => `/home/in${separator}box` } })
-        field.element.dispatchEvent(paste)
+        path.element.dispatchEvent(paste)
         expect(paste.defaultPrevented).toBe(true)
         await expectBlocked()
-        expect(field.element.value).toBe('')
+        expect(path.element.value).toBe('')
       }
       const valid = 'C:\\项目 文件\\收件箱\\'
       delayed.pick = Promise.resolve(Response.json({ path: valid }))
-      await click('浏览…')
-      expect(field.element.value).toBe(valid)
-      await wrapper.get('dialog form').trigger('submit')
-      await click('保存更改')
+      await click('浏览')
+      expect(path.element.value).toBe(valid)
+      await click('应用')
       expect(payload('save').resources[2]).toMatchObject({ path: valid, name: '收件箱' })
       expect(requests('link')).toHaveLength(0)
     })
   })
 
-  it('原生选文件后轮询和切换模式不覆盖草稿，保存失败也可重试', async () => {
+  it('原生选文件后轮询不覆盖输入，保存失败可重试；切换访问方式后取消仍保留原资源', async () => {
     await openDesk()
-    await click('添加')
-    await click('单文件')
-    await click('浏览…')
+    await click('添加共享内容')
+    await press(radio('文件'))
+    await click('浏览')
     expect(payload('pick')).toEqual({ type: 'file' })
-    await wrapper.get('dialog form').trigger('submit')
-    await vi.advanceTimersByTimeAsync(3100)
-    expect(wrapper.text()).toContain('slides.pdf')
-    await click('长期服务')
-    expect(wrapper.text()).toContain('server.txt')
-    expect(wrapper.text()).not.toContain('slides.pdf')
-    await click('快速共享')
+    await poll()
+    expect(field('文件路径').element.value).toBe('/home/slides.pdf')
     saveError = '无法打开共享路径'
-    await click('保存更改')
-    expect(wrapper.text()).toContain(saveError)
+    await click('应用')
+    expect(dialog('添加共享内容').get('[role="alert"]').text()).toContain(saveError)
     expect(payload('save').resources[2]).toEqual(readOnlyFile('/home/slides.pdf'))
-    expect(wrapper.text()).toContain('slides.pdf')
+    expect(field('文件路径').element.value).toBe('/home/slides.pdf')
+    expect(state.settings.resources).toHaveLength(2)
+    saveError = ''
+    await click('应用')
+    expect(selectedName()).toBe('slides.pdf')
+    await click('设置')
+    await click('访问方式')
+    await press(radio('账号登录'))
+    await click('取消')
+    expect(row('slides.pdf').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('server.txt')
+    expect(requests('save')).toHaveLength(2)
     expect(requests('start')).toHaveLength(0)
   })
 
-  it('长期服务先设置管理员和 guest，使用选定地址登录而不是生成临时链接', async () => {
+  it('首次切换账号登录默认关闭浏览器管理员登录，无需配置管理员密码即可保存', async () => {
     await openDesk()
-    await click('长期服务')
-    await click('保存并启动')
-    const admin = wrapper.get('input[type="password"]')
-    await admin.setValue('ExampleCode-678')
-    await wrapper.get('input[role="switch"]').setValue(true)
-    await wrapper.findAll('input[type="password"]')[1].setValue('gPass1234')
-    await wrapper.get('dialog form').trigger('submit')
+    await click('设置')
+    await click('访问方式')
+    await press(radio('账号登录'))
+    expectAdminFieldsHidden()
+    await click('保存设置')
+    expect(requests('save')).toHaveLength(1)
+    expect(payload('save')).toEqual(server)
+    expect(state.adminConfigured).toBe(false)
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(requests('start')).toHaveLength(0)
+  })
+
+  it('开启浏览器管理员登录并填写密码后再次关闭，保存时不提交隐藏密码', async () => {
+    state.settings = server
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    expectAdminFieldsHidden()
+    await press(toggle('允许浏览器登录管理员账号'))
+    await field('管理员密码').setValue('discard-me')
+    await press(toggle('允许浏览器登录管理员账号'))
+    expectAdminFieldsHidden()
+    await click('保存设置')
+    expect(payload('save')).toEqual(server)
+    expect(state.adminConfigured).toBe(false)
+    expect(requests('save')).toHaveLength(1)
+  })
+
+  it('允许按 ID 停用与管理员重名的旧普通账号，托管访客仍在访问方式中管理', async () => {
+    state.settings = server
+    state.managementId = 'stopped'
+    const endpoint = 'accounts?managementId=stopped&page=1'
+    const respond = holdRequest(endpoint)
+    await openDesk()
+    await click('账号')
+    respond(Response.json({ page: 1, total: 2, hostGuestId: 7, users: [
+      { id: 6, username: server.username, status: 'active' },
+      { id: 7, username: 'guest', status: 'active' },
+    ] }))
     await flushPromises()
-    expect(payload('save')).toMatchObject({ ...server, password: 'ExampleCode-678', guestPassword: 'gPass1234' })
-    expect(wrapper.get('.hd-url-actions a').attributes('href')).toBe(origin)
+    delete delayed[endpoint]
+    const list = dialog('账号').findAll('li')
+    expect(list[1].text()).toContain('在访问方式中管理')
+    expect(list[1].findAll('button')).toHaveLength(0)
+    await click('停用', list[0])
+    const confirm = dialog('停用账号')
+    expect(confirm.text()).toContain('已开始的传输可继续')
+    await confirm.get('form').trigger('submit')
+    await flushPromises()
+    expect(payload('account?managementId=stopped')).toEqual({ action: 'disable', id: 6 })
+  })
+
+  it('首次允许浏览器登录管理员账号必须设置密码，不夹带访问密码或其他资源', async () => {
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    await press(radio('访问密码'))
+    await field('访问密码').setValue('discard-me')
+    await press(radio('账号登录'))
+    expect(requests('profile?mode=server')).toHaveLength(1)
+    expectAdminFieldsHidden()
+    await press(toggle('允许浏览器登录管理员账号'))
+    await field('管理员账号').setValue('desk-admin')
+    expect(field('管理员密码').element.value).toBe('')
+    await click('保存设置')
+    expect(requests('save')).toHaveLength(0)
+    await field('管理员密码').setValue('1234')
+    await press(toggle('允许访客访问'))
+    await field('访客密码').setValue('4321')
+    await click('保存设置')
+    expect(payload('save')).toEqual({ ...server, remoteAdmin: true, username: 'desk-admin', password: '1234', guestPassword: '4321' })
+    expect(requests('start')).toHaveLength(0)
+    await click('开启共享')
+    expect(wrapper.get(address).text()).toBe(origin)
     expect(requests('link')).toHaveLength(0)
     expect(toDataURL).toHaveBeenCalledWith(origin, expect.anything())
   })
@@ -555,18 +1246,18 @@ describe('本机控制中心', () => {
     state.adminConfigured = true
     state.guestEnabled = true
     await openDesk()
-    await click('服务设置')
+    await click('设置')
+    await click('访问方式')
+    await field('访客密码').setValue('discard-me')
+    await press(toggle('允许访客访问'))
+    await click('系统')
     expect(requests('context-menu')).toHaveLength(0)
-    const [guest, autostart, menu] = wrapper.findAll('dialog [role="switch"]')
-    await guest.setValue(false)
-    await autostart.trigger('click')
-    await flushPromises()
-    await menu.trigger('click')
-    await flushPromises()
+    expect(requests('autostart')).toHaveLength(0)
+    await press(toggle('登录系统时打开文件传输台'))
+    await press(toggle('在文件右键菜单中显示「用文件传输台分享」'))
     expect(payload('context-menu')).toEqual({ enabled: true })
     expect(payload('autostart')).toEqual({ enabled: true })
-    await wrapper.get('dialog form').trigger('submit')
-    await flushPromises()
+    await click('保存设置')
     expect(payload('save')).toEqual({ ...server, disableGuest: true })
   })
 
@@ -574,54 +1265,72 @@ describe('本机控制中心', () => {
     state.settings = server
     state.adminConfigured = true
     await openDesk()
-    await click('添加')
-    await wrapper.get('#hd-path').setValue('/home/other')
-    const [download, upload] = wrapper.findAll('dialog input[type="checkbox"]')
-    await download.setValue(false)
-    await upload.setValue(true)
-    await wrapper.get('dialog form').trigger('submit')
-    await wrapper.get('[aria-label="编辑other"]').trigger('click')
-    await wrapper.get('dialog input[placeholder="other"]').setValue('另一个目录')
-    await wrapper.get('dialog form').trigger('submit')
-    await wrapper.get('[aria-label="移除server.txt"]').trigger('click')
-    await click('移除')
-    await click('保存更改')
-    expect(payload('save').resources).toEqual([
-      { type: 'directory', name: '另一个目录', path: '/home/other', id: '', allowDownload: false, allowUpload: true },
+    await addDirectory('/home/other')
+    await click('编辑', row('other'))
+    await field('显示名称').setValue('另一个目录')
+    await click('应用')
+    await click('移除', row('server.txt'))
+    await click('确认移除', dialog('移除共享内容？'))
+    expect(payload('save', 2).resources).toEqual([
+      { type: 'directory', name: '另一个目录', path: '/home/other', id: 'new1', allowDownload: false, allowUpload: true },
     ])
   })
 
-  it('仅用户确认后才复制文件，保存失败时不把副本列为共享内容', async () => {
+  it('确认后才复制多个文件，保存失败不列出副本；重试不重复复制，重排后仍选择第一份', async () => {
+    await openDesk()
+    const file = new File(['test'], 'A & B.pdf')
+    const extra = new File(['extra'], 'extra.txt')
+    const input = wrapper.get<HTMLInputElement>('[data-testid="host-import"]')
+    expect(input.element.multiple).toBe(true)
+    Object.defineProperty(input.element, 'files', { value: [file, extra] })
+    await input.trigger('change')
+    expect(dialog('导入文件').text()).toContain(file.name)
+    expect(dialog('导入文件').text()).toContain(extra.name)
+    const endpoint = 'import?name=A%20%26%20B.pdf'
+    expect(requests(endpoint)).toHaveLength(0)
+    expect(requests('import?name=extra.txt')).toHaveLength(0)
+    saveError = '保存失败'
+    await click('导入')
+    expect(requests(endpoint)[0].request.body).toBe(file)
+    expect(new Headers(requests(endpoint)[0].request.headers).get('Content-Type')).toBe('application/octet-stream')
+    expect(wrapper.findAll(rows).some(item => item.text().includes(file.name))).toBe(false)
+    saveError = ''
+    afterSave = () => state.settings.resources.reverse()
+    await click('重试导入', dialog('导入文件'))
+    expect(requests(endpoint)).toHaveLength(1)
+    expect(requests('import?name=extra.txt')).toHaveLength(1)
+    expect(payload('save', 1).resources.slice(2)).toEqual([
+      readOnlyFile('/data/copies/123.pdf', file.name), readOnlyFile('/data/copies/456.txt', extra.name),
+    ])
+    expect(selectedName()).toBe(file.name)
+    await click('开启共享')
+    await issue(file.name, '下载')
+    expectLink({ ...readOnlyFile('/data/copies/123.pdf', file.name), id: 'new2' })
+  })
+
+  it('拖入文件后取消，不上传或保存副本', async () => {
     await openDesk()
     const file = new File(['test'], 'A & B.pdf')
     await wrapper.get('main').trigger('drop', { dataTransfer: { files: [file] } })
-    expect(wrapper.get('dialog').text()).toContain('4 B')
-    const endpoint = 'import?name=A%20%26%20B.pdf'
-    expect(requests(endpoint)).toHaveLength(0)
-    saveError = '保存失败'
-    await click('复制并添加')
-    expect(requests(endpoint)[0].request.body).toBe(file)
-    expect(new Headers(requests(endpoint)[0].request.headers).get('Content-Type')).toBe('application/octet-stream')
-    expect(wrapper.get('.hd-items').text()).not.toContain(file.name)
-    saveError = ''
-    afterSave = () => state.settings.resources.reverse()
-    await click('重试添加')
-    expect(requests(endpoint)).toHaveLength(1)
-    expect(wrapper.get('.hd-items').text()).toContain(file.name)
-    expect(wrapper.text()).toContain('/data/copies/123.pdf')
-    expect(selectedPath()).toBe('/data/copies/123.pdf')
-    await click('开始共享')
-    expect(payload('link')).toEqual({ id: 'new2', kind: 'download', expected: state.settings.resources[0] })
+    expect(dialog('导入文件').text()).toContain(file.name)
+    await click('取消', dialog('导入文件'))
+    expect(requests('import?name=A%20%26%20B.pdf')).toHaveLength(0)
+    expect(requests('save')).toHaveLength(0)
   })
 
   it('右键菜单传来的文件必须先手动添加，不能自动保存或启动', async () => {
     system.pendingFile = 'C:\\Work\\example.png'
     await openDesk()
-    expect(wrapper.get('.hd-items').text()).not.toContain('example.png')
-    await click('添加到快速共享')
-    expect(wrapper.get('.hd-items').text()).toContain('example.png')
+    expect(wrapper.findAll(rows).some(item => item.text().includes('example.png'))).toBe(false)
+    await poll()
+    expect(requests('system')).toHaveLength(1)
     expect(requests('save')).toHaveLength(0)
+    await click('添加到共享文件')
+    expect(requests('save')).toHaveLength(1)
+    expect(payload('save').resources[2]).toEqual(readOnlyFile('C:\\Work\\example.png'))
+    expect(selectedName()).toBe('example.png')
     expect(requests('start')).toHaveLength(0)
+    expect(requests('link')).toHaveLength(0)
   })
 
   it('仅在打开传输列表时轮询；检查版本和取消传输都需手动触发', async () => {
@@ -629,39 +1338,138 @@ describe('本机控制中心', () => {
     state.active = 1
     await openDesk()
     expect(requests('transfers')).toHaveLength(0)
-    const trigger = wrapper.get<HTMLButtonElement>('.hd-activity')
-    trigger.element.focus()
-    await trigger.trigger('click')
-    await flushPromises()
-    const progress = wrapper.get('dialog progress')
+    const trigger = button('传输')
+    await press(trigger)
+    const item = dialog('传输').get(transfer)
+    expect(item.text()).toContain('a.txt')
+    expect(item.text()).toContain('50%')
+    const progress = item.get('progress')
     expect(progress.attributes('value')).toBe('10')
     expect(progress.attributes('max')).toBe('20')
-    expect(progress.attributes('aria-label')).toBe('a.txt 传输进度')
-    expect(wrapper.get('.hd-transfer-title').text()).toContain('50%')
+    expect(nameOf(progress.element)).toBe('传输进度')
+    await click('取消传输')
+    await click('继续传输', dialog('取消传输？'))
     await click('取消传输')
     expect(requests('cancel')).toHaveLength(0)
-    await click('确认取消')
+    await click('确认取消', dialog('取消传输？'))
     expect(payload('cancel')).toEqual({ id: 't' })
-    await wrapper.get('dialog button[aria-label="关闭"]').trigger('click')
+    await click('关闭', dialog('传输'))
     expect(document.activeElement).toBe(trigger.element)
     const count = requests('transfers').length
     await vi.advanceTimersByTimeAsync(6100)
     expect(requests('transfers')).toHaveLength(count)
     expect(requests('update')).toHaveLength(0)
-    await click('停止共享')
-    expect(wrapper.get('dialog').text()).toContain('等待当前 1 项传输完成')
-    expect(requests('stop')).toHaveLength(0)
-    await click('取消')
     await click('检查更新')
     expect(requests('update')).toHaveLength(1)
-    expect(wrapper.get('dialog a').attributes('href')).toBe('https://example.org/v2')
+    expect(dialog('检查更新').get('a').attributes('href')).toBe('https://example.org/v2')
   })
 
-  it('快速共享不允许目录下载，密码和绝对路径按平台规则验证', () => {
+  it('传输读取失败不显示空列表，未知总量不伪造进度，成功返回空列表才显示空态', async () => {
+    state.running = true
+    transfers[0].total = 0
+    transfers[0].cancellable = false
+    const empty = '[data-testid="host-transfers-empty"]'
+    delayed.transfers = Promise.resolve(Response.json({ error: '读取失败' }, { status: 500 }))
+    await openDesk()
+    await click('传输')
+    expect(dialog('传输').get('[role="alert"]').text()).toContain('读取失败')
+    expect(wrapper.find(empty).exists()).toBe(false)
+    delete delayed.transfers
+    await vi.advanceTimersByTimeAsync(2100)
+    const item = dialog('传输').get(transfer)
+    expect(item.get('progress').attributes('value')).toBeUndefined()
+    expect(item.findAll('button').some(b => nameOf(b.element) === '取消传输')).toBe(false)
+    transfers = []
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(wrapper.get(empty).text()).toBe('暂无传输任务')
+    expect(wrapper.find(transfer).exists()).toBe(false)
+  })
+
+  it('有任务时先确认，取消无副作用；立即停止只发强停命令', async () => {
+    state.running = true
+    state.active = 1
+    await openDesk()
+    await click('停止共享')
+    await dialog('停止共享？').trigger('cancel')
+    await flushPromises()
+    expect(requests('stop')).toHaveLength(0)
+    expect(requests('stop-now')).toHaveLength(0)
+    await click('停止共享')
+    await click('立即停止', dialog('停止共享？'))
+    expect(requests('stop')).toHaveLength(0)
+    expect(requests('stop-now')).toHaveLength(1)
+    expect(wrapper.find(mainQR).exists()).toBe(false)
+    expect(button('开启共享').element.disabled).toBe(false)
+  })
+
+  it('等待停止仍可打开传输并取消任务，清空后回到可启动状态', async () => {
+    state.running = true
+    state.active = 1
+    await openDesk()
+    await click('停止共享')
+    await click('等待传输完成', dialog('停止共享？'))
+    expect(requests('stop')).toHaveLength(1)
+    expect(requests('stop-now')).toHaveLength(0)
+    expect(wrapper.find(mainQR).exists()).toBe(false)
+    if (wrapper.find('dialog').exists()) await click('关闭', dialog('传输'))
+    await click('传输')
+    await click('取消传输')
+    await click('确认取消', dialog('取消传输？'))
+    expect(payload('cancel')).toEqual({ id: 't' })
+    await click('关闭', dialog('传输'))
+    state.stopping = false
+    state.active = 0
+    await vi.advanceTimersByTimeAsync(900)
+    expect(button('开启共享').element.disabled).toBe(false)
+    expect(sessionStorage.length).toBe(1)
+  })
+
+  it('签发过程中服务代际更替，即使资源和地址相同也拒绝展示旧链接', async () => {
+    state.running = true
+    await openDesk()
+    afterLink = () => { state.managementId = 'generation-2' }
+    await issue('notes.txt', '下载')
+    expect(payload('link').managementId).toBe('generation-1')
+    expectNoTemporaryLink()
+    expect(selectedName()).toBeNull()
+    await issue('notes.txt', '下载')
+    expect(payload('link', 1).managementId).toBe('generation-2')
+    expect(wrapper.find(linkQR).exists()).toBe(true)
+  })
+
+  it('管理面板按打开时的服务代际请求，换代后旧响应不能污染新会话', async () => {
+    state.running = true
+    state.settings = server
+    state.adminConfigured = true
+    const first = 'messages?managementId=generation-1'
+    const second = 'messages?managementId=generation-2'
+    const finish = holdRequest(first)
+    await openDesk()
+    await click('消息')
+    dialog('消息')
+    expect(requests(first)).toHaveLength(1)
+    state.managementId = 'generation-2'
+    await poll()
+    expect(requests(second)).toHaveLength(0)
+    if (wrapper.find('dialog').exists()) await click('关闭', dialog('消息'))
+    await click('消息')
+    expect(requests(second)).toHaveLength(1)
+    expect(dialog('消息').text()).toContain('消息来自 generation-2')
+    finish(Response.json({ items: [{ id: 1, body: '旧会话私信', mine: true, author: 'admin', createdAt: '2026-01-01T00:00:00Z' }] }))
+    await flushPromises()
+    expect(dialog('消息').text()).not.toContain('旧会话私信')
+    expect(dialog('消息').text()).toContain('消息来自 generation-2')
+  })
+
+  it('目录不发下载票；密码只限制非空及 UTF-8 字节上限，路径必须为绝对路径', () => {
     expect(shareKind({ ...state.settings.resources[0], allowUpload: false, allowDownload: true })).toBeNull()
-    expect(validAdminPassword('aaaaaaaaaaaa')).toBe(false)
-    expect(validAdminPassword('abcdefghij12')).toBe(true)
-    expect(['C:\\Files', '/tmp/files', '\\\\pc\\share'].every(isAbsolutePath)).toBe(true)
+    expect(validPassword('')).toBe(false)
+    expect(validPassword('  ')).toBe(false)
+    expect(validPassword(' 1 ')).toBe(true)
+    expect(validPassword('1234')).toBe(true)
+    expect(validPassword('字'.repeat(341) + 'a')).toBe(true)
+    expect(validPassword('字'.repeat(341) + 'ab')).toBe(false)
+    expect(['C:\\Files', '/home/files', '\\\\pc\\share'].every(isAbsolutePath)).toBe(true)
     expect(isAbsolutePath('../file.txt')).toBe(false)
   })
 })

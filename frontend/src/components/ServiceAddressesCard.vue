@@ -368,7 +368,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="loadError" class="service-address-inline-state" role="status">
-      <span>{{ currentOrigin ? (hasConfiguredCandidate ? '其他地址加载失败，仍可使用当前地址和公开地址。' : '其他地址加载失败，仍可使用当前地址。') : '地址加载失败，请重试。' }}</span>
+      <span>{{ currentOrigin ? (hasConfiguredCandidate ? '其他地址加载失败，仍可查看和复制当前地址及公开地址。' : '其他地址加载失败，仍可查看和复制当前地址。') : '地址加载失败，请重试。' }}</span>
       <button class="ghost-btn" type="button" :disabled="loading" @click="load">重新获取</button>
     </div>
     <p v-else-if="showEmptyNotice" class="service-address-empty" role="status">

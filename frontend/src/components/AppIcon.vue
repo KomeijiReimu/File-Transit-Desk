@@ -3,6 +3,13 @@ export type AppIconName =
   | 'inbox'
   | 'alert-triangle'
   | 'download'
+  | 'upload'
+  | 'lock'
+  | 'eye'
+  | 'eye-off'
+  | 'check'
+  | 'minus'
+  | 'plus'
   | 'folder'
   | 'file'
   | 'link'
@@ -68,6 +75,23 @@ withDefaults(defineProps<{
       <path d="m7 10 5 5 5-5" />
       <path d="M5 20h14" />
     </template>
+    <template v-else-if="name === 'upload'">
+      <path d="M12 3v12m5-7-5-5-5 5m14 7v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    </template>
+    <template v-else-if="name === 'lock'">
+      <rect width="18" height="12" x="3" y="10" rx="3" />
+      <path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2" />
+    </template>
+    <template v-else-if="name === 'eye'">
+      <path d="M2 12a10.75 10.75 0 0 1 20 0 10.75 10.75 0 0 1-20 0Z" />
+      <circle cx="12" cy="12" r="3" />
+    </template>
+    <template v-else-if="name === 'eye-off'">
+      <path d="M10.7 5.1A10.7 10.7 0 0 1 22 12a11 11 0 0 1-1.5 2.8M14.1 14.1a3 3 0 0 1-4.2-4.2m7.6 7.6A10.7 10.7 0 0 1 2 12a11 11 0 0 1 4.5-5.5M2 2l20 20" />
+    </template>
+    <path v-else-if="name === 'check'" d="M20 6 9 17l-5-5" />
+    <path v-else-if="name === 'minus'" d="M5 12h14" />
+    <path v-else-if="name === 'plus'" d="M5 12h14M12 5v14" />
     <template v-else-if="name === 'folder'">
       <path d="M3.5 6.8A2.3 2.3 0 0 1 5.8 4.5h4l2 2h6.4a2.3 2.3 0 0 1 2.3 2.3v8.4a2.3 2.3 0 0 1-2.3 2.3H5.8a2.3 2.3 0 0 1-2.3-2.3Z" />
     </template>

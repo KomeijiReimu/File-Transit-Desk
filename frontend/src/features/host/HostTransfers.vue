@@ -1,17 +1,18 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import { formatBytes } from '@/utils'
 import HostDialog from './HostDialog.vue'
 import { control, messageFor, type HostTransfer } from './control'
 
-const props = defineProps<{ waitingForExit: boolean }>()
-const emit = defineEmits<{ close: []; refresh: [] }>()
+const props = defineProps<{ waitingForExit: boolean; stopping: boolean; error: string; pending: boolean }>()
+const emit = defineEmits<{ close: []; refresh: []; interrupt: [] }>()
 const items = ref<HostTransfer[]>()
 const loadError = ref('')
 const cancelError = ref('')
 const confirming = ref('')
 const cancelling = ref('')
+const target = computed(() => items.value?.find(t => t.id === confirming.value && t.cancellable))
 const lifetime = new AbortController()
 let timer: number | undefined
 let refreshing = false
@@ -61,30 +62,38 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <HostDialog title="正在传输" :pending="!!cancelling && !waitingForExit" @close="emit('close')">
-    <p v-if="waitingForExit" class="hd-tip" role="status">传输结束后将退出。关闭列表不会中断传输。</p>
-    <p v-if="loadError || cancelError" class="hd-error" role="alert">{{ loadError || cancelError }}</p>
+  <HostDialog title="传输" :pending="!!cancelling && !waitingForExit" @close="emit('close')">
+    <div v-if="waitingForExit || stopping" class="hd-row hd-draining">
+      <span data-testid="host-draining" role="status">正在等待传输完成</span>
+      <button type="button" class="hd-inline hd-cancel" :disabled="pending" @click="emit('interrupt')">立即停止</button>
+    </div>
+    <p v-if="loadError || cancelError || error" class="hd-error" role="alert">{{ loadError || cancelError || error }}</p>
     <p v-else-if="!items" class="hd-tip" role="status">正在读取传输列表…</p>
-    <div v-else-if="!items.length" class="hd-empty" role="status">
-      <AppIcon name="transmit" :size="28" />当前没有传输任务
+    <div v-else-if="!items.length" class="hd-empty" role="status" data-testid="host-transfers-empty">
+      <AppIcon name="transmit" :size="28" />暂无传输任务
     </div>
     <ul v-if="items?.length" class="hd-transfers">
-      <li v-for="transfer in items" :key="transfer.id">
+      <li v-for="(transfer, index) in items" :key="transfer.id" data-testid="host-transfer">
         <div class="hd-transfer-title">
-          <strong>{{ transfer.fileName }}</strong>
+          <strong :id="`hd-task-${index}`">{{ transfer.fileName }}</strong>
           <span v-if="transfer.total > 0" aria-hidden="true">{{ Math.min(100, Math.floor(100 * transfer.bytes / transfer.total)) }}%</span>
         </div>
-        <progress v-if="transfer.total > 0" :value="transfer.bytes" :max="transfer.total" :aria-label="`${transfer.fileName} 传输进度`" />
+        <progress :value="transfer.total > 0 ? transfer.bytes : undefined" :max="transfer.total > 0 ? transfer.total : undefined" aria-label="传输进度" :aria-describedby="`hd-task-${index}`" />
         <div class="hd-row">
           <small>{{ transfer.direction === 'upload' ? '上传' : '下载' }} · {{ formatBytes(transfer.bytes) }}<template v-if="transfer.total > 0"> / {{ formatBytes(transfer.total) }}</template></small>
           <div v-if="transfer.cancellable" class="hd-row">
-            <button v-if="confirming === transfer.id" type="button" class="hd-inline" :disabled="!!cancelling" @click="confirming = ''">继续传输</button>
-            <button type="button" class="hd-inline hd-cancel" :disabled="!!cancelling || !!loadError" @click="cancel(transfer.id)">
-              {{ cancelling === transfer.id ? '正在取消…' : confirming === transfer.id ? '确认取消' : '取消传输' }}
-            </button>
+            <button type="button" class="hd-inline hd-cancel" :aria-describedby="`hd-task-${index}`" :disabled="!!cancelling || !!loadError" @click="cancel(transfer.id)">取消传输</button>
           </div>
         </div>
       </li>
     </ul>
+    <HostDialog v-if="target" title="取消传输？" :pending="!!cancelling" @close="confirming = ''">
+      <p>取消后需要重新传输「{{ target.fileName }}」。</p>
+      <p v-if="cancelError || loadError" class="hd-error" role="alert">{{ cancelError || loadError }}</p>
+      <div class="hd-actions">
+        <button type="button" class="hd-button" data-initial-focus :disabled="!!cancelling" @click="confirming = ''; cancelError = ''">继续传输</button>
+        <button type="button" class="hd-primary hd-stop" :disabled="!!cancelling || !!loadError" @click="cancel(target.id)">确认取消</button>
+      </div>
+    </HostDialog>
   </HostDialog>
 </template>

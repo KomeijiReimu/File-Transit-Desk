@@ -45,7 +45,7 @@ export function measureChatDraft(value: string, capabilities: ChatCapabilities |
   if (empty) errors.push('请输入消息内容。')
   if (unsafeControl) errors.push('消息包含不安全的控制字符。')
   if (characterExceeded) errors.push(`字符数超过上限 ${capabilities?.maxMessageChars}。`)
-  if (bodyBytesExceeded) errors.push(`正文大小超过上限 ${capabilities?.maxMessageBytes} 字节。`)
+  if (bodyBytesExceeded) errors.push(`消息超过 ${capabilities?.maxMessageBytes} 字节，请缩短内容。`)
   if (requestBytesExceeded) errors.push(`消息发送大小超过上限 ${capabilities?.maxRequestBytes} 字节，请缩短内容。`)
   return {
     body,

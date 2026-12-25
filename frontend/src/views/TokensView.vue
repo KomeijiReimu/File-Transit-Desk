@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ApiError, api } from '@/api'
+import AppIcon from '@/components/AppIcon.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import GlassSelect from '@/components/GlassSelect.vue'
@@ -25,7 +26,11 @@ const createdLink = ref('')
 const createdPath = ref('')
 const createdToken = ref('')
 const copyState = ref('idle')
-const rowCopyId = ref<string | number | null>(null)
+const rowCopy = ref<{ id: TokenInfo['id']; target: string; ok: boolean } | null>(null)
+const rowCopyError = '链接复制失败，请重试。'
+const createdCopyError = '复制失败，请选中对应的内容手动复制。'
+let copyRequest = 0
+let copyTimer: number | undefined
 const pendingDelete = ref<TokenInfo | null>(null)
 const deleteError = ref('')
 const deleting = ref(false)
@@ -41,6 +46,10 @@ let appliedInitialQuery = false
 
 const form = reactive({ type: 'download' as 'download' | 'upload', dirId: '', path: '', ttlMinutes: 60, maxUses: 1 })
 const fieldErrors = reactive({ dirId: '', path: '', ttlMinutes: '', maxUses: '' })
+
+function stepLimit(key: 'ttlMinutes' | 'maxUses', delta: number) {
+  form[key] = Math.max(1, Number(form[key]) + delta)
+}
 const typeOptions = [
   { label: '下载文件', value: 'download' },
   { label: '接收上传', value: 'upload' },
@@ -57,6 +66,10 @@ const dirOptions = computed(() => usableDirs.value.map((dir) => ({
 
 function tokenType(token: TokenInfo) {
   return token.type || token.kind || 'download'
+}
+
+function tokenTarget(token: TokenInfo) {
+  return `${tokenType(token) === 'upload' ? '上传' : '下载'} · ${token.dirName || token.dirId || token.dir || '未知目录'} · ${token.path || '/'}`
 }
 
 function shareUrlFor(token: TokenInfo | CreateTokenResponse): string {
@@ -96,9 +109,9 @@ const shareLinks = computed(() => shareOriginOptions.value.map((item) => ({
   url: createdToken.value ? buildShareUrl(createdToken.value, item.origin) : '',
 })))
 const copyAnnouncement = computed(() => {
-  if (copyState.value === 'err') return '复制失败，请手动选中文本。'
+  if (rowCopy.value) return `${rowCopy.value.target}：${rowCopy.value.ok ? '分享链接已复制到剪贴板。' : rowCopyError}`
+  if (copyState.value === 'err') return createdCopyError
   if (copyState.value !== 'idle') return '已复制到剪贴板。'
-  if (rowCopyId.value !== null) return '分享链接已复制到剪贴板。'
   return ''
 })
 
@@ -138,7 +151,7 @@ const deleteDialogTitle = computed(() => pendingDelete.value && canRevoke(pendin
 const deleteDialogMessage = computed(() => pendingDelete.value && canRevoke(pendingDelete.value)
   ? '删除后，此分享链接及其已生成的下载链接将立即失效，并移除这条记录。'
   : '此分享链接已不可用。删除后将移除记录，并使其已生成的下载链接失效。')
-const deleteDialogDetail = computed(() => pendingDelete.value ? `${tokenType(pendingDelete.value) === 'upload' ? '上传' : '下载'} · ${pendingDelete.value.dirName || pendingDelete.value.dirId || pendingDelete.value.dir || '未知目录'} · ${pendingDelete.value.path || '/'}` : '')
+const deleteDialogDetail = computed(() => pendingDelete.value ? tokenTarget(pendingDelete.value) : '')
 
 function applyRouteQuery(force = false) {
   if (!force && appliedInitialQuery) return
@@ -166,6 +179,7 @@ async function load() {
     ])
     dirs.value = dirList
     tokens.value = tokenList
+    if (rowCopy.value) clearCopyFeedback()
     shareOrigins.value = originList
     applyRouteQuery(false)
     lastSuccessfulAt.value = new Date()
@@ -198,8 +212,8 @@ async function validateForm() {
     else if (!isResourcePathText(form.path)) fieldErrors.path = resourcePathError
     else if (form.type === 'download' && !form.path) fieldErrors.path = '下载链接必须填写具体文件路径。'
   }
-  fieldErrors.ttlMinutes = Number.isFinite(form.ttlMinutes) && form.ttlMinutes > 0 ? '' : '有效期必须大于 0 分钟。'
-  fieldErrors.maxUses = Number.isFinite(form.maxUses) && form.maxUses > 0 ? '' : '最大次数必须大于 0。'
+  fieldErrors.ttlMinutes = Number.isSafeInteger(form.ttlMinutes) && form.ttlMinutes > 0 ? '' : '有效期（分钟）必须是正整数。'
+  fieldErrors.maxUses = Number.isSafeInteger(form.maxUses) && form.maxUses > 0 ? '' : '可使用次数必须是正整数。'
   await nextTick()
   if (fieldErrors.dirId) dirSelectRef.value?.focus()
   else if (fieldErrors.path) pathInputRef.value?.focus()
@@ -214,7 +228,7 @@ async function createToken() {
   createdLink.value = ''
   createdPath.value = ''
   createdToken.value = ''
-  copyState.value = 'idle'
+  clearCopyFeedback()
   if (!(await validateForm())) return
   saving.value = true
   try {
@@ -230,11 +244,22 @@ async function createToken() {
   }
 }
 
-async function copyCreated(value: string, okState: string) {
+function clearCopyFeedback() {
+  copyRequest++
+  window.clearTimeout(copyTimer)
+  copyState.value = 'idle'
+  rowCopy.value = null
+}
+
+async function copyValue(value: string, target: string | TokenInfo) {
   if (!value) return
-  const ok = await copyToClipboard(value)
-  copyState.value = ok ? okState : 'err'
-  window.setTimeout(() => { copyState.value = 'idle' }, 2200)
+  clearCopyFeedback()
+  const request = copyRequest
+  const ok = await copyToClipboard(value).catch(() => false)
+  if (request !== copyRequest) return
+  if (typeof target === 'string') copyState.value = ok ? target : 'err'
+  else rowCopy.value = { id: target.id, target: tokenTarget(target), ok }
+  if (ok) copyTimer = window.setTimeout(clearCopyFeedback, 2200)
 }
 
 function selectReadonlyText(event: FocusEvent) {
@@ -257,17 +282,8 @@ watch(() => form.ttlMinutes, () => { fieldErrors.ttlMinutes = '' })
 watch(() => form.maxUses, () => { fieldErrors.maxUses = '' })
 watch(() => route.fullPath, () => applyRouteQuery(true))
 
-async function copyRow(token: TokenInfo) {
-  const url = shareUrlFor(token)
-  if (!url) return
-  const ok = await copyToClipboard(url)
-  if (ok) {
-    // 每行复制状态只短暂显示，避免刷新列表或切换页面后残留“已复制”。
-    rowCopyId.value = token.id
-    window.setTimeout(() => {
-      if (rowCopyId.value === token.id) rowCopyId.value = null
-    }, 1800)
-  }
+function copyRow(token: TokenInfo) {
+  return copyValue(shareUrlFor(token), token)
 }
 
 function requestRevoke(token: TokenInfo) {
@@ -315,13 +331,16 @@ async function confirmRemove() {
 }
 
 onMounted(load)
+onUnmounted(clearCopyFeedback)
 </script>
 
 <template>
   <section class="page-stack tokens-page">
     <header class="page-header">
       <h1>分享链接<span class="count-badge">{{ tokens.length }}</span></h1>
-      <button class="primary-btn" type="button" @click="createOpen = !createOpen">{{ createOpen ? '收起表单' : '创建分享' }}</button>
+      <button :class="createOpen ? 'ghost-btn' : 'primary-btn'" type="button" :aria-expanded="createOpen" @click="createOpen = !createOpen">
+        <AppIcon :name="createOpen ? 'close' : 'plus'" :size="18" />{{ createOpen ? '收起表单' : '创建分享' }}
+      </button>
     </header>
 
     <StateBlock :loading="loading && !lastSuccessfulAt" :error="!lastSuccessfulAt ? loadError : ''" retry-label="重新加载" @retry="load" />
@@ -330,11 +349,11 @@ onMounted(load)
       <button class="ghost-btn" type="button" :disabled="loading" @click="load">立即重试</button>
     </div>
     <div v-if="error" class="alert error" role="alert">{{ error }}</div>
-    <p class="visually-hidden" aria-live="polite">{{ copyAnnouncement }}</p>
+    <p class="visually-hidden" aria-live="polite" aria-atomic="true">{{ copyAnnouncement }}</p>
 
     <div class="management-layout" :class="{ 'with-editor': createOpen }">
     <div v-if="createOpen && ((!loading && !loadError) || dirs.length || tokens.length)" class="management-editor">
-      <form class="panel form-grid token-create-form" @submit.prevent="createToken">
+      <form class="panel form-grid token-create-form" novalidate @submit.prevent="createToken">
         <h2>创建分享</h2>
         <label>类型
           <GlassSelect v-model="form.type" :options="typeOptions" aria-label="分享用途" />
@@ -353,15 +372,25 @@ onMounted(load)
           <small v-if="pathHelp" id="token-path-help">{{ pathHelp }}</small>
           <small v-if="fieldErrors.path" id="token-path-error" class="field-error">{{ fieldErrors.path }}</small>
         </label>
-        <div class="inline-fields">
-          <label>有效期（分钟）
-            <input ref="ttlInputRef" v-model.number="form.ttlMinutes" min="1" type="number" :aria-invalid="Boolean(fieldErrors.ttlMinutes)" aria-describedby="token-ttl-error" />
+        <div class="token-limits">
+          <div>
+            <label for="token-ttl">有效期（分钟）</label>
+            <div class="stepper">
+              <button type="button" class="icon-btn" aria-label="减少有效期" :disabled="form.ttlMinutes <= 1" @click="stepLimit('ttlMinutes', -1)"><AppIcon name="minus" :size="17" /></button>
+              <input id="token-ttl" ref="ttlInputRef" v-model.number="form.ttlMinutes" min="1" step="1" type="number" inputmode="numeric" :aria-invalid="Boolean(fieldErrors.ttlMinutes)" aria-describedby="token-ttl-error" />
+              <button type="button" class="icon-btn" aria-label="增加有效期" @click="stepLimit('ttlMinutes', 1)"><AppIcon name="plus" :size="17" /></button>
+            </div>
             <small v-if="fieldErrors.ttlMinutes" id="token-ttl-error" class="field-error">{{ fieldErrors.ttlMinutes }}</small>
-          </label>
-          <label>可使用次数
-            <input ref="maxUsesInputRef" v-model.number="form.maxUses" min="1" type="number" :aria-invalid="Boolean(fieldErrors.maxUses)" aria-describedby="token-uses-error" />
+          </div>
+          <div>
+            <label for="token-uses">可使用次数</label>
+            <div class="stepper">
+              <button type="button" class="icon-btn" aria-label="减少可使用次数" :disabled="form.maxUses <= 1" @click="stepLimit('maxUses', -1)"><AppIcon name="minus" :size="17" /></button>
+              <input id="token-uses" ref="maxUsesInputRef" v-model.number="form.maxUses" min="1" step="1" type="number" inputmode="numeric" :aria-invalid="Boolean(fieldErrors.maxUses)" aria-describedby="token-uses-error" />
+              <button type="button" class="icon-btn" aria-label="增加可使用次数" @click="stepLimit('maxUses', 1)"><AppIcon name="plus" :size="17" /></button>
+            </div>
             <small v-if="fieldErrors.maxUses" id="token-uses-error" class="field-error">{{ fieldErrors.maxUses }}</small>
-          </label>
+          </div>
         </div>
         <button class="primary-btn" type="submit" :disabled="saving || !usableDirs.length">{{ saving ? '创建中…' : '生成链接' }}</button>
         </template>
@@ -370,37 +399,37 @@ onMounted(load)
           <strong>分享已创建</strong>
           <small>链接只在此次创建后显示，请及时复制保存。</small>
           <div class="share-link-row">
-            <span>分享链接</span>
+            <span id="created-link-label">分享链接</span>
             <input class="share-link-input" :value="createdLink" readonly aria-label="分享链接" @focus="selectReadonlyText" />
-            <button class="mini-btn" type="button" @click="copyCreated(createdLink, 'link-ok')">{{ copyState === 'link-ok' ? '已复制' : '复制链接' }}</button>
+            <button class="mini-btn" type="button" aria-describedby="created-link-label" @click="copyValue(createdLink, 'link-ok')">{{ copyState === 'link-ok' ? '已复制' : '复制链接' }}</button>
           </div>
           <details><summary class="muted-text">其他地址与令牌</summary>
           <div class="share-link-list">
             <div class="share-link-row">
-              <span>分享路径</span>
+              <span id="created-path-label">分享路径</span>
               <input class="share-link-input" :value="createdPath" readonly aria-label="分享路径" @focus="selectReadonlyText" />
-              <button class="mini-btn" type="button" @click="copyCreated(createdPath, 'path-ok')">
+              <button class="mini-btn" type="button" aria-describedby="created-path-label" @click="copyValue(createdPath, 'path-ok')">
                 {{ copyState === 'path-ok' ? '✓ 已复制' : '复制' }}
               </button>
             </div>
-            <div v-for="candidate in shareLinks" :key="candidate.origin" class="share-link-row">
-              <span>{{ candidate.displayLabel }}</span>
+            <div v-for="(candidate, index) in shareLinks" :key="candidate.origin" class="share-link-row">
+              <span :id="`created-origin-${index}`">{{ candidate.displayLabel }}<span class="visually-hidden">：{{ candidate.origin }}</span></span>
               <input class="share-link-input" :value="candidate.url" readonly :aria-label="candidate.label" @focus="selectReadonlyText" />
-              <button class="mini-btn" type="button" @click="copyCreated(candidate.url, `origin:${candidate.origin}`)">
+              <button class="mini-btn" type="button" :aria-describedby="`created-origin-${index}`" @click="copyValue(candidate.url, `origin:${candidate.origin}`)">
                 {{ copyState === `origin:${candidate.origin}` ? '✓ 已复制' : '复制' }}
               </button>
             </div>
             <div class="share-link-row">
-              <span>令牌</span>
+              <span id="created-token-label">令牌</span>
               <input class="share-link-input" :value="createdToken" readonly aria-label="令牌" @focus="selectReadonlyText" />
-              <button class="mini-btn" type="button" @click="copyCreated(createdToken, 'token-ok')">
+              <button class="mini-btn" type="button" aria-describedby="created-token-label" @click="copyValue(createdToken, 'token-ok')">
                 {{ copyState === 'token-ok' ? '✓ 已复制' : '复制' }}
               </button>
             </div>
           </div>
           </details>
           <div class="created-actions">
-            <span v-if="copyState === 'err'" class="copy-error">复制失败，请手动选中文本。</span>
+            <span v-if="copyState === 'err'" class="copy-error">{{ createdCopyError }}</span>
             <a class="ghost-btn" :href="createdLink" target="_blank" rel="noopener">在新窗口打开</a>
           </div>
         </div>
@@ -412,9 +441,9 @@ onMounted(load)
       <table class="data-table tokens-table">
         <thead><tr><th scope="col">类型</th><th scope="col">文件位置</th><th scope="col">使用</th><th scope="col">到期</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
         <tbody>
-          <tr v-for="token in tokens" :key="token.id">
+          <tr v-for="(token, index) in tokens" :key="token.id">
             <td data-label="类型"><span class="pill">{{ tokenType(token) === 'upload' ? '上传' : '下载' }}</span></td>
-            <td data-label="文件位置">{{ token.dirName || token.dirId || token.dir || '—' }}<br /><small>{{ token.path || '/' }}</small></td>
+            <td :id="`token-target-${index}`" data-label="文件位置">{{ token.dirName || token.dirId || token.dir || '—' }}<br /><small>{{ token.path || '/' }}</small></td>
             <td data-label="使用">{{ token.uses ?? token.used ?? 0 }}{{ token.maxUses && token.maxUses > 0 ? ` / ${token.maxUses}` : ' 次 · 不限' }}</td>
             <td data-label="到期">{{ formatDate(token.expiresAt) }}</td>
             <td data-label="状态">
@@ -424,12 +453,13 @@ onMounted(load)
             </td>
             <td data-label="操作">
               <div class="row-actions">
-                <button v-if="canCopyRow(token)" class="mini-btn" type="button" @click="copyRow(token)">
-                  {{ rowCopyId === token.id ? '已复制' : '复制链接' }}
+                <button v-if="canCopyRow(token)" class="mini-btn" type="button" :aria-describedby="`token-target-${index}`" @click="copyRow(token)">
+                  {{ rowCopy?.id === token.id && rowCopy.ok ? '已复制' : '复制链接' }}
                 </button>
-                <button class="mini-btn" :disabled="!canRevoke(token)" :title="canRevoke(token) ? '让分享链接和已生成的下载链接失效' : '分享已撤销'" @click="requestRevoke(token)">撤销</button>
-                <button class="mini-btn danger" :title="canRevoke(token) ? '删除记录并让链接失效' : '删除历史记录'" @click="requestRemove(token)">{{ deleteLabel(token) }}</button>
+                <button class="mini-btn" :aria-describedby="`token-target-${index}`" :disabled="!canRevoke(token)" :title="canRevoke(token) ? '让分享链接和已生成的下载链接失效' : '分享已撤销'" @click="requestRevoke(token)">撤销</button>
+                <button class="mini-btn danger" :aria-describedby="`token-target-${index}`" :title="canRevoke(token) ? '删除记录并让链接失效' : '删除历史记录'" @click="requestRemove(token)">{{ deleteLabel(token) }}</button>
               </div>
+              <span v-if="rowCopy?.id === token.id && !rowCopy.ok" class="copy-error">{{ rowCopyError }}</span>
             </td>
           </tr>
         </tbody>
@@ -443,7 +473,7 @@ onMounted(load)
       :open="Boolean(pendingRevoke)"
       title="撤销此分享链接？"
       message="此分享及其已生成的下载链接将立即失效。此操作无法撤销。"
-      :detail="pendingRevoke ? `${tokenType(pendingRevoke) === 'upload' ? '上传' : '下载'} · ${pendingRevoke.dirName || pendingRevoke.dirId || pendingRevoke.dir || '未知目录'} · ${pendingRevoke.path || '/'}` : ''"
+      :detail="pendingRevoke ? tokenTarget(pendingRevoke) : ''"
       :error="revokeError"
       confirm-label="确认撤销"
       :danger="true"

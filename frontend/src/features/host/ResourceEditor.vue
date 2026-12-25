@@ -1,19 +1,21 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import { isResourcePathText } from '@/utils/resourcePath'
 import HostDialog from './HostDialog.vue'
-import { control, messageFor, type Mode, type Resource } from './control'
-import { isAbsolutePath, pathName } from './sharing'
+import { control, messageFor, type HostState, type Resource } from './control'
+import { isAbsolutePath, pathName, resourceNotice } from './sharing'
 
 const props = defineProps<{
+  state: HostState
   resource?: Resource
-  mode: Mode
   inbox: string
   blocked: string
+  pending: boolean
+  problem: string
 }>()
 const emit = defineEmits<{ close: []; apply: [value: Resource] }>()
-const type = ref<Resource['type']>(props.resource?.type ?? 'directory')
+const type = ref<Resource['type']>(props.resource?.type ?? 'file')
 const path = ref(props.resource?.path ?? '')
 const name = ref(props.resource?.name ?? '')
 const download = ref(props.resource?.allowDownload ?? true)
@@ -22,10 +24,19 @@ const error = ref('')
 const selectionError = ref('')
 const picking = ref(false)
 const file = computed(() => type.value === 'file')
-const simple = computed(() => props.mode === 'quick')
+const lifetime = new AbortController()
+onBeforeUnmount(() => lifetime.abort())
 const invalidPath = '路径首尾不能有空白，也不能包含换行或无效字符。请重新选择或输入。'
 const pathError = computed(() => selectionError.value || (path.value && !isResourcePathText(path.value) ? invalidPath : ''))
 const fallbackName = computed(() => pathError.value ? '' : pathName(path.value))
+const allowDownload = computed(() => file.value || download.value)
+const allowUpload = computed(() => !file.value && upload.value)
+const impact = computed(() => {
+  const original = props.resource
+  const changed = original && !original.disabled && (original.path !== path.value || original.type !== type.value
+    || original.allowDownload !== allowDownload.value || original.allowUpload !== allowUpload.value)
+  return resourceNotice(props.state, !!changed)
+})
 
 function clearPath(problem = '') {
   path.value = ''
@@ -69,7 +80,7 @@ async function pick() {
   picking.value = true
   clearPath()
   try {
-    const selected = await control.pick(type.value)
+    const selected = await control.pick(type.value, lifetime.signal)
     selectPath(selected.path)
   } catch (reason) {
     clearPath(messageFor(reason))
@@ -79,60 +90,58 @@ async function pick() {
 }
 
 function apply() {
-  if (props.blocked || picking.value || pathError.value) return
+  if (props.pending || props.blocked || picking.value || pathError.value) return
   const fullPath = path.value
   if (!isAbsolutePath(fullPath)) {
-    error.value = '请选择本机文件或目录，或输入绝对路径。'
+    error.value = '请选择本机文件或文件夹，或输入完整路径。'
     return
   }
-  const allowDownload = file.value || (!simple.value && download.value)
-  const allowUpload = !file.value && (simple.value || upload.value)
-  if (!allowDownload && !allowUpload) {
+  if (!allowDownload.value && !allowUpload.value) {
     error.value = '请至少选择一项权限。'
     return
   }
   emit('apply', {
     id: props.resource?.id ?? '', type: type.value, path: fullPath,
-    name: name.value.trim() || fallbackName.value || fullPath, allowDownload, allowUpload,
+    name: name.value.trim() || fallbackName.value || fullPath, allowDownload: allowDownload.value, allowUpload: allowUpload.value,
+    ...(props.resource?.disabled ? { disabled: true } : {}),
   })
 }
 </script>
 
 <template>
-  <HostDialog :title="resource ? '编辑共享内容' : '添加共享内容'" :pending="picking" @close="emit('close')">
+  <HostDialog :title="resource ? '编辑共享内容' : '添加共享内容'" :pending="picking || pending" @close="emit('close')">
     <form class="hd-form" @submit.prevent="apply" @input="error = ''">
-      <fieldset :disabled="picking || !!blocked">
-        <div v-if="!resource" class="hd-segments" role="group" aria-label="共享类型">
-          <button type="button" :aria-pressed="!file" @click="changeType('directory')"><AppIcon name="folder" />目录</button>
-          <button type="button" :aria-pressed="file" @click="changeType('file')"><AppIcon name="file" />单文件</button>
+      <fieldset :disabled="pending || picking || !!blocked">
+        <div v-if="!resource" class="hd-segments" role="radiogroup" aria-label="共享类型">
+          <label><input type="radio" name="kind" :checked="file" @change="changeType('file')" /><AppIcon name="file" />文件</label>
+          <label><input type="radio" name="kind" :checked="!file" @change="changeType('directory')" /><AppIcon name="folder" />文件夹</label>
         </div>
         <div class="hd-field">
-          <label for="hd-path">{{ file ? '文件路径' : '目录路径' }}</label>
+          <label for="hd-path">{{ file ? '文件路径' : '文件夹路径' }}</label>
           <div class="hd-row">
             <!-- Unlike input[type=text], a one-row textarea keeps line breaks visible to validation. -->
             <textarea id="hd-path" v-model="path" rows="1" wrap="off" data-initial-focus spellcheck="false" autocomplete="off"
-              autocapitalize="off" autocorrect="off" required placeholder="输入本机绝对路径"
+              autocapitalize="off" autocorrect="off" required placeholder="输入本机完整路径"
               :aria-invalid="!!pathError" :aria-describedby="pathError ? 'hd-editor-error' : undefined"
               @input="selectionError = ''" @paste="checkPaste" @keydown.enter="submitPath" />
-            <button class="hd-button" type="button" @click="pick">{{ picking ? '选择中…' : '浏览…' }}</button>
+            <button class="hd-button" type="button" @click="pick">{{ picking ? '选择中…' : '浏览' }}</button>
           </div>
-          <button v-if="inbox && !file && path !== inbox" class="hd-inline" type="button" :title="inbox" @click="selectPath(inbox)">使用默认收件箱</button>
+          <button v-if="inbox && !file && path !== inbox" class="hd-inline" type="button" :title="inbox" @click="selectPath(inbox); download = false; upload = true">使用默认收件箱</button>
         </div>
         <label>显示名称
-          <input v-model="name" :placeholder="fallbackName || (file ? '默认使用文件名' : '默认使用目录名')" autocomplete="off" />
+          <input v-model="name" :placeholder="fallbackName || (file ? '默认使用文件名' : '默认使用文件夹名称')" autocomplete="off" />
         </label>
-        <div v-if="!simple && !file" class="hd-permissions" role="group" aria-label="共享权限">
+        <div v-if="!file" class="hd-permissions" role="group" aria-label="共享权限">
           <label><input v-model="download" type="checkbox" />允许浏览和下载</label>
           <label><input v-model="upload" type="checkbox" />允许上传</label>
         </div>
-        <p v-else class="hd-tip">
-          {{ file ? '单文件仅供下载。' : '收件链接只允许上传，访客看不到目录里的文件。' }}
-        </p>
+        <p v-else class="hd-tip">文件仅供下载。</p>
       </fieldset>
-      <p v-if="blocked || pathError || error" id="hd-editor-error" class="hd-error" role="alert">{{ blocked || pathError || error }}</p>
+      <p v-if="blocked || pathError || error || problem" id="hd-editor-error" class="hd-error" role="alert">{{ blocked || pathError || error || problem }}</p>
+      <p v-if="impact && !blocked && !pathError" class="hd-tip" role="status">{{ impact }}</p>
       <div class="hd-actions">
-        <button class="hd-button" type="button" :disabled="picking" @click="emit('close')">取消</button>
-        <button class="hd-primary" type="submit" :disabled="picking || !!blocked || !!pathError">{{ resource ? '应用更改' : '添加' }}</button>
+        <button class="hd-button" type="button" :disabled="picking || pending" @click="emit('close')">取消</button>
+        <button class="hd-primary" type="submit" :disabled="pending || picking || !!blocked || !!pathError">{{ pending ? '正在保存…' : '应用' }}</button>
       </div>
     </form>
   </HostDialog>

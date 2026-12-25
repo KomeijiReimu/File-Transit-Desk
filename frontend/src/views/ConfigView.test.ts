@@ -72,6 +72,42 @@ beforeEach(() => {
 })
 
 describe('ConfigView', () => {
+  it('上传类型校验明确指向允许列表或禁止列表，错误时不保存', async () => {
+    const { wrapper, button } = await openSettings()
+    const [allowed, blocked] = wrapper.findAll('.upload-policy-editor textarea')
+    const save = button('保存上传限制')
+    const message = () => wrapper.get('.upload-policy-editor [role="alert"]').text()
+    await allowed.setValue('*')
+    await save.trigger('click')
+    expect(message()).toMatch(/允许列表.*禁止列表/)
+    await allowed.setValue('EXE')
+    await save.trigger('click')
+    expect(message()).toMatch(/\.exe.*允许列表.*禁止列表/)
+    await allowed.setValue('.jpg')
+    await blocked.setValue('bad/ext')
+    await save.trigger('click')
+    expect(message()).toContain('禁止列表中的扩展名格式不正确')
+    expect(api.updateUploadPolicy).not.toHaveBeenCalled()
+  })
+
+  it('同名共享位置的编辑和删除按钮分别关联名称与资源 ID', async () => {
+    const data = config()
+    data.resources.push({ id: 'photos2', name: '照片', root: '/other' })
+    api.safeConfig.mockResolvedValueOnce(data)
+    const { wrapper } = await openSettings()
+    const cards = wrapper.findAll('.resource-card')
+    expect(cards).toHaveLength(2)
+    cards.forEach((card, index) => {
+      const buttons = card.findAll('.row-actions button')
+      expect(buttons.map(button => button.text())).toEqual(['编辑', '删除'])
+      for (const button of buttons) {
+        const target = card.get(`#${button.attributes('aria-describedby')}`)
+        expect(target.get('h2').text()).toBe('照片')
+        expect(target.get('p').text()).toBe(data.resources[index].id)
+      }
+    })
+  })
+
   it('checks path text without requiring a value or rejecting Unicode pairs', () => {
     expect(isResourcePathText('')).toBe(true)
     expect(isResourcePathText('/文件 夹/🗂️')).toBe(true)

@@ -200,15 +200,15 @@ async function validateResourceForm() {
   return !Object.values(fieldErrors).some(Boolean)
 }
 
-function parseExtensions(text: string) {
+function parseExtensions(text: string, list: '允许列表' | '禁止列表') {
   const values = text.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean)
   const normalized: string[] = []
   const seen = new Set<string>()
   for (const raw of values) {
     let ext = raw.toLowerCase()
-    if (ext === '*') throw new Error('不支持使用 *；白名单留空即可表示允许所有未被黑名单阻断的扩展名。')
+    if (ext === '*') throw new Error('不支持使用 *。允许列表留空时，除禁止列表中的文件类型外均可上传。')
     if (!ext.startsWith('.')) ext = `.${ext}`
-    if (!/^\.[a-z0-9][a-z0-9+_-]{0,31}$/.test(ext)) throw new Error(`扩展名格式不正确：${raw}`)
+    if (!/^\.[a-z0-9][a-z0-9+_-]{0,31}$/.test(ext)) throw new Error(`${list}中的扩展名格式不正确：${raw}`)
     if (!seen.has(ext)) {
       seen.add(ext)
       normalized.push(ext)
@@ -231,7 +231,7 @@ async function saveUploadPolicy(payload: UploadPolicyPayload) {
     syncUploadPolicy()
     policySuccess.value = '上传限制已保存。'
   } catch (err) {
-    policyError.value = err instanceof ApiError ? err.message : '上传扩展名策略保存失败。'
+    policyError.value = err instanceof ApiError ? err.message : '上传限制保存失败。'
   } finally {
     policySaving.value = false
     pendingUploadPolicy.value = null
@@ -244,8 +244,8 @@ function submitUploadPolicy() {
   let payload: UploadPolicyPayload
   try {
     payload = {
-      allowedExtensions: parseExtensions(uploadPolicy.allowedText),
-      blockedExtensions: parseExtensions(uploadPolicy.blockedText),
+      allowedExtensions: parseExtensions(uploadPolicy.allowedText, '允许列表'),
+      blockedExtensions: parseExtensions(uploadPolicy.blockedText, '禁止列表'),
     }
   } catch (err) {
     policyError.value = err instanceof Error ? err.message : '扩展名格式不正确。'
@@ -253,7 +253,7 @@ function submitUploadPolicy() {
   }
   const overlap = payload.allowedExtensions.find((ext) => payload.blockedExtensions.includes(ext))
   if (overlap) {
-    policyError.value = `${overlap} 不能同时出现在允许和阻断列表。`
+    policyError.value = `${overlap} 不能同时出现在允许列表和禁止列表中。`
     return
   }
   if ((configData.value?.storage.blockedExtensions.length ?? 0) > 0 && !payload.blockedExtensions.length) {
@@ -433,10 +433,10 @@ onBeforeUnmount(() => {
 <template>
   <section v-if="activeAdmin" class="page-stack config-page">
     <header class="page-header split">
-      <h1>设置</h1>
+      <h1>服务设置</h1>
       <div class="header-actions">
-        <button class="ghost-btn" type="button" :disabled="busy" @click="requestReload">刷新</button>
-        <button v-if="!resourceFormOpen && configData" class="primary-btn" type="button" :disabled="!canSave" @click="success = ''; resourceFormOpen = true; nextTick(() => nameInputRef?.focus())">添加共享位置</button>
+        <button class="ghost-btn" type="button" :disabled="busy" @click="requestReload"><AppIcon name="refresh" :size="17" />刷新</button>
+        <button v-if="!resourceFormOpen && configData" class="primary-btn" type="button" :disabled="!canSave" @click="success = ''; resourceFormOpen = true; nextTick(() => nameInputRef?.focus())"><AppIcon name="plus" :size="18" />添加共享位置</button>
       </div>
     </header>
 
@@ -498,13 +498,13 @@ onBeforeUnmount(() => {
     <div class="settings-label"><h2>共享位置<span class="count-badge">{{ resources.length }}</span></h2></div>
     <div class="settings-content">
     <section class="resource-register" aria-label="共享位置列表">
-      <article v-for="resource in resources" :key="resource.id" class="config-card resource-card">
+      <article v-for="(resource, index) in resources" :key="resource.id" class="config-card resource-card">
         <div class="config-icon" :data-type="resourceType(resource)" aria-hidden="true">
           <AppIcon :name="resourceType(resource) === 'file' ? 'file-cog' : 'folder-cog'" :size="28" />
         </div>
         <div class="resource-card-body">
           <div class="resource-head">
-            <div>
+            <div :id="`resource-target-${index}`">
               <h2>{{ resource.name }}</h2>
               <p>{{ resource.id }}</p>
             </div>
@@ -516,8 +516,8 @@ onBeforeUnmount(() => {
             <span class="pill" :class="resource.allowUpload || resource.canUpload ? 'ok' : 'muted'">{{ resource.allowUpload || resource.canUpload ? '可上传' : '禁止上传' }}</span>
           </div>
           <div class="row-actions">
-            <button class="mini-btn" type="button" :disabled="!canSave" @click="requestEditResource(resource)">编辑</button>
-            <button class="mini-btn danger" type="button" :disabled="!canSave" @click="pendingDelete = resource; deleteError = ''">删除</button>
+            <button class="mini-btn" type="button" :aria-describedby="`resource-target-${index}`" :disabled="!canSave" @click="requestEditResource(resource)">编辑</button>
+            <button class="mini-btn danger" type="button" :aria-describedby="`resource-target-${index}`" :disabled="!canSave" @click="pendingDelete = resource; deleteError = ''">删除</button>
           </div>
         </div>
       </article>
@@ -531,7 +531,7 @@ onBeforeUnmount(() => {
     <section class="policy-panel settings-content upload-policy-editor">
       <div class="form-title-row">
         <div>
-          <p v-if="uploadPolicy.allowedText.trim() || uploadPolicy.blockedText.trim()" class="muted-text">允许列表留空时，除禁止类型外均可上传。</p>
+          <p v-if="uploadPolicy.allowedText.trim() || uploadPolicy.blockedText.trim()" class="muted-text">允许列表留空时，除禁止列表中的文件类型外均可上传。</p>
         </div>
         <button class="mini-btn" type="button" :disabled="loading || policySaving || !configData.configWritable" @click="uploadPolicy.allowedText = ''; uploadPolicy.blockedText = ''">清空</button>
       </div>
@@ -557,9 +557,9 @@ onBeforeUnmount(() => {
     <div class="settings-label"><h2 id="login-policy-heading">登录与注册</h2></div>
     <form class="policy-panel settings-content" aria-labelledby="login-policy-heading" @submit.prevent="saveAccountPolicy">
       <div class="settings-switches">
-        <label class="switch-line">开放账号注册<input v-model="accountPolicy.registrationEnabled" type="checkbox" :disabled="loading || accountSaving || !configData.configWritable" /></label>
-        <label class="switch-line">新注册账号需要管理员批准<input v-model="accountPolicy.registrationApprovalRequired" type="checkbox" :disabled="loading || accountSaving || !configData.configWritable" /></label>
-        <label class="switch-line">允许使用动态验证码登录<input v-model="accountPolicy.totpEnabled" type="checkbox" :disabled="loading || accountSaving || !configData.configWritable" /></label>
+        <label class="switch-line">开放账号注册<input v-model="accountPolicy.registrationEnabled" class="ft-switch" type="checkbox" :disabled="loading || accountSaving || !configData.configWritable" /></label>
+        <label class="switch-line">新注册账号需要管理员批准<input v-model="accountPolicy.registrationApprovalRequired" class="ft-switch" type="checkbox" :disabled="loading || accountSaving || !configData.configWritable" /></label>
+        <label class="switch-line">允许使用动态验证码登录<input v-model="accountPolicy.totpEnabled" class="ft-switch" type="checkbox" :disabled="loading || accountSaving || !configData.configWritable" /></label>
       </div>
       <span v-if="accountDirty" class="pill" role="status">未保存</span>
       <div v-else-if="accountSuccess" class="alert success" role="status">{{ accountSuccess }}</div>

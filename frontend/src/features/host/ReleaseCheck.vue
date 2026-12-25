@@ -24,7 +24,7 @@ async function check() {
   try {
     release.value = await control.update(lifetime.signal)
     if (!release.value?.version || (!release.value.current && !download.value)) {
-      problem.value = '还没有可用的发布版本，请稍后再试。'
+      problem.value = '无法获取版本信息，请稍后重试。'
     }
   } catch (reason) {
     problem.value = messageFor(reason)

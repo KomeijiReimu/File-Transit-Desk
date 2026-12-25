@@ -1,0 +1,91 @@
+/* Shared optical palette. Keep these names independent from the page theme tokens. */
+:root {
+  --ft-canvas: #e7ecff;
+  --ft-paper: #fbfcff;
+  --ft-ink: #172141;
+  --ft-quiet: #536281;
+  --ft-faint: #687392;
+  --ft-brand: #3652dd;
+  --ft-deep: #3533db;
+  --ft-danger: #b52e52;
+  --ft-beam: #73acff;
+  --ft-haze: #a799ff;
+  --ft-prism: #f1bdf8;
+  --ft-edge: #fff;
+  --ft-glint: #ffffffeb;
+  --ft-rim: #ffffffdc;
+  --ft-line: #1721411a;
+  --ft-tint: #3652dd14;
+  --ft-glass: #fbfcffb0;
+  --ft-film: #fbfcff9e;
+  --ft-raised: #fbfcffe0;
+  --ft-shadow-ink: 46 65 144;
+  --ft-lift: 0 24px 66px -26px rgb(var(--ft-shadow-ink) / .27), 0 6px 14px -8px rgb(var(--ft-shadow-ink) / .12);
+  --ft-fill: linear-gradient(117deg, #476ffd, #493ce4 78%, #5b4cf2);
+  --ft-ease: cubic-bezier(.17, .75, .18, 1);
+  --ft-spring: cubic-bezier(.22, 1.42, .3, 1);
+}
+:root[data-theme='dark'] {
+  --ft-canvas: #080c1c;
+  --ft-paper: #141c34;
+  --ft-ink: #f1f3ff;
+  --ft-quiet: #b6c0e3;
+  --ft-faint: #9caace;
+  --ft-brand: #abbdff;
+  --ft-deep: #c1c6ff;
+  --ft-danger: #ff99ac;
+  --ft-beam: #2953c0;
+  --ft-haze: #6b38c8;
+  --ft-prism: #7835a1;
+  --ft-edge: #98b0ee;
+  --ft-glint: #ebf0ff49;
+  --ft-rim: #d8e5ff27;
+  --ft-line: #dae2ff1e;
+  --ft-tint: #a3b6ff21;
+  --ft-glass: #141c34c9;
+  --ft-film: #cedbff0c;
+  --ft-raised: #242d49eb;
+  --ft-shadow-ink: 2 3 19;
+}
+.ft-glass {
+  border: 1px solid var(--ft-rim);
+  border-radius: var(--ft-radius, 32px);
+  background: linear-gradient(134deg, var(--ft-film), transparent 45%) border-box, var(--ft-glass);
+  box-shadow: inset 0 1px 0 var(--ft-glint), inset 1px 0 0 var(--ft-rim), inset 0 -2px 4px rgb(var(--ft-shadow-ink) / .04), var(--ft-lift);
+  -webkit-backdrop-filter: blur(31px) saturate(148%);
+  backdrop-filter: blur(31px) saturate(148%);
+}
+input[type='checkbox'].ft-switch {
+  position: relative;
+  flex: none;
+  appearance: none;
+  width: 39px;
+  height: 23px;
+  border: none;
+  border-radius: 30px;
+  margin: 0;
+  cursor: pointer;
+  background: color-mix(in srgb, var(--ft-faint) 33%, transparent);
+  box-shadow: inset 0 1px 3px rgb(var(--ft-shadow-ink) / .15);
+  transition: background-color .35s;
+}
+.ft-switch::after {
+  content: ''; position: absolute; inset: 3px auto auto 3px;
+  width: 17px; height: 17px; border-radius: 50%;
+  box-shadow: 0 2px 4px #121f5133, inset 0 1px 1px #fff;
+  background: linear-gradient(#fff, #edf0fc);
+  transition: transform .35s var(--ft-spring);
+}
+input[type='checkbox'].ft-switch:checked { background: #4765ed; }
+.ft-switch:checked::after { transform: translateX(16px); }
+input[type='checkbox'].ft-switch:disabled { opacity: .6; cursor: default; }
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .ft-glass { background: var(--ft-paper); -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+@media (forced-colors: active) {
+  input[type='checkbox'].ft-switch { appearance: auto; border-radius: 0; }
+  .ft-switch::after { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  input[type='checkbox'].ft-switch, .ft-switch::after { transition: none; }
+}

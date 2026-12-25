@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AppIcon from '@/components/AppIcon.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ApiError, api } from '@/api'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -32,8 +33,8 @@ const refreshStatus = computed(() => {
   return `最后更新：${lastSuccessfulAt.value.toLocaleTimeString('zh-CN', { hour12: false })}`
 })
 const cancelDialogMessage = computed(() => pendingCancel.value?.type === 'upload'
-  ? '终止后，正在上传的数据会立即中断，发起方需要重新上传未完成的文件。'
-  : '终止后，正在下载的数据会立即中断，接收方可能需要重新开始下载。')
+  ? '取消后，上传会立即中断，发起方需要重新上传未完成的文件。'
+  : '取消后，下载会立即中断，接收方可能需要重新开始下载。')
 
 function progressOf(item: TransferRecord) {
   if (item.bestEffort || item.totalBytes === undefined || item.totalBytes <= 0 || item.transferredBytes === undefined) return undefined
@@ -170,7 +171,7 @@ onUnmounted(() => {
   <section ref="pageRef" class="page-stack transfers-page">
     <header class="page-header split">
       <h1>全站传输</h1>
-      <button class="ghost-btn" type="button" :disabled="loading" @click="load()">刷新</button>
+      <button class="ghost-btn" type="button" :disabled="loading" @click="load()"><AppIcon name="refresh" :size="17" />刷新</button>
     </header>
 
     <StateBlock :loading="loading && !lastSuccessfulAt" :error="!lastSuccessfulAt ? error : ''" retry-label="重试" @retry="load()" />
@@ -189,17 +190,17 @@ onUnmounted(() => {
         <span v-if="!dataStale" class="pill muted">{{ refreshStatus }}</span>
       </div>
       <div v-if="transfers.length" class="transfer-list">
-        <article v-for="item in transfers" :key="item.id" class="transfer-card" :data-kind="item.type === 'upload' ? 'upload' : 'download'">
+        <article v-for="(item, index) in transfers" :key="item.id" class="transfer-card" :data-kind="item.type === 'upload' ? 'upload' : 'download'">
           <div class="transfer-card-main">
             <header class="transfer-card-head">
-              <div class="transfer-title-block">
+              <div :id="`transfer-target-${index}`" class="transfer-title-block">
                 <div class="transfer-title-row">
-                  <span class="pill" :class="item.type === 'upload' ? 'ok' : 'muted'">{{ transferKind(item) }}</span>
+                  <span class="pill"><AppIcon :name="item.type === 'upload' ? 'upload' : 'download'" :size="16" />{{ transferKind(item) }}</span>
                   <span class="transfer-status">{{ statusLabel(item) }}</span>
                 </div>
                 <h3 :title="fileTitle(item)">{{ fileTitle(item) }}</h3>
               </div>
-              <button v-if="item.cancelable" class="mini-btn danger transfer-cancel" type="button" :disabled="Boolean(canceling)" @click="requestCancel(item)">
+              <button v-if="item.cancelable" class="mini-btn danger transfer-cancel" type="button" :aria-describedby="`transfer-target-${index}`" :disabled="Boolean(canceling)" @click="requestCancel(item)">
                 {{ canceling === item.id ? '取消中…' : '取消传输' }}
               </button>
               <span v-else class="transfer-passive-status">无法在此取消</span>
@@ -258,11 +259,12 @@ onUnmounted(() => {
 
     <ConfirmDialog
       :open="Boolean(pendingCancel)"
-      title="终止这项传输？"
+      title="取消这项传输？"
       :message="cancelDialogMessage"
       :detail="pendingCancel ? `${transferKind(pendingCancel)} · ${fileTitle(pendingCancel)} · ${resourceTitle(pendingCancel)}` : ''"
       :error="cancelError"
-      confirm-label="终止传输"
+      confirm-label="确认取消"
+      cancel-label="继续传输"
       :danger="true"
       :loading="Boolean(canceling)"
       @cancel="pendingCancel = null"

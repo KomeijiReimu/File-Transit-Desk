@@ -11,7 +11,7 @@ import {
 } from '@/authEpoch'
 import { invalidateSessionRecovery } from '@/authRecovery'
 import { publishAuthSync, subscribeAuthSync } from '@/authSync'
-import type { ChangePasswordPayload, UserInfo, UserRole } from '@/types'
+import type { AuthOptions, ChangePasswordPayload, UserInfo, UserRole } from '@/types'
 
 export { authenticationEpoch, expireSessionOnce } from '@/authEpoch'
 
@@ -49,6 +49,7 @@ export const authState = reactive({
   // 本地缓存只在 /me 尚未返回时提供名称提示，不参与任何权限判断。
   name: readNameHint(),
   user: null as UserInfo | null,
+  options: null as AuthOptions | null,
 })
 
 export const isAdmin = computed(() => authState.authenticated && authState.role === 'admin')
@@ -64,6 +65,7 @@ function applyUser(user: UserInfo, fallbackName?: string) {
   advanceAuthenticationEpoch()
   invalidateSessionRecovery()
   authState.user = user
+  authState.options = null
   authState.passwordChanged = false
   authState.authenticated = user.authenticated !== false
   authState.status = authState.authenticated ? 'authenticated' : 'anonymous'
@@ -80,6 +82,7 @@ export function clearUser(mode: 'anonymous' | 'unknown' = 'anonymous') {
   invalidateSessionRecovery()
   setCurrentSessionBinding(undefined)
   authState.user = null
+  authState.options = null
   authState.authenticated = false
   authState.passwordChanged = false
   authState.status = mode
@@ -217,16 +220,56 @@ function queueSubjectRevalidation() {
   ensureSubjectRevalidationLoop()
 }
 
+let sessionRouteActive = true
+
+// 独立的分享页和控制台不探测 Cookie；有跨标签变更时，等回到文件页再确认身份。
+export function setSessionRouteActive(active: boolean) {
+  sessionRouteActive = active
+}
+
 function handleSubjectInvalidation(broadcast: boolean) {
   // Clearing is synchronous: role-gated views can remove sensitive DOM before
   // any /me network result arrives.
   clearUser('unknown')
   if (broadcast) publishAuthSync('subject_changed')
-  queueSubjectRevalidation()
+  if (sessionRouteActive) queueSubjectRevalidation()
 }
 
 registerSessionSubjectInvalidation(() => handleSubjectInvalidation(true))
 subscribeAuthSync(() => handleSubjectInvalidation(false))
+
+export async function visit(password?: string) {
+  const epoch = authenticationEpoch()
+  const user = await api.visit(password)
+  if (authenticationEpoch() !== epoch || !sessionRouteActive) return
+  if (user.authenticated !== true || user.authMethod !== 'visitor' || user.role !== 'user' || !user.sessionBinding?.trim()) {
+    throw new Error('无法确认访问权限，请重试。')
+  }
+  applyUser(user)
+  publishAuthSync('login')
+}
+
+let accessPending: { epoch: number; promise: Promise<void> } | undefined
+
+// 守卫和重连页可能同时得到匿名结果。只为当前身份读取一次入口配置，并且只自动访问一次。
+export async function prepareAccess() {
+  if (!sessionRouteActive || authState.status !== 'anonymous' || authState.options) return
+  const epoch = authenticationEpoch()
+  if (accessPending?.epoch === epoch) return accessPending.promise
+  const promise = (async () => {
+    try {
+      const options = await api.authOptions()
+      if (authenticationEpoch() !== epoch || !sessionRouteActive) return
+      if (options.access === 'open') await visit()
+      else authState.options = options
+    } catch {
+      if (authenticationEpoch() === epoch && sessionRouteActive) authState.status = 'unavailable'
+    }
+  })()
+  accessPending = { epoch, promise }
+  await promise
+  if (accessPending?.promise === promise) accessPending = undefined
+}
 
 export async function login(totp: string) {
   const loginEpoch = advanceAuthenticationEpoch()
@@ -267,7 +310,14 @@ export async function adminLogin(username: string, password: string) {
   publishAuthSync('login')
 }
 
+export function passwordValidationError(password: string) {
+  if (!password) return '请输入密码。'
+  return new TextEncoder().encode(password).length > 1024 ? '密码不能超过 1024 字节。' : ''
+}
+
 export async function changeAccountPassword(payload: ChangePasswordPayload) {
+  const error = passwordValidationError(payload.currentPassword) || passwordValidationError(payload.newPassword)
+  if (error) throw new ApiError(error, 400)
   const requestEpoch = authenticationEpoch()
   const result = await api.changePassword(payload)
   if (authenticationEpoch() !== requestEpoch) return

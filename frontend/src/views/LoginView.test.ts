@@ -15,6 +15,7 @@ const apiMocks = vi.hoisted(() => {
   return {
     ApiError: MockApiError,
     me: vi.fn(),
+    visit: vi.fn(),
     login: vi.fn(),
     accountLogin: vi.fn(),
     register: vi.fn(),
@@ -28,6 +29,7 @@ vi.mock('@/api', () => ({
   ApiError: apiMocks.ApiError,
   api: {
     me: apiMocks.me,
+    visit: apiMocks.visit,
     login: apiMocks.login,
     accountLogin: apiMocks.accountLogin,
     register: apiMocks.register,
@@ -57,6 +59,7 @@ function deferred<T>() {
 }
 
 function setUnavailable() {
+  authState.options = null
   authState.ready = true
   authState.status = 'unavailable'
   authState.authenticated = false
@@ -70,6 +73,7 @@ describe('LoginView unavailable session state', () => {
 
   beforeEach(async () => {
     apiMocks.me.mockReset()
+    apiMocks.visit.mockReset()
     apiMocks.login.mockReset()
     apiMocks.accountLogin.mockReset()
     apiMocks.register.mockReset()
@@ -86,13 +90,111 @@ describe('LoginView unavailable session state', () => {
     document.body.innerHTML = ''
   })
 
-  it('shows the password change notice and returns to the requested chat on account login', async () => {
+  const visitor = { authenticated: true, authMethod: 'visitor', role: 'user', name: '访客', sessionBinding: 'vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv' }
+
+  it('offers only the access password, validates bytes and returns to the requested transfer page', async () => {
+    authState.status = 'unknown'
+    apiMocks.me.mockResolvedValueOnce({ authenticated: false })
+    apiMocks.authOptions.mockResolvedValueOnce({ access: 'password', accountLoginEnabled: false })
+    await router.replace('/upload')
+    const wrapper = mountLogin()
+    await flushPromises()
+    expect(apiMocks.authOptions).toHaveBeenCalledTimes(1)
+    expect(wrapper.findAll('input')).toHaveLength(1)
+    expect(wrapper.text()).toContain('访问密码')
+    expect(wrapper.text()).not.toMatch(/账号|登录|注册|管理员|验证码/)
+    const input = wrapper.get('input[type="password"]')
+    await wrapper.get('button[aria-label="显示密码"]').trigger('click')
+    expect(input.attributes('type')).toBe('text')
+    await wrapper.get('button[aria-label="隐藏密码"]').trigger('click')
+    expect(input.attributes('type')).toBe('password')
+    expect(wrapper.findAll('input')).toHaveLength(1)
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.get('[role="alert"]').text()).toContain('请输入密码')
+    await input.setValue('汉'.repeat(342))
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.get('[role="alert"]').text()).toContain('1024 字节')
+    expect(apiMocks.visit).not.toHaveBeenCalled()
+    apiMocks.visit.mockRejectedValueOnce(new ApiError('Unauthorized', 401))
+    await input.setValue('bad')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('访问密码不正确')
+    apiMocks.visit.mockResolvedValueOnce({ ...visitor, access: 'password' })
+    await input.setValue('1234')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/upload'))
+    expect(apiMocks.visit).toHaveBeenLastCalledWith('1234')
+    expect(apiMocks.accountLogin).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('retries an interrupted open visit without ever rendering credentials', async () => {
+    apiMocks.me.mockRejectedValue(new ApiError('unauthorized', 401))
+    apiMocks.authOptions.mockResolvedValue({ access: 'open', accountLoginEnabled: false })
+    apiMocks.visit.mockRejectedValueOnce(new ApiError('offline', 503)).mockResolvedValueOnce({ ...visitor, access: 'open' })
+    const wrapper = mountLogin()
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('仍无法连接服务')
+    await wrapper.get('button').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/files'))
+    expect(apiMocks.visit).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('form').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps account and TOTP login available when administrator login is disabled', async () => {
     authState.status = 'anonymous'
+    apiMocks.authOptions.mockResolvedValueOnce({ access: 'accounts', accountLoginEnabled: true, adminLoginEnabled: false, totpEnabled: true })
+    await router.replace('/login')
+    const wrapper = mountLogin()
+    expect(wrapper.findAll('[role="tab"]').map(tab => tab.attributes('data-mode'))).toEqual(['account', 'totp'])
+    expect(wrapper.text()).not.toContain('管理员')
+    await wrapper.get('[data-mode="account"]').trigger('keydown', { key: 'End' })
+    await wrapper.get('input[autocomplete="one-time-code"]').setValue('123456')
+    apiMocks.login.mockResolvedValueOnce({ authenticated: true, role: 'user', authMethod: 'totp' })
+    await wrapper.get('form').trigger('submit')
+    expect(apiMocks.login).toHaveBeenCalledWith('123456')
+    expect(apiMocks.adminLogin).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/files'))
+    wrapper.unmount()
+  })
+
+  it('blocks a stale administrator form before rendering the updated account policy', async () => {
+    authState.status = 'anonymous'
+    apiMocks.authOptions.mockResolvedValueOnce({ access: 'accounts', accountLoginEnabled: true, adminLoginEnabled: true })
+    await router.replace('/login')
+    const wrapper = mountLogin()
+    await wrapper.get('[data-mode="admin"]').trigger('click')
+    await wrapper.get('input[autocomplete="username"]').setValue('admin')
+    await wrapper.get('input[type="password"]').setValue('secret')
+    authState.options!.adminLoginEnabled = false
+    await wrapper.get('form').trigger('submit')
+    expect(apiMocks.adminLogin).not.toHaveBeenCalled()
+    expect(apiMocks.accountLogin).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-mode="admin"]').exists()).toBe(false)
+    expect(wrapper.get('[data-mode="account"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.get<HTMLInputElement>('input[type="password"]').element.value).toBe('')
+    await wrapper.get('input[autocomplete="username"]').setValue('alice')
+    await wrapper.get('input[type="password"]').setValue('1234')
+    apiMocks.accountLogin.mockResolvedValueOnce({ authenticated: true, role: 'user', authMethod: 'account' })
+    await wrapper.get('form').trigger('submit')
+    expect(apiMocks.accountLogin).toHaveBeenCalledWith({ username: 'alice', password: '1234' })
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/files'))
+    wrapper.unmount()
+  })
+
+  it.each([undefined, 'accounts'])('shows the password change notice and returns to chat for access=%s', async (access) => {
+    authState.status = 'anonymous'
+    apiMocks.authOptions.mockResolvedValueOnce({ access, accountLoginEnabled: true, registrationEnabled: true, totpEnabled: true })
     await router.replace('/login?passwordChanged=1&redirect=/chat')
     apiMocks.accountLogin.mockResolvedValueOnce({ authenticated: true, role: 'user', name: 'alice' })
     const wrapper = mountLogin()
     await flushPromises()
     expect(wrapper.get('[role="status"]').text()).toContain('密码已修改，请使用新密码登录。')
+    expect(wrapper.find('[data-mode="admin"]').exists()).toBe(true)
     await wrapper.get('input[autocomplete="username"]').setValue('alice')
     await wrapper.get('input[type="password"]').setValue('secret')
     await wrapper.get('form').trigger('submit')

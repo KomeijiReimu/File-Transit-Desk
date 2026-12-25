@@ -146,20 +146,24 @@ const failureActions = new Set([
   'upload_temp_cleanup_failed',
 ])
 
-function logOutcome(log: AuditLog): 'ok' | 'failed' {
+function logOutcome(log: AuditLog): 'ok' | 'failed' | 'unknown' {
   if (log.status === 'ok') return 'ok'
   if (log.status === 'failed') return 'failed'
-  return failureActions.has(log.action.trim().toLowerCase()) ? 'failed' : 'ok'
+  if ('success' in log && typeof log.success === 'boolean') return log.success ? 'ok' : 'failed'
+  return failureActions.has(log.action.trim().toLowerCase()) ? 'failed' : 'unknown'
 }
 
 function logTone(log: AuditLog) {
-  if (logOutcome(log) === 'failed') return 'failed'
+  const outcome = logOutcome(log)
+  if (outcome !== 'ok') return outcome
   if (log.action.trim().toLowerCase().startsWith('token_')) return 'token'
   return 'ok'
 }
 
 function statusText(log: AuditLog) {
-  return logOutcome(log) === 'failed' ? '失败 / 拒绝' : '成功'
+  const outcome = logOutcome(log)
+  if (outcome === 'unknown') return '结果未知'
+  return outcome === 'failed' ? '失败 / 拒绝' : '成功'
 }
 </script>
 
@@ -167,7 +171,7 @@ function statusText(log: AuditLog) {
   <section class="page-stack audit-page">
     <header class="page-header split">
       <h1>访问记录<span v-if="displaysCurrentFilter && lastSuccessfulAt" class="count-badge">{{ total }}</span></h1>
-      <button class="ghost-btn" :disabled="loading" @click="refresh">刷新</button>
+      <button class="ghost-btn" :disabled="loading" @click="refresh"><AppIcon name="refresh" :size="17" />刷新</button>
     </header>
 
     <div class="data-workbench">

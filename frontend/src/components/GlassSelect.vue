@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import AppIcon from './AppIcon.vue'
 
 export interface GlassSelectOption {
   label: string
@@ -13,6 +14,7 @@ const props = defineProps<{
   placeholder?: string
   ariaLabel?: string
   invalid?: boolean
+  disabled?: boolean
   describedBy?: string
 }>()
 
@@ -32,6 +34,8 @@ let suppressTriggerTimer: number | undefined
 
 const selected = computed(() => props.options.find((option) => String(option.value) === String(props.modelValue)))
 const selectedIndex = computed(() => props.options.findIndex((option) => String(option.value) === String(props.modelValue)))
+
+watch(() => props.disabled, (disabled) => { if (disabled) close() })
 
 watch(open, async (value) => {
   if (!value) return
@@ -172,6 +176,7 @@ defineExpose({ focus: () => trigger.value?.focus() })
       class="glass-select-trigger"
       type="button"
       role="combobox"
+      :disabled="disabled"
       :aria-label="ariaLabel || placeholder || '选择'"
       :aria-expanded="open"
       :aria-controls="listId"
@@ -186,7 +191,7 @@ defineExpose({ focus: () => trigger.value?.focus() })
         <strong>{{ selected?.label || placeholder || '请选择' }}</strong>
         <small v-if="selected?.hint">{{ selected.hint }}</small>
       </span>
-      <span class="glass-select-arrow" aria-hidden="true" />
+      <AppIcon class="glass-select-arrow" name="chevron-down" :size="18" />
     </button>
 
     <div v-if="open" :id="listId" class="glass-select-menu" role="listbox" :aria-label="ariaLabel || placeholder || '选择'" @click.stop>
@@ -207,7 +212,7 @@ defineExpose({ focus: () => trigger.value?.focus() })
             <strong>{{ option.label }}</strong>
             <small v-if="option.hint">{{ option.hint }}</small>
           </span>
-          <span v-if="String(option.value) === String(modelValue)" class="glass-select-check" aria-hidden="true">✓</span>
+          <AppIcon v-if="String(option.value) === String(modelValue)" class="glass-select-check" name="check" :size="18" />
         </div>
     </div>
   </div>

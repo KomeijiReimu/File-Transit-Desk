@@ -13,6 +13,7 @@ const apiMocks = vi.hoisted(() => {
   return {
     ApiError: MockApiError,
     me: vi.fn(),
+    visit: vi.fn(),
     login: vi.fn(),
     accountLogin: vi.fn(),
     changePassword: vi.fn(),
@@ -37,6 +38,7 @@ vi.mock('@/api', () => ({
   ApiError: apiMocks.ApiError,
   api: {
     me: apiMocks.me,
+    visit: apiMocks.visit,
     login: apiMocks.login,
     accountLogin: apiMocks.accountLogin,
     changePassword: apiMocks.changePassword,
@@ -51,7 +53,7 @@ vi.mock('@/authSync', () => ({
 }))
 
 import { ApiError } from '@/api'
-import { accountLogin, adminLogin, authState, changeAccountPassword, clearUser, login, logout, restoreSession } from '@/auth'
+import { accountLogin, adminLogin, authState, changeAccountPassword, clearUser, login, logout, restoreSession, visit } from '@/auth'
 import { authenticationEpoch, currentSessionBinding } from '@/authEpoch'
 
 function deferred<T>() {
@@ -91,6 +93,7 @@ function setColdStart() {
 describe('restoreSession', () => {
   beforeEach(() => {
     apiMocks.me.mockReset()
+    apiMocks.visit.mockReset()
     apiMocks.login.mockReset()
     apiMocks.accountLogin.mockReset()
     apiMocks.changePassword.mockReset()
@@ -318,6 +321,37 @@ describe('restoreSession', () => {
     authSyncMocks.state.listener?.({ id: 'external-event-2', reason: 'login' })
     await vi.waitFor(() => expect(authState.role).toBe('admin'))
     expect(authSyncMocks.publish).not.toHaveBeenCalled()
+  })
+
+  it('does not adopt a late visitor result after another account signs in', async () => {
+    clearUser()
+    const pending = deferred<unknown>()
+    apiMocks.visit.mockReturnValueOnce(pending.promise)
+    const opening = visit()
+    apiMocks.accountLogin.mockResolvedValueOnce({ authenticated: true, authMethod: 'account', role: 'user', sessionBinding: 'account-binding' })
+    await accountLogin('alice', '1234')
+    pending.resolve({ authenticated: true, authMethod: 'visitor', role: 'user', access: 'open', sessionBinding: 'visitor-binding' })
+    await opening
+    expect(currentSessionBinding()).toBe('account-binding')
+    expect(authSyncMocks.publish).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses to establish visitor access without a session binding', async () => {
+    clearUser()
+    apiMocks.visit.mockResolvedValueOnce({ authenticated: true, authMethod: 'visitor', role: 'user', access: 'open' })
+    await expect(visit()).rejects.toThrow()
+    expect(authState.status).toBe('anonymous')
+    expect(authSyncMocks.publish).not.toHaveBeenCalled()
+  })
+
+  it('accepts short passwords and enforces the 1024-byte change password limit', async () => {
+    for (const newPassword of ['', '汉'.repeat(342)]) {
+      await expect(changeAccountPassword({ currentPassword: '1', newPassword })).rejects.toMatchObject({ status: 400 })
+    }
+    expect(apiMocks.changePassword).not.toHaveBeenCalled()
+    apiMocks.changePassword.mockResolvedValueOnce({ ok: true })
+    await changeAccountPassword({ currentPassword: '1234', newPassword: '汉'.repeat(341) + 'a' })
+    expect(apiMocks.changePassword).toHaveBeenCalledTimes(1)
   })
 
   it('clears the binding and broadcasts logout once after a password change', async () => {

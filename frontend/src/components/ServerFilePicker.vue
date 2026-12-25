@@ -648,9 +648,9 @@ onBeforeUnmount(() => {
                       <span class="picker-cell" role="cell" data-label="修改时间">{{ item.metadataKnown === false ? '未知' : item.modifiedAt ? new Date(item.modifiedAt).toLocaleString('zh-CN', { hour12: false }) : '—' }}</span>
                       <span class="picker-cell picker-row-actions" role="cell" data-label="操作">
                         <span class="picker-action-buttons">
-                          <button v-if="item.type === 'directory'" class="mini-btn" type="button" :disabled="loading || !itemCanEnter(item)" @click.stop="enter(item)">打开</button>
-                          <button v-if="mode === 'file' && item.type === 'file'" class="mini-btn" type="button" :disabled="selectionBlocked || !itemCanSelect(item)" :aria-pressed="selectedFilePath === item.path" :aria-describedby="itemUnavailableReason(item) ? itemReasonId(index) : undefined" @click.stop="selectedFilePath = item.path">{{ selectedFilePath === item.path ? '已选' : '选中' }}</button>
-                          <button v-else-if="item.type === mode" class="mini-btn" type="button" :disabled="selectionBlocked || !itemCanSelect(item)" :aria-describedby="itemUnavailableReason(item) ? itemReasonId(index) : undefined" @click.stop="selectPath(item.path)">选择</button>
+                          <button v-if="item.type === 'directory'" class="mini-btn" type="button" :aria-label="`打开 ${item.name}`" :disabled="loading || !itemCanEnter(item)" @click.stop="enter(item)">打开</button>
+                          <button v-if="mode === 'file' && item.type === 'file'" class="mini-btn" type="button" :aria-label="`选中 ${item.name}`" :disabled="selectionBlocked || !itemCanSelect(item)" :aria-pressed="selectedFilePath === item.path" :aria-describedby="itemUnavailableReason(item) ? itemReasonId(index) : undefined" @click.stop="selectedFilePath = item.path">{{ selectedFilePath === item.path ? '已选' : '选中' }}</button>
+                          <button v-else-if="item.type === mode" class="mini-btn" type="button" :aria-label="`选择 ${item.name}`" :disabled="selectionBlocked || !itemCanSelect(item)" :aria-describedby="itemUnavailableReason(item) ? itemReasonId(index) : undefined" @click.stop="selectPath(item.path)">选择</button>
                         </span>
                         <small v-if="itemUnavailableReason(item)" :id="itemReasonId(index)" class="picker-unavailable-reason">{{ itemUnavailableReason(item) }}</small>
                       </span>

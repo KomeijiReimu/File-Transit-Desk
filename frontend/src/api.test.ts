@@ -286,14 +286,27 @@ describe('request credentials and authentication handling', () => {
     expect(fetchMock.mock.calls.find(([url]) => url === '/api/auth/register')?.[1]?.body).toBe(JSON.stringify({ username: 'alice', password: 'secret', displayName: 'Alice' }))
   })
 
+  it('posts only the optional password to the same-origin visit bootstrap without an old binding', async () => {
+    const fetchMock = vi.fn(async (_url: string, _options: RequestInit) => jsonResponse({ authenticated: true, authMethod: 'visitor' }))
+    vi.stubGlobal('fetch', fetchMock)
+    await api.visit()
+    await api.visit('1234')
+    expect(fetchMock.mock.calls.map(([, init]) => init.body)).toEqual(['{}', '{"password":"1234"}'])
+    for (const [url, init] of fetchMock.mock.calls) {
+      expect(url).toBe('/api/auth/visit')
+      expect(init).toMatchObject({ method: 'POST', credentials: 'same-origin', mode: 'same-origin' })
+      expect(new Headers(init.headers).has('X-Session-Binding')).toBe(false)
+    }
+  })
+
   it('never recovers or expires the existing session for public account authentication failures', async () => {
     const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({ code: 'session_idle_recoverable' }, 401))
     vi.stubGlobal('fetch', fetchMock)
     const epoch = authenticationEpoch()
-    for (const operation of [api.authOptions(), api.register({ username: 'alice', password: 'bad' }), api.accountLogin({ username: 'alice', password: 'bad' })]) {
+    for (const operation of [api.authOptions(), api.visit('bad'), api.register({ username: 'alice', password: 'bad' }), api.accountLogin({ username: 'alice', password: 'bad' })]) {
       await expect(operation).rejects.toMatchObject({ status: 401 })
     }
-    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
     expect(authenticationEpoch()).toBe(epoch)
     expect(authState.authenticated).toBe(true)
     expect(routerMocks.replace).not.toHaveBeenCalled()

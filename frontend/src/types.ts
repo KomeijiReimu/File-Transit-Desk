@@ -8,7 +8,9 @@ export interface UserInfo {
   userId?: number
   hostGuest?: boolean
   username?: string
-  authMethod?: 'account' | 'totp' | 'admin' | 'legacy'
+  authMethod?: 'account' | 'totp' | 'admin' | 'legacy' | 'visitor'
+  access?: 'open' | 'password'
+  visitorChat?: boolean
   name?: string
   role?: UserRole
   expiresAt?: string
@@ -32,7 +34,9 @@ export interface AccountPolicy {
 }
 
 export interface AuthOptions extends AccountPolicy {
+  access?: 'accounts' | 'open' | 'password'
   accountLoginEnabled: boolean
+  adminLoginEnabled?: boolean
 }
 
 export interface RegisterPayload extends AccountLoginPayload {
@@ -400,7 +404,7 @@ export interface ChatMessage {
   deletedAt: string | null
   canWithdraw: boolean
   withdrawUntil: string | null
-  sourceIP: string
+  sourceIP?: string
 }
 
 export interface ChatChange {

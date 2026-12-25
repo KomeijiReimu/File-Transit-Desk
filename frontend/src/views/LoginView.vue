@@ -1,22 +1,23 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ApiError, api } from '@/api'
-import { accountLogin, adminLogin, authState, login, restoreSession } from '@/auth'
+import { accountLogin, adminLogin, authState, login, passwordValidationError, prepareAccess, restoreSession, visit } from '@/auth'
 import AppIcon from '@/components/AppIcon.vue'
 
 const route = useRoute()
 type LoginMode = 'account' | 'totp' | 'admin'
 const mode = ref<LoginMode>('account')
-const options = ref<Awaited<ReturnType<typeof api.authOptions>> | null>(null)
-const optionsLoading = ref(true)
-const optionsError = ref('')
+const options = computed(() => authState.options)
+const passwordAccess = computed(() => options.value?.access === 'password')
+const adminLoginEnabled = computed(() => options.value?.adminLoginEnabled !== false)
 const registering = ref(false)
 const registrationDone = ref<'pending' | 'active' | ''>('')
 const code = ref('')
 const username = ref('')
 const displayName = ref('')
 const password = ref('')
+const passwordVisible = ref(false)
 const confirmPassword = ref('')
 const loading = ref(false)
 const reconnecting = ref(false)
@@ -37,24 +38,10 @@ const tabsRef = ref<HTMLElement | null>(null)
 const modes = computed<Array<{ value: LoginMode; label: string }>>(() => [
   { value: 'account', label: '账号登录' },
   ...(options.value?.totpEnabled ? [{ value: 'totp' as const, label: '动态验证码' }] : []),
-  { value: 'admin', label: '管理员' },
+  ...(adminLoginEnabled.value ? [{ value: 'admin' as const, label: '管理员' }] : []),
 ])
 const sessionUnavailable = computed(() => authState.status === 'unavailable')
 const showUnavailableState = computed(() => sessionUnavailable.value || (reconnecting.value && authState.status === 'authenticated'))
-
-async function loadOptions() {
-  optionsLoading.value = true
-  optionsError.value = ''
-  try {
-    options.value = await api.authOptions()
-    if (mode.value === 'totp' && !options.value.totpEnabled) mode.value = 'account'
-    if (!options.value.registrationEnabled) registering.value = false
-  } catch (err) {
-    optionsError.value = err instanceof ApiError ? err.message : '无法获取登录方式，请重试。'
-  } finally {
-    optionsLoading.value = false
-  }
-}
 
 function setMode(nextMode: LoginMode, focusTab = false) {
   mode.value = nextMode
@@ -86,14 +73,14 @@ async function reconnect() {
   reconnectError.value = ''
   reconnectAnnouncement.value = '正在重新连接。'
   try {
-    const result = await restoreSession()
-    if (result.status === 'authenticated') {
+    await restoreSession()
+    if (authState.status === 'anonymous') await prepareAccess()
+    if (authState.status === 'authenticated') {
       reconnectAnnouncement.value = '连接已恢复。'
-    } else if (result.status === 'anonymous') {
-      reconnectAnnouncement.value = '连接已恢复，请登录。'
-      if (!options.value) await loadOptions()
+    } else if (authState.status === 'anonymous') {
+      reconnectAnnouncement.value = '连接已恢复。'
       await nextTick()
-      usernameInput.value?.focus()
+      ;(passwordAccess.value ? passwordInput.value : usernameInput.value)?.focus()
     } else {
       reconnectError.value = '仍无法连接服务，请稍后重试。'
     }
@@ -110,13 +97,20 @@ async function reconnect() {
 }
 
 async function submit() {
-  if (loading.value || optionsLoading.value || !options.value) return
+  if (loading.value || !options.value || options.value.access === 'open') return
+  if (mode.value === 'admin' && !adminLoginEnabled.value) return
   error.value = ''
   codeError.value = ''
   usernameError.value = ''
   passwordError.value = ''
   confirmationError.value = ''
-  if (mode.value === 'totp') {
+  if (passwordAccess.value) {
+    passwordError.value = passwordValidationError(password.value)
+    if (passwordError.value) {
+      passwordInput.value?.focus()
+      return
+    }
+  } else if (mode.value === 'totp') {
     code.value = code.value.replace(/\D/g, '').slice(0, 6)
     if (code.value.length !== 6) {
       codeError.value = '请输入 6 位动态验证码。'
@@ -125,7 +119,7 @@ async function submit() {
     }
   } else {
     usernameError.value = username.value.trim() ? '' : '请输入账号。'
-    passwordError.value = password.value ? '' : '请输入密码。'
+    passwordError.value = passwordValidationError(password.value)
     if (registering.value && password.value !== confirmPassword.value) confirmationError.value = '两次输入的密码不同。'
     if (usernameError.value || passwordError.value || confirmationError.value) {
       await nextTick()
@@ -135,7 +129,9 @@ async function submit() {
   }
   loading.value = true
   try {
-    if (registering.value) {
+    if (passwordAccess.value) {
+      await visit(password.value)
+    } else if (registering.value) {
       const result = await api.register({ username: username.value.trim(), password: password.value, displayName: displayName.value.trim() || undefined })
       registrationDone.value = result.status
       password.value = ''
@@ -148,12 +144,23 @@ async function submit() {
       else await accountLogin(username.value.trim(), password.value)
     }
   } catch (err) {
-    error.value = err instanceof ApiError ? err.message : registering.value ? '注册失败，请重试。' : '登录失败，请重试。'
+    if (passwordAccess.value && err instanceof ApiError && err.status === 401) {
+      passwordError.value = '访问密码不正确，请重试。'
+      await nextTick()
+      passwordInput.value?.select()
+    } else {
+      error.value = err instanceof ApiError ? err.message : passwordAccess.value ? '无法访问，请重试。' : registering.value ? '注册失败，请重试。' : '登录失败，请重试。'
+    }
   } finally {
     loading.value = false
   }
 }
 
+watch(adminLoginEnabled, (enabled) => {
+  if (enabled || mode.value !== 'admin') return
+  username.value = ''
+  setMode('account')
+})
 watch(code, () => { codeError.value = '' })
 watch(username, () => { usernameError.value = '' })
 watch(password, () => { passwordError.value = ''; confirmationError.value = '' })
@@ -162,29 +169,51 @@ watch(sessionUnavailable, (unavailable) => {
   reconnectError.value = ''
   if (unavailable) void nextTick(() => reconnectButton.value?.focus())
 })
-onMounted(loadOptions)
+watch(() => authState.status, (status) => {
+  passwordVisible.value = false
+  if (status === 'anonymous') void prepareAccess()
+  else {
+    password.value = ''
+    confirmPassword.value = ''
+    registering.value = false
+    registrationDone.value = ''
+    mode.value = 'account'
+    error.value = ''
+  }
+}, { immediate: true })
 </script>
 
 <template>
   <main id="main-content" class="login-page" tabindex="-1" data-route-focus>
-    <div class="login-layout">
-      <header class="login-identity">
-        <div class="brand"><img class="brand-mark" src="/workbench-mark.svg" width="40" height="40" alt="" aria-hidden="true" /><strong>文件传输台</strong></div>
-        <div class="login-wordmark" aria-hidden="true">文件<br />传输台<span class="login-wordmark-rule" /></div>
-        <div class="login-document-mark" aria-hidden="true"><span /><span /><span /></div>
-      </header>
-      <div class="login-form-area">
-
+    <div class="login-form-area ft-glass">
       <section v-if="showUnavailableState" class="login-card login-unavailable-card" aria-labelledby="service-unavailable-title">
         <div class="login-unavailable-heading">
           <AppIcon name="wifi-off" :size="24" />
-          <h2 id="service-unavailable-title">暂时无法连接</h2>
+          <h1 id="service-unavailable-title">暂时无法连接</h1>
         </div>
-        <div class="login-unavailable-copy"><p>请先重新连接，恢复后将确认登录状态；必要时需要重新登录。</p></div>
         <p class="visually-hidden" aria-live="polite">{{ reconnectAnnouncement }}</p>
         <p v-if="reconnectError" class="alert error" role="alert">{{ reconnectError }}</p>
         <button ref="reconnectButton" class="primary-btn full" type="button" :disabled="reconnecting" :aria-busy="reconnecting" @click="reconnect">{{ reconnecting ? '连接中…' : '重新连接' }}</button>
       </section>
+
+      <div v-else-if="!options || options.access === 'open'" class="state-block" role="status"><span class="loader" />正在连接…</div>
+
+      <form v-else-if="passwordAccess" class="login-card visitor-login" @submit.prevent="submit">
+        <span class="entry-seal"><AppIcon name="lock" :size="32" /></span>
+        <h1>进入共享空间</h1>
+        <div class="login-fields">
+          <label for="access-password">访问密码</label>
+          <div class="password-field">
+            <input id="access-password" ref="passwordInput" v-model="password" :type="passwordVisible ? 'text' : 'password'" autocomplete="current-password" autocapitalize="none" spellcheck="false" :disabled="loading" :aria-invalid="Boolean(passwordError)" :aria-describedby="passwordError ? 'access-password-error' : undefined" />
+            <button type="button" class="icon-btn" :disabled="loading" :aria-label="passwordVisible ? '隐藏密码' : '显示密码'" aria-controls="access-password" @click="passwordVisible = !passwordVisible">
+              <AppIcon :name="passwordVisible ? 'eye-off' : 'eye'" />
+            </button>
+          </div>
+          <small v-if="passwordError" id="access-password-error" class="field-error" role="alert">{{ passwordError }}</small>
+        </div>
+        <p v-if="error" class="alert error" role="alert">{{ error }}</p>
+        <button class="primary-btn full" :disabled="loading" type="submit">{{ loading ? '正在验证…' : '进入' }}</button>
+      </form>
 
       <section v-else-if="registrationDone" class="login-card" aria-labelledby="registration-result" role="status">
         <AppIcon name="shield-check" :size="28" />
@@ -196,44 +225,43 @@ onMounted(loadOptions)
       <form v-else class="login-card" @submit.prevent="submit">
         <h1>{{ registering ? '创建账号' : mode === 'admin' ? '管理员登录' : '登录' }}</h1>
         <div v-if="route.query.passwordChanged === '1'" class="alert success" role="status">密码已修改，请使用新密码登录。</div>
-        <div v-if="optionsLoading" class="state-block" role="status"><span class="loader" />正在连接…</div>
-        <div v-else-if="optionsError" class="alert error state-error" role="alert"><span>{{ optionsError }}</span><button class="ghost-btn" type="button" @click="loadOptions">重试</button></div>
-        <template v-else>
-          <div v-if="!registering" ref="tabsRef" class="tabs" role="tablist" aria-label="登录方式">
-            <button v-for="item in modes" :id="`login-tab-${item.value}`" :key="item.value" class="tab" :class="{ active: mode === item.value }" type="button" role="tab" :data-mode="item.value" :aria-selected="mode === item.value" :aria-controls="`login-panel-${item.value}`" :tabindex="mode === item.value ? 0 : -1" :disabled="loading" @click="setMode(item.value)" @keydown="handleTabKeydown">{{ item.label }}</button>
-          </div>
+        <div v-if="!registering" ref="tabsRef" class="tabs" role="tablist" aria-label="登录方式">
+          <button
+            v-for="item in modes" :id="`login-tab-${item.value}`" :key="item.value" class="tab" :class="{ active: mode === item.value }"
+            type="button" role="tab" :data-mode="item.value" :aria-selected="mode === item.value" :aria-controls="`login-panel-${item.value}`"
+            :tabindex="mode === item.value ? 0 : -1" :disabled="loading" @click="setMode(item.value)" @keydown="handleTabKeydown"
+          >{{ item.label }}</button>
+        </div>
 
-          <div :id="`login-panel-${mode}`" class="login-fields" :role="registering ? undefined : 'tabpanel'" :aria-labelledby="registering ? undefined : `login-tab-${mode}`">
-            <label v-if="mode === 'totp'">动态验证码
-              <input ref="codeInput" v-model="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位数字" :aria-invalid="Boolean(codeError)" aria-describedby="login-code-error" :disabled="loading" />
-              <small v-if="codeError" id="login-code-error" class="field-error">{{ codeError }}</small>
+        <div :id="`login-panel-${mode}`" :key="registering ? 'register' : mode" class="login-fields" :role="registering ? undefined : 'tabpanel'" :aria-labelledby="registering ? undefined : `login-tab-${mode}`">
+          <label v-if="mode === 'totp'">动态验证码
+            <input ref="codeInput" v-model="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位数字" :aria-invalid="Boolean(codeError)" aria-describedby="login-code-error" :disabled="loading" />
+            <small v-if="codeError" id="login-code-error" class="field-error">{{ codeError }}</small>
+          </label>
+          <template v-else>
+            <label>账号
+              <input ref="usernameInput" v-model="username" autocomplete="username" autocapitalize="none" spellcheck="false" :aria-invalid="Boolean(usernameError)" aria-describedby="login-username-error" :disabled="loading" />
+              <small v-if="usernameError" id="login-username-error" class="field-error">{{ usernameError }}</small>
             </label>
-            <template v-else>
-              <label>账号
-                <input ref="usernameInput" v-model="username" autocomplete="username" autocapitalize="none" spellcheck="false" :aria-invalid="Boolean(usernameError)" aria-describedby="login-username-error" :disabled="loading" />
-                <small v-if="usernameError" id="login-username-error" class="field-error">{{ usernameError }}</small>
-              </label>
-              <label v-if="registering">显示名称（选填）<input v-model="displayName" autocomplete="nickname" :disabled="loading" /></label>
-              <label>密码
-                <input ref="passwordInput" v-model="password" type="password" :autocomplete="registering ? 'new-password' : 'current-password'" :aria-invalid="Boolean(passwordError)" aria-describedby="login-password-error" :disabled="loading" />
-                <small v-if="passwordError" id="login-password-error" class="field-error">{{ passwordError }}</small>
-              </label>
-              <label v-if="registering">确认密码
-                <input ref="confirmationInput" v-model="confirmPassword" type="password" autocomplete="new-password" :aria-invalid="Boolean(confirmationError)" aria-describedby="login-confirm-error" :disabled="loading" />
-                <small v-if="confirmationError" id="login-confirm-error" class="field-error">{{ confirmationError }}</small>
-              </label>
-            </template>
-          </div>
-          <p v-if="registering && options?.registrationApprovalRequired" class="muted-text" style="margin: 0; font-size: 12px">注册后需要管理员批准。</p>
-          <p v-if="error" class="alert error" role="alert" style="margin: 0">{{ error }}</p>
-          <button class="primary-btn full" :disabled="loading" type="submit">{{ loading ? '提交中…' : registering ? '注册' : '登录' }}</button>
-          <div v-if="options?.registrationEnabled && mode === 'account'" class="login-footer">
-            <span>{{ registering ? '已有账号？' : '还没有账号？' }}</span>
-            <button class="text-btn" type="button" :disabled="loading" @click="registering = !registering; mode = 'account'; error = ''; password = ''; confirmPassword = ''; nextTick(() => usernameInput?.focus())">{{ registering ? '返回登录' : '注册账号' }}</button>
-          </div>
-        </template>
+            <label v-if="registering">显示名称（选填）<input v-model="displayName" autocomplete="nickname" :disabled="loading" /></label>
+            <label>密码
+              <input ref="passwordInput" v-model="password" type="password" :autocomplete="registering ? 'new-password' : 'current-password'" :aria-invalid="Boolean(passwordError)" aria-describedby="login-password-error" :disabled="loading" />
+              <small v-if="passwordError" id="login-password-error" class="field-error">{{ passwordError }}</small>
+            </label>
+            <label v-if="registering">确认密码
+              <input ref="confirmationInput" v-model="confirmPassword" type="password" autocomplete="new-password" :aria-invalid="Boolean(confirmationError)" aria-describedby="login-confirm-error" :disabled="loading" />
+              <small v-if="confirmationError" id="login-confirm-error" class="field-error">{{ confirmationError }}</small>
+            </label>
+          </template>
+        </div>
+        <small v-if="registering && options?.registrationApprovalRequired">注册后需要管理员批准。</small>
+        <p v-if="error" class="alert error" role="alert">{{ error }}</p>
+        <button class="primary-btn full" :disabled="loading" type="submit">{{ loading ? '提交中…' : registering ? '注册' : '登录' }}</button>
+        <div v-if="options?.registrationEnabled && mode === 'account'" class="login-footer">
+          <span>{{ registering ? '已有账号？' : '还没有账号？' }}</span>
+          <button class="text-btn" type="button" :disabled="loading" @click="registering = !registering; mode = 'account'; error = ''; password = ''; confirmPassword = ''; nextTick(() => usernameInput?.focus())">{{ registering ? '返回登录' : '注册账号' }}</button>
+        </div>
       </form>
-      </div>
     </div>
   </main>
 </template>

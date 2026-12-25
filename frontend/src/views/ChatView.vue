@@ -57,6 +57,7 @@ const chatSubject = computed<ChatFeedBinding>(() => {
 })
 
 const initialSubject = chatSubject.value
+const visitor = computed(() => authState.user?.authMethod === 'visitor')
 const adminProjection = computed(() => chatSubject.value.active && chatSubject.value.admin)
 let feed!: ReturnType<typeof useChatFeed>
 
@@ -91,7 +92,7 @@ const connectionIcon = computed(() => feed.connectionState.value === 'interrupte
 const dialogTitle = computed(() => pendingAction.value?.kind === 'delete' ? '删除这条消息？' : '撤回这条消息？')
 const dialogMessage = computed(() => pendingAction.value?.kind === 'delete'
   ? '删除后，所有人只会看到管理员删除提示，正文将不再显示。'
-  : '撤回后，普通用户只会看到撤回提示，管理员仍可查看原文。')
+  : visitor.value ? '撤回后，聊天中只会显示撤回提示。' : '撤回后，普通用户只会看到撤回提示，管理员仍可查看原文。')
 const dialogDetail = computed(() => pendingAction.value?.kind === 'delete'
   ? '管理员可以删除正常消息或已经撤回的消息，此操作不可恢复。'
   : '')
@@ -354,7 +355,8 @@ onBeforeUnmount(() => {
       aria-labelledby="chat-page-title"
       :aria-busy="feed.initialLoading.value"
     >
-      <div v-if="adminProjection" class="chat-stage-bar">
+      <div v-if="visitor" class="chat-stage-bar">参与本次共享的其他人都能看到消息。停止共享后，聊天记录会清空。</div>
+      <div v-else-if="adminProjection" class="chat-stage-bar">
         <div class="chat-bulk-toolbar" aria-label="聊天批量操作">
           <span class="chat-selection-count">已选 {{ feed.selectedCount.value }}</span>
           <button class="ghost-btn" type="button" :disabled="destructiveBusy || feed.selectedCount.value < 1" @click="requestBulkAction('batch-delete')">删除所选</button>
@@ -395,6 +397,7 @@ onBeforeUnmount(() => {
           ref="listRef"
           :messages="feed.messages.value"
           :admin="adminProjection"
+          :visitor="visitor"
           :has-more="feed.hasMore.value"
           :loading-older="feed.loadingOlder.value"
           :older-error="feed.olderError.value"

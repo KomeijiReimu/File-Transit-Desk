@@ -4,17 +4,22 @@ import { useRoute, useRouter } from 'vue-router'
 import { ApiError, api } from '@/api'
 import { authState, isAdmin } from '@/auth'
 import { currentSessionBinding } from '@/authEpoch'
+import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import StateBlock from '@/components/StateBlock.vue'
+import WorkspaceTabs from '@/components/WorkspaceTabs.vue'
+import FileGlyph from '@/features/files/FileGlyph.vue'
+import FileRow from '@/features/files/FileRow.vue'
+import FileSheet from '@/features/files/FileSheet.vue'
 import FileSharePanel from '@/features/files/FileSharePanel.vue'
-import { filterAndSort, folderHistory, sortLabels, type SortOrder } from '@/features/files/listing'
+import FileToolIcon from '@/features/files/FileToolIcon.vue'
+import { filterAndSort, sortLabels } from '@/features/files/listing'
+import { useFileWorkspace } from '@/features/files/useFileWorkspace'
 import '@/features/files/browser.css'
 import { stageFiles } from '@/services/transferIntake'
 import type { DirectoryInfo, FileEntry } from '@/types'
-import { useGsapEntrance } from '@/useGsapEntrance'
 import { buildTransferUrl, formatBytes, formatDate, joinPath, parentPath } from '@/utils'
 
-const pageRef = ref<HTMLElement | null>(null)
 const dirs = ref<DirectoryInfo[]>([])
 const route = useRoute()
 const router = useRouter()
@@ -29,17 +34,14 @@ const actionError = ref('')
 const downloadingPath = ref('')
 const responseCanUpload = ref<boolean | null>(null)
 const responseCanDownload = ref<boolean | null>(null)
-const search = ref('')
-const order = ref<SortOrder>('original')
-const visibleEntries = computed(() => filterAndSort(entries.value, search.value, order.value))
+const selecting = ref(false)
 const checked = ref(new Set<string>())
-const selectedFiles = computed(() => entries.value.filter((entry) => checked.value.has(entryPath(entry)) && entryCanDownload(entry)))
-const selectableFiles = computed(() => visibleEntries.value.filter(entryCanDownload))
-const visibleChecked = computed(() => selectableFiles.value.filter((entry) => checked.value.has(entryPath(entry))).length)
 const tableScroll = ref<HTMLElement | null>(null)
 const listCard = ref<HTMLElement | null>(null)
-const positions = folderHistory(authState.user)
 const binding = currentSessionBinding()
+const fileInput = ref<HTMLInputElement>()
+const recipientId = ref('')
+const details = ref<FileEntry>()
 const dragging = ref(false)
 const share = ref<{ type: 'download' | 'upload'; targets: { name: string; path: string }[] } | null>(null)
 let locationId = 0
@@ -58,7 +60,6 @@ const failedAppendRequest = ref<{ page: number; pageSize: number } | null>(null)
 const liveMessage = ref('')
 const listStateRef = ref<HTMLElement | null>(null)
 const listSummaryRef = ref<HTMLElement | null>(null)
-const resourceBrowserRef = ref<HTMLElement | null>(null)
 const appendErrorRef = ref<HTMLElement | null>(null)
 const actionErrorRef = ref<HTMLElement | null>(null)
 const loadMoreButtonRef = ref<HTMLButtonElement | null>(null)
@@ -68,8 +69,57 @@ const uploadReady = computed(() => {
   const dir = selectedDir.value
   return !!dir && !loading.value && !listError.value && permitsUpload(dir, responseCanUpload.value)
 })
-const canDownload = computed(() => selectedDir.value && selectedDir.value.canDownload !== false && selectedDir.value.allowDownload !== false && responseCanDownload.value !== false)
-const crumbs = computed(() => [{ name: selectedDir.value?.name || '目录', path: '' }, ...currentPath.value.split('/').filter(Boolean).map((part, index, arr) => ({ name: part, path: arr.slice(0, index + 1).join('/') }))])
+const canDownload = computed(() => !!selectedDir.value && permitsDownload(selectedDir.value) && responseCanDownload.value !== false)
+const {
+  layout, search, order, visibleEntries: filteredEntries, savePosition, restorePosition,
+  canPreview, preview, openPreview, closePreview, mediaRef, previewFailed,
+} = useFileWorkspace({ resource: selectedDir, path: currentPath, entries, canDownload, tableScroll, listCard, page })
+const visitorFile = computed(() => selectedDir.value?.type === 'file' && authState.user?.authMethod === 'visitor')
+const visibleEntries = computed(() => {
+  if (!visitorFile.value) return filteredEntries.value
+  // 单文件可能使用另取的共享名。只按显示名匹配，仍将原条目交给预览和下载接口。
+  const term = search.value.trim().toLowerCase()
+  return entries.value.filter((entry) => displayName(entry).toLowerCase().includes(term))
+})
+const selectedFiles = computed(() => entries.value.filter((entry) => checked.value.has(entryPath(entry)) && entryCanDownload(entry)))
+const selectableFiles = computed(() => visibleEntries.value.filter(entryCanDownload))
+const visibleChecked = computed(() => selectableFiles.value.filter((entry) => checked.value.has(entryPath(entry))).length)
+const canSelect = computed(() => entries.value.some(entryCanDownload))
+const crumbs = computed(() => [{ name: selectedDir.value?.label || selectedDir.value?.name || '目录', path: '' }, ...currentPath.value.split('/').filter(Boolean).map((part, index, arr) => ({ name: part, path: arr.slice(0, index + 1).join('/') }))])
+
+// 多个共享位置时，首页直接列出可浏览的内容。只收目录是发送目标，不当作空文件夹展示给访客。
+const recipients = computed(() => dirs.value.filter((dir) => permitsUpload(dir)))
+const recipient = computed(() => {
+  if (loading.value || listError.value) return
+  if (selectedDir.value) return uploadReady.value ? selectedDir.value : undefined
+  return recipients.value.find((dir) => dir.id === recipientId.value) ?? recipients.value[0]
+})
+const locations = computed(() => dirs.value.filter((dir) => isAdmin.value || permitsDownload(dir)))
+const visibleLocations = computed(() => {
+  const rows = locations.value.map((dir) => ({ name: dir.label || dir.name, dir }))
+  return (filterAndSort(rows, search.value, order.value) as typeof rows).map((row) => row.dir)
+})
+const inboxOnly = computed(() => !!recipient.value && (selectedDir.value ? !canDownload.value : !locations.value.length))
+const displayedCount = computed(() => selectedDir.value ? entries.value.length : locations.value.length)
+const itemCount = computed(() => {
+  if (loading.value || listError.value || inboxOnly.value || (selectedDir.value && !canDownload.value)) return
+  if (!selectedDir.value) return locations.value.length
+  if (totalKnown.value && total.value !== null) return total.value
+  if (!hasMore.value && !truncated.value) return entries.value.length
+})
+const targetName = computed(() => {
+  const dir = selectedDir.value || recipient.value
+  return dir ? joinPath(dir.label || dir.name, currentPath.value) : '共享位置'
+})
+const targetCaption = computed(() => {
+  if (loading.value) return '正在读取…'
+  if (listError.value) return '读取失败'
+  if (inboxOnly.value) return '只能发送文件，无法查看这里的内容。'
+  if (!selectedDir.value && recipient.value) return '收件位置'
+  if (itemCount.value === undefined) return canDownload.value ? `已加载 ${entries.value.length} 项` : '暂不可访问'
+  return `${itemCount.value} 项共享内容`
+})
+const changeLayoutLabel = computed(() => layout.value === 'list' ? '切换到网格视图' : '切换到列表视图')
 const listingSummary = computed(() => {
   if (search.value.trim()) return `已加载 ${entries.value.length} 项，匹配 ${visibleEntries.value.length} 项`
   if (totalKnown.value && total.value !== null) return entries.value.length === total.value ? `${total.value} 项` : `已显示 ${entries.value.length} / ${total.value} 项`
@@ -80,9 +130,7 @@ const truncationMessage = computed(() => {
   if (scanned > 0) return `当前列表仅覆盖已扫描的 ${scanned} 项，文件夹仍有未显示内容。`
   return '当前列表未覆盖整个文件夹，仍有内容未显示。'
 })
-const showLoadMoreFooter = computed(() => Boolean(entries.value.length && (hasMore.value || loadingMore.value || appendError.value || page.value > 1)))
-
-useGsapEntrance(pageRef)
+const showLoadMoreFooter = computed(() => hasMore.value || loadingMore.value || !!appendError.value || page.value > 1)
 
 function entryPath(entry: FileEntry) {
   return entry.path || joinPath(currentPath.value, entry.name)
@@ -94,6 +142,34 @@ function toggleVisible() {
     if (select) checked.value.add(entryPath(entry))
     else checked.value.delete(entryPath(entry))
   }
+}
+
+function toggleSelection() {
+  selecting.value = !selecting.value
+  checked.value.clear()
+}
+
+function inspectEntry(entry: FileEntry) {
+  if (entryIsSafeDir(entry)) return openDir(entry)
+  if (loading.value || !entryCanDownload(entry)) return
+  details.value = entry
+  if (canPreview(entry)) void openPreview(entry)
+}
+
+function closeDetails() {
+  closePreview()
+  details.value = undefined
+}
+
+function onMediaError(event: Event) {
+  // 已关闭的播放器可能在取消加载后才报错，不应影响下一次预览。
+  if (event.currentTarget === mediaRef.value) previewFailed()
+}
+
+function downloadFromDetails() {
+  const entry = details.value
+  closeDetails()
+  if (entry) void startDownload([entry])
 }
 
 function shareDownloads(files: FileEntry[]) {
@@ -115,7 +191,7 @@ function dragOver(event: DragEvent) {
   const data = event.dataTransfer
   if (!data?.types.includes('Files')) return
   event.preventDefault()
-  dragging.value = uploadReady.value
+  dragging.value = !!recipient.value
   data.dropEffect = dragging.value ? 'copy' : 'none'
 }
 
@@ -127,16 +203,26 @@ function dragLeave(event: DragEvent) {
 function dropFiles(event: DragEvent) {
   dragging.value = false
   const data = event.dataTransfer
-  if (!data || !uploadReady.value || binding !== currentSessionBinding()) return
+  if (!data || !recipient.value || binding !== currentSessionBinding()) return
   if (Array.from(data.items ?? []).some((item) => item.webkitGetAsEntry?.()?.isDirectory)) {
     actionError.value = '请直接拖入文件，不要拖入文件夹。'
     return
   }
-  const files = Array.from(data.files)
-  if (!files.length) return
-  const dir = selectedDirId.value
+  sendFiles(Array.from(data.files))
+}
+
+function chooseFiles(event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input === fileInput.value) sendFiles(Array.from(input.files ?? []))
+  input.value = ''
+}
+
+function sendFiles(files: File[]) {
+  const target = recipient.value
+  if (!target || !files.length || binding !== currentSessionBinding()) return
+  const dir = target.id
   const path = currentPath.value
-  stageFiles(files, dir, path, selectedDir.value?.resourceVersion)
+  stageFiles(files, dir, path, target.resourceVersion)
   void router.push({ name: 'upload', query: { dir, path } })
 }
 
@@ -146,7 +232,7 @@ function entryIsDir(entry: FileEntry) {
 
 function entryIsSafeDir(entry: FileEntry) {
   const directoryType = entry.type === 'dir' || entry.type === 'directory' || (!entry.type && entry.isDir === true)
-  return selectedDir.value?.type !== 'file' && directoryType && entry.metadataKnown !== false && entry.symlink !== true && entry.selectable !== false
+  return canDownload.value && selectedDir.value?.type !== 'file' && directoryType && entry.metadataKnown !== false && entry.symlink !== true && entry.selectable !== false
 }
 
 function entryIsKnownFile(entry: FileEntry) {
@@ -159,9 +245,20 @@ function entryCanDownload(entry: FileEntry) {
   return canDownload.value && entryIsKnownFile(entry) && entry.metadataKnown !== false && entry.downloadable !== false && entry.selectable !== false
 }
 
-function entryVisualKind(entry: FileEntry) {
-  if (entry.metadataKnown === false || entry.type === 'unknown' || entry.type === 'other') return 'unknown'
-  return entryIsDir(entry) ? 'folder' : 'file'
+function entryAction(entry: FileEntry) {
+  if (entryIsSafeDir(entry)) return `打开 ${entry.name}`
+  if (entryCanDownload(entry)) return `${canPreview(entry) ? '预览' : '查看详情'} ${displayName(entry)}`
+}
+
+function displayName(entry: FileEntry) {
+  const dir = selectedDir.value
+  return visitorFile.value && dir ? dir.label || dir.name : entry.name
+}
+
+function entryCaption(entry: FileEntry) {
+  if (entryIsSafeDir(entry)) return '文件夹'
+  if (!entryCanDownload(entry)) return entryUnavailableReason(entry)
+  return entry.size == null ? '文件' : formatBytes(entry.size)
 }
 
 function entryUnavailableReason(entry: FileEntry) {
@@ -216,7 +313,7 @@ async function loadDirs() {
     await restoreLocation()
     if (!selectedDirId.value && shouldRestoreFocus) {
       await nextTick()
-      resourceBrowserRef.value?.focus()
+      listSummaryRef.value?.focus()
     }
   } catch (err) {
     if (requestId !== dirsRequestId || binding !== currentSessionBinding()) return
@@ -227,14 +324,8 @@ async function loadDirs() {
   }
 }
 
-function savePosition() {
-  if (!selectedDirId.value || loading.value || listError.value) return
-  positions.save(selectedDirId.value, currentPath.value, {
-    search: search.value, order: order.value, page: page.value,
-    tableTop: tableScroll.value?.scrollTop ?? 0,
-    cardTop: listCard.value?.scrollTop ?? 0,
-    windowTop: window.scrollY,
-  })
+function rememberLocation() {
+  if (!loading.value && !listError.value && binding === currentSessionBinding()) savePosition()
 }
 
 // 路由是路径的唯一来源。前进、后退、面包屑和共享位置都走同一次读取。
@@ -242,17 +333,17 @@ async function restoreLocation() {
   if (route.name !== 'files' || !dirs.value.length || binding !== currentSessionBinding()) return
   const dir = dirs.value.find((item) => item.id === (route.query.dirId || route.query.dir))
     ?? (dirs.value.length === 1 ? dirs.value[0] : undefined)
-  const path = dir && dir.type !== 'file' && typeof route.query.path === 'string' ? route.query.path : ''
+  const path = dir && dir.type !== 'file' && permitsDownload(dir) && typeof route.query.path === 'string' ? route.query.path : ''
   if (selectedDirId.value === (dir?.id ?? '') && currentPath.value === path) return
-  savePosition()
+  rememberLocation()
   const id = ++locationId
   filesRequestId++
   selectedDirId.value = dir?.id ?? ''
   currentPath.value = path
-  const saved = positions.get(selectedDirId.value, path)
-  search.value = saved?.search ?? ''
-  order.value = saved?.order ?? 'original'
+  const saved = restorePosition()
+  closeDetails()
   checked.value.clear()
+  selecting.value = false
   share.value = null
   dragging.value = false
   downloadingPath.value = ''
@@ -262,19 +353,19 @@ async function restoreLocation() {
   responseCanUpload.value = responseCanDownload.value = null
   resetPagination()
   loading.value = false
-  if (!dir) return
-  focusSummaryAfterLoad = id > 1
-  await loadFiles()
+  if (dir) {
+    focusSummaryAfterLoad = id > 1
+    await loadFiles()
+  }
   // 旧位置可能在第二页之后，先恢复列表高度，再定位到原滚动位置。
-  while (saved && id === locationId && hasMore.value && page.value < saved.page && !appendError.value) {
+  while (id === locationId && hasMore.value && page.value < saved.page && !appendError.value) {
     const previousPage = page.value
     await loadFiles(previousPage + 1, true)
     if (page.value <= previousPage) break
   }
+  await nextTick()
   if (id !== locationId || listError.value || appendError.value || binding !== currentSessionBinding()) return
-  if (tableScroll.value) tableScroll.value.scrollTop = saved?.tableTop ?? 0
-  if (listCard.value) listCard.value.scrollTop = saved?.cardTop ?? 0
-  if (window.scrollY !== (saved?.windowTop ?? 0)) window.scrollTo(0, saved?.windowTop ?? 0)
+  saved.applyScroll()
 }
 
 async function loadFiles(nextPage = 1, append = false, pageSizeOverride?: number) {
@@ -305,6 +396,15 @@ async function loadFiles(nextPage = 1, append = false, pageSizeOverride?: number
   try {
     const result = await api.listFiles(targetDirId, targetPath, nextPage, requestPageSize)
     if (requestId !== filesRequestId || binding !== currentSessionBinding()) return
+    if (typeof result.canUpload === 'boolean') responseCanUpload.value = result.canUpload
+    if (typeof result.canDownload === 'boolean') responseCanDownload.value = result.canDownload
+    // 只收目录不展示文件名、数量、分页信息，也不能借翻页保留旧内容。
+    if (!canDownload.value) {
+      entries.value = []
+      liveMessage.value = ''
+      resetPagination()
+      return
+    }
     const nextEntries = result.entries || result.files || []
     entries.value = append ? appendUniqueByPath(entries.value, nextEntries) : nextEntries
     page.value = result.page ?? nextPage
@@ -315,8 +415,6 @@ async function loadFiles(nextPage = 1, append = false, pageSizeOverride?: number
     total.value = typeof result.total === 'number' ? result.total : null
     scannedEntries.value = result.scannedEntries ?? entries.value.length
     failedAppendRequest.value = null
-    if (typeof result.canUpload === 'boolean') responseCanUpload.value = result.canUpload
-    if (typeof result.canDownload === 'boolean') responseCanDownload.value = result.canDownload
     if (append) {
       const addedCount = Math.max(0, entries.value.length - previousCount)
       liveMessage.value = `已新增 ${addedCount} 项，${listingSummary.value}。${hasMore.value ? '' : truncated.value ? '文件夹仍有未显示内容。' : '已全部加载。'}`
@@ -358,7 +456,7 @@ function openDir(entry: FileEntry) {
 
 function navigateToPath(path: string, dirId = selectedDirId.value) {
   if (loading.value || (dirId === selectedDirId.value && path === currentPath.value)) return
-  void router.push({ name: 'files', query: { dirId, ...(path ? { path } : {}) } })
+  void router.push({ name: 'files', query: dirId ? { dirId, ...(path ? { path } : {}) } : {} })
 }
 
 function retryListLoad() {
@@ -384,11 +482,15 @@ function permitsUpload(dir: DirectoryInfo, allowed: boolean | null = null) {
     && Boolean(allowed ?? dir.canUpload ?? dir.allowUpload)
 }
 
+function permitsDownload(dir: DirectoryInfo) {
+  return dir.canDownload !== false && dir.allowDownload !== false
+}
+
 function resourcePermissionLabel(dir: DirectoryInfo) {
   const upload = permitsUpload(dir)
-  const download = dir.canDownload !== false && dir.allowDownload !== false
-  if (upload && download) return '可上传 · 可下载'
-  if (upload) return '可上传'
+  const download = permitsDownload(dir)
+  if (upload && download) return '可发送和下载'
+  if (upload) return '仅可发送'
   if (download) return '可下载'
   return '不可上传或下载'
 }
@@ -427,15 +529,16 @@ async function startDownload(files: FileEntry[]) {
 
 watch(() => route.query, restoreLocation)
 watch([isAdmin, canDownload, uploadReady], () => {
-  if (!canDownload.value) checked.value.clear()
+  if (!canDownload.value) {
+    checked.value.clear()
+    selecting.value = false
+    closeDetails()
+  }
   if (!isAdmin.value || !(share.value?.type === 'upload' ? uploadReady.value : canDownload.value)) share.value = null
-})
-watch([search, order], () => {
-  if (tableScroll.value) tableScroll.value.scrollTop = 0
 })
 onMounted(loadDirs)
 onBeforeUnmount(() => {
-  savePosition()
+  rememberLocation()
   locationId++
   dirsRequestId += 1
   filesRequestId += 1
@@ -445,141 +548,131 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section ref="pageRef" class="page-stack files-page" @drop.prevent @dragover.prevent>
-    <header class="page-header split">
-      <h1>文件</h1>
-      <RouterLink v-if="uploadReady" class="primary-btn" :to="{ name: 'upload', query: { dirId: selectedDirId, path: currentPath } }">上传文件</RouterLink>
-    </header>
-
-    <div v-if="!dirs.length && (loading || listError)" ref="listStateRef" class="list-state-anchor" :tabindex="listError ? -1 : undefined">
-      <StateBlock :loading="loading" :error="listError" retry-label="重新加载列表" @retry="retryListLoad" />
-    </div>
+  <section class="files-page" @drop.prevent @dragover.prevent>
+    <h1 class="visually-hidden">文件</h1>
     <p class="visually-hidden" aria-live="polite">{{ liveMessage }}</p>
-
-    <EmptyState v-if="!loading && !listError && !dirs.length" title="还没有可用目录" />
-
-    <div v-if="dirs.length" class="files-workbench">
-    <aside class="files-locations" aria-label="共享位置">
-      <h2>共享位置</h2>
-    <div ref="resourceBrowserRef" class="resource-browser" :aria-busy="loading" tabindex="-1">
-      <button
-        v-for="dir in dirs"
-        :key="dir.id"
-        class="resource-tile"
-        type="button"
-        :disabled="loading"
-        :aria-pressed="dir.id === selectedDirId"
-        :data-active="dir.id === selectedDirId"
-        :data-type="dir.type === 'file' ? 'file' : 'directory'"
-        @click="navigateToPath('', dir.id)"
-      >
-        <span class="resource-icon" aria-hidden="true"><span /></span>
-        <span class="resource-copy">
-          <strong>{{ dir.label || dir.name }}</strong>
-          <small>{{ resourcePermissionLabel(dir) }}</small>
-        </span>
-      </button>
-    </div>
-    </aside>
-
     <div class="files-pane" :class="{ 'is-dragging': dragging }" @dragover="dragOver" @dragleave="dragLeave" @drop.prevent="dropFiles">
-    <div v-if="loading || listError" ref="listStateRef" class="list-state-anchor" :tabindex="listError ? -1 : undefined">
-      <StateBlock :loading="loading" :error="listError" retry-label="重新加载列表" @retry="retryListLoad" />
-    </div>
-
-    <EmptyState v-if="!loading && dirs.length && !selectedDir" title="请选择共享位置" />
-
-    <template v-if="selectedDir">
-      <div class="toolbar files-toolbar">
-        <nav class="breadcrumbs" aria-label="面包屑">
-          <button v-for="crumb in crumbs" :key="crumb.path" type="button" :aria-current="crumb.path === currentPath ? 'location' : undefined" :title="crumb.name" :disabled="loading" @click="navigateToPath(crumb.path)">
-            {{ crumb.name }}
-          </button>
-        </nav>
-        <div class="toolbar-actions">
-          <button v-if="isAdmin && uploadReady" class="ghost-btn" type="button" :disabled="!!share" @click="shareInbox()">收件链接</button>
-          <button class="ghost-btn" :disabled="loading || !currentPath" @click="navigateToPath(parentPath(currentPath))">返回上级</button>
+      <header v-if="dirs.length" class="file-recipient files-toolbar" :class="{ 'inbox-only': inboxOnly }">
+        <span class="file-device"><AppIcon :name="inboxOnly ? 'inbox' : 'monitor'" :size="25" /></span>
+        <div class="file-target">
+          <div class="file-destination" :title="targetName">
+            <h2>{{ targetName }}</h2>
+            <template v-if="!selectedDir && recipients.length > 1">
+              <AppIcon name="chevron-down" :size="18" />
+              <select :value="recipient?.id" aria-label="收件位置" @change="recipientId = ($event.target as HTMLSelectElement).value">
+                <option v-for="dir in recipients" :key="dir.id" :value="dir.id">{{ dir.label || dir.name }}</option>
+              </select>
+            </template>
+          </div>
+          <p ref="listSummaryRef" tabindex="-1" role="status">{{ targetCaption }}</p>
         </div>
+        <div v-if="isAdmin && uploadReady" class="toolbar-actions">
+          <button class="file-tool file-inbox-link" type="button" :disabled="!!share" aria-label="收件链接" :aria-description="targetName" title="收件链接" @click="shareInbox()">
+            <AppIcon name="link" /><span>收件链接</span>
+          </button>
+        </div>
+        <template v-if="recipient">
+          <input :key="JSON.stringify([recipient.id, currentPath])" ref="fileInput" type="file" multiple hidden @change="chooseFiles" />
+          <button type="button" class="primary-btn file-send" @click="fileInput?.click()"><FileToolIcon name="upload" :size="18" />发送文件</button>
+        </template>
+      </header>
+
+      <WorkspaceTabs :count="itemCount" />
+
+      <div v-if="selectedDir && (currentPath || dirs.length > 1)" class="file-trail">
+        <div class="toolbar-actions">
+          <button class="file-tool file-back" type="button" aria-label="返回上级" :disabled="loading"
+            @click="currentPath ? navigateToPath(parentPath(currentPath)) : navigateToPath('', '')">
+            <FileToolIcon name="back" /><span>返回上级</span>
+          </button>
+        </div>
+        <nav v-if="currentPath" class="file-crumbs" aria-label="当前位置">
+          <button v-for="crumb in crumbs" :key="crumb.path" type="button" :aria-current="crumb.path === currentPath ? 'location' : undefined"
+            :title="crumb.name" :disabled="loading" @click="navigateToPath(crumb.path)">{{ crumb.name }}</button>
+        </nav>
       </div>
 
-      <div v-if="!listError" ref="listCard" class="files-list-card" :aria-busy="loading || loadingMore">
-        <div v-if="actionError" ref="actionErrorRef" class="alert error state-error files-action-error" role="alert" tabindex="-1">
+      <div v-if="loading || listError" ref="listStateRef" class="list-state-anchor" :tabindex="listError ? -1 : undefined">
+        <StateBlock :loading="loading" :error="listError" retry-label="重新加载列表" @retry="retryListLoad" />
+      </div>
+      <EmptyState v-else-if="!dirs.length" title="还没有共享内容" />
+      <div v-else ref="listCard" class="file-collection" :aria-busy="loadingMore">
+        <div v-if="actionError" ref="actionErrorRef" class="alert error state-error" role="alert" tabindex="-1">
           <span>{{ actionError }}</span>
           <button class="ghost-btn" type="button" @click="dismissActionError">关闭提示</button>
         </div>
         <div v-if="truncated" class="alert info listing-notice" role="status" aria-live="polite">
           {{ truncationMessage }}
         </div>
-        <div v-if="entries.length" class="file-browser-tools">
-          <input v-model="search" type="search" aria-label="按名称搜索" placeholder="搜索文件或文件夹" />
-          <select v-model="order" aria-label="排序方式">
-            <option v-for="(label, key) in sortLabels" :key="key" :value="key">{{ label }}</option>
-          </select>
-          <span v-if="hasMore || truncated" class="file-browser-scope">搜索和排序仅限已加载的 {{ entries.length }} 项</span>
+        <div v-if="displayedCount" class="file-browser-tools">
+          <label class="file-search"><FileToolIcon name="search" :size="17" />
+            <input v-model="search" type="search" aria-label="搜索名称" placeholder="搜索名称" />
+          </label>
+          <label class="file-tool file-sort" :class="{ active: order !== 'original' }" :title="sortLabels[order]">
+            <FileToolIcon name="sort" />
+            <select v-model="order" aria-label="排序方式">
+              <template v-for="(label, key) in sortLabels" :key="key">
+                <option v-if="selectedDir || key === 'original' || key.startsWith('name')" :value="key">{{ label }}</option>
+              </template>
+            </select>
+          </label>
+          <button class="file-tool" type="button" :aria-label="changeLayoutLabel" :title="changeLayoutLabel" @click="layout = layout === 'list' ? 'grid' : 'list'">
+            <FileToolIcon :name="layout === 'list' ? 'grid' : 'list'" :size="18" />
+          </button>
+          <button v-if="canSelect" type="button" class="file-tool file-select" :aria-pressed="selecting" @click="toggleSelection">{{ selecting ? '取消' : '选择' }}</button>
         </div>
-        <div v-if="selectedFiles.length" class="file-selection">
+        <p v-if="hasMore || truncated" class="file-browser-scope">搜索和排序仅限已加载的 {{ entries.length }} 项</p>
+        <div v-if="selecting" class="file-selection">
+          <label class="file-check">
+            <input type="checkbox" aria-label="全选当前显示的可下载文件" :disabled="!selectableFiles.length"
+              :checked="!!selectableFiles.length && visibleChecked === selectableFiles.length"
+              :indeterminate="visibleChecked > 0 && visibleChecked < selectableFiles.length" @change="toggleVisible" />全选
+          </label>
           <span>已选 {{ selectedFiles.length }} 个文件{{ selectedFiles.length > visibleChecked ? `（含 ${selectedFiles.length - visibleChecked} 个未显示的文件）` : '' }}</span>
-          <button class="ghost-btn" type="button" :disabled="!!downloadingPath" @click="startDownload(selectedFiles)">下载所选</button>
-          <button v-if="isAdmin" class="ghost-btn" type="button" :disabled="!!share" @click="shareDownloads(selectedFiles)">分享所选</button>
-          <button class="ghost-btn" type="button" @click="checked.clear()">取消选择</button>
+          <button class="ghost-btn" type="button" :disabled="!selectedFiles.length || !!downloadingPath" @click="startDownload(selectedFiles)">下载所选</button>
+          <button v-if="isAdmin" class="ghost-btn" type="button" :disabled="!selectedFiles.length || !!share" @click="shareDownloads(selectedFiles)">分享所选</button>
         </div>
         <FileSharePanel v-if="isAdmin && share" :dir-id="selectedDirId" :type="share.type" :targets="share.targets" @close="share = null" />
-        <div v-if="visibleEntries.length" ref="tableScroll" class="files-table-scroll">
-          <table id="files-list-table" class="data-table files-table">
-            <thead><tr>
-              <th scope="col"><span class="file-choice">
-                <input v-if="selectableFiles.length" type="checkbox" aria-label="全选当前显示的可下载文件"
-                  :checked="visibleChecked === selectableFiles.length" :indeterminate="visibleChecked > 0 && visibleChecked < selectableFiles.length"
-                  @change="toggleVisible" />名称
-              </span></th>
-              <th scope="col">大小</th><th scope="col">修改时间</th><th scope="col">操作</th>
-            </tr></thead>
-            <tbody>
-              <tr v-for="entry in visibleEntries" :key="entryPath(entry)">
-                <td data-label="名称">
-                  <span class="file-choice">
-                  <input v-if="entryCanDownload(entry)" v-model="checked" type="checkbox" :value="entryPath(entry)" :aria-label="`选择 ${entry.name}`" />
-                  <button v-if="entryIsSafeDir(entry)" class="link-cell file-name" :disabled="loading" @click="openDir(entry)">
-                    <span class="file-type-ico folder" aria-hidden="true" />
-                    <span>{{ entry.name }}</span>
-                  </button>
-                  <span v-else class="file-name">
-                    <span class="file-type-ico" :class="entryVisualKind(entry)" aria-hidden="true" />
-                    <span>{{ entry.name }}</span>
-                  </span>
-                  </span>
-                </td>
-                <td data-label="大小">{{ entry.metadataKnown === false ? '未知' : entryIsDir(entry) ? '目录' : formatBytes(entry.size ?? undefined) }}</td>
-                <td data-label="修改时间">{{ entry.metadataKnown === false ? '未知' : formatDate(entry.modifiedAt || entry.mtime) }}</td>
-                <td class="files-actions-cell" data-label="操作">
-                  <div class="row-actions">
-                    <button v-if="entryIsSafeDir(entry)" class="mini-btn" type="button" :disabled="loading" :aria-label="`打开 ${entry.name}`" @click="openDir(entry)">打开</button>
-                    <button v-if="entryCanDownload(entry)" class="mini-btn" type="button" :disabled="loading || Boolean(downloadingPath)" @click="startDownload([entry])">
-                      {{ downloadingPath === entryPath(entry) ? '准备中…' : '下载' }}
-                    </button>
-                    <button v-if="isAdmin && entryCanDownload(entry)" type="button" class="mini-btn" :disabled="!!share" @click="shareDownloads([entry])">分享</button>
-                    <button v-if="isAdmin && entryIsSafeDir(entry) && uploadReady" type="button" class="mini-btn" :disabled="!!share" @click="shareInbox(entry)">收件链接</button>
-                    <span v-if="!entryIsSafeDir(entry) && !entryCanDownload(entry)" class="muted-text">{{ entryUnavailableReason(entry) }}</span>
-                  </div>
-                </td>
-              </tr>
+        <div v-if="selectedDir ? visibleEntries.length : visibleLocations.length" ref="tableScroll" class="files-table-scroll">
+          <table id="files-list-table" class="file-rows" :data-layout="layout" :aria-label="selectedDir ? '文件列表' : '共享位置'">
+            <thead class="visually-hidden"><tr><th scope="col">名称与文件信息</th><th scope="col">操作</th></tr></thead>
+            <tbody v-if="!selectedDir">
+              <FileRow v-for="dir in visibleLocations" :key="dir.id" :name="dir.label || dir.name" :directory="dir.type !== 'file'"
+                :action="`打开 ${dir.label || dir.name}`" :caption="resourcePermissionLabel(dir)" forward @open="navigateToPath('', dir.id)" />
+            </tbody>
+            <tbody v-else>
+              <FileRow v-for="entry in visibleEntries" :key="entryPath(entry)" :name="displayName(entry)" :directory="entryIsDir(entry)"
+                :action="entryAction(entry)" :forward="entryIsSafeDir(entry)" :caption="entryCaption(entry)"
+                :modified="entry.metadataKnown !== false && (entry.modifiedAt || entry.mtime) ? formatDate(entry.modifiedAt || entry.mtime) : undefined"
+                @open="inspectEntry(entry)">
+                <template #choice>
+                  <label v-if="selecting && entryCanDownload(entry)" class="file-check">
+                    <input v-model="checked" type="checkbox" :value="entryPath(entry)" :aria-label="`选择 ${displayName(entry)}`" />
+                  </label>
+                </template>
+                <button v-if="entryCanDownload(entry)" class="file-tool file-download" type="button" :aria-label="`下载 ${displayName(entry)}`"
+                  :disabled="!!downloadingPath" @click="startDownload([entry])">
+                  <span v-if="downloadingPath === entryPath(entry)" class="loader" aria-hidden="true" />
+                  <FileToolIcon v-else name="download" />
+                  <span>{{ downloadingPath === entryPath(entry) ? '准备中…' : '下载' }}</span>
+                </button>
+                <button v-if="isAdmin && entryCanDownload(entry)" type="button" class="file-tool" :aria-description="displayName(entry)" :disabled="!!share" @click="shareDownloads([entry])">分享</button>
+                <button v-if="isAdmin && entryIsSafeDir(entry) && uploadReady" type="button" class="file-tool" :aria-description="entry.name" :disabled="!!share" @click="shareInbox(entry)">收件链接</button>
+              </FileRow>
             </tbody>
           </table>
         </div>
-        <EmptyState v-else-if="search.trim() && entries.length" title="已加载的项目中没有匹配结果" />
-        <EmptyState v-else-if="!loading && !truncated" title="当前路径为空" />
-        <EmptyState v-else-if="!loading && truncated" title="扫描范围内没有可显示项目" />
-        <div class="files-status-bar">
-          <p ref="listSummaryRef" class="muted-text" role="status" tabindex="-1">{{ loading ? '正在读取当前路径…' : listingSummary }}</p>
-        </div>
-        <div v-if="showLoadMoreFooter" class="load-more-footer">
+        <EmptyState v-else-if="search.trim() && displayedCount" title="没有匹配结果" />
+        <EmptyState v-else-if="!inboxOnly && selectedDir && !canDownload" title="此处暂不可访问" />
+        <EmptyState v-else-if="!inboxOnly" :title="truncated ? '扫描范围内没有可显示项目' : '暂无共享文件'" />
+        <p v-if="selectedDir && canDownload && (search.trim() || showLoadMoreFooter)" class="file-list-summary" role="status">{{ listingSummary }}</p>
+        <div v-if="showLoadMoreFooter" class="file-pagination">
           <div v-if="appendError" ref="appendErrorRef" class="alert error state-error" role="alert" tabindex="-1">
             <span>{{ appendError }}</span>
             <button class="ghost-btn" type="button" :disabled="loadingMore" @click="retryAppend">重试本页</button>
           </div>
-          <div class="load-more-actions">
+          <div v-else class="load-more-actions">
             <button
-              v-if="!appendError"
               ref="loadMoreButtonRef"
               class="ghost-btn"
               type="button"
@@ -589,9 +682,29 @@ onBeforeUnmount(() => {
             >{{ loadingMore ? '加载中…' : hasMore ? '加载更多' : truncated ? '已显示扫描范围内的项目' : '已全部显示' }}</button>
           </div>
         </div>
+        <button v-if="recipient && !inboxOnly" class="file-dropzone" type="button" @click="fileInput?.click()">
+          <span class="file-device"><FileToolIcon name="upload" /></span>拖入文件，或点击选择
+        </button>
       </div>
-    </template>
     </div>
-    </div>
+    <FileSheet v-if="details" class="file-preview" :title="preview ? '文件预览' : '文件详情'" @close="closeDetails">
+      <div class="file-preview-caption">
+        <FileGlyph :name="details.name" />
+        <div><strong>{{ displayName(details) }}</strong><small>{{ entryCaption(details) }}
+          <template v-if="details.modifiedAt || details.mtime"> · {{ formatDate(details.modifiedAt || details.mtime) }}</template>
+        </small></div>
+      </div>
+      <p v-if="preview?.status === 'loading'" role="status">正在读取文件…</p>
+      <p v-else-if="preview?.status === 'error'" role="alert">{{ preview.message }}</p>
+      <template v-else-if="preview?.status === 'ready'">
+        <pre v-if="preview.kind === 'text'" tabindex="0">{{ preview.text }}</pre>
+        <img v-else-if="preview.kind === 'image'" :src="preview.src" :alt="displayName(details)" @error="previewFailed" />
+        <video v-else-if="preview.kind === 'video'" ref="mediaRef" controls playsinline preload="none" @error="onMediaError" />
+        <audio v-else ref="mediaRef" controls preload="none" @error="onMediaError" />
+      </template>
+      <button v-if="entryCanDownload(details)" type="button" class="primary-btn" :disabled="!!downloadingPath" @click="downloadFromDetails">
+        <FileToolIcon name="download" />下载文件
+      </button>
+    </FileSheet>
   </section>
 </template>

@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api'
-import type { ChatCapabilities, ChatMessage } from '@/types'
+import type { ChatCapabilities, ChatMessage, UserInfo } from '@/types'
 
 const chatViewMocks = vi.hoisted(() => ({
   authState: null as unknown as {
@@ -11,7 +11,7 @@ const chatViewMocks = vi.hoisted(() => ({
     authenticated: boolean
     role?: string
     name?: string
-    user: { authenticated: boolean; role: string; name: string; sessionBinding: string; expiresAt?: string; idleExpiresAt?: string } | null
+    user: UserInfo | null
   },
   restoreSession: vi.fn(),
   useChatFeed: vi.fn(),
@@ -30,7 +30,7 @@ vi.mock('@/auth', async () => {
       role: 'user',
       name: '访客',
       sessionBinding: 'user-binding-a',
-    } as { authenticated: boolean; role: string; name: string; sessionBinding: string; expiresAt?: string; idleExpiresAt?: string } | null,
+    } as UserInfo | null,
   })
   chatViewMocks.authState = authState
   return { authState, restoreSession: chatViewMocks.restoreSession }
@@ -207,6 +207,31 @@ afterEach(() => {
 })
 
 describe('ChatView interaction', () => {
+  it('shows the sharing audience and anonymous labels without administrator or device details for visitors', async () => {
+    Object.assign(chatViewMocks.authState.user!, { authMethod: 'visitor', visitorChat: true })
+    const feed = createFeed([
+      message(1, { role: 'admin', authorTag: '管理员' }),
+      message(2, { sourceIP: '' }),
+      message(3, { sourceIP: undefined, isMine: true, canWithdraw: true, withdrawUntil: '2099-07-20T08:05:00Z' }),
+    ])
+    chatViewMocks.useChatFeed.mockReturnValue(feed)
+    const wrapper = mount(ChatView, { attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.text()).toContain('参与本次共享的其他人都能看到消息')
+    expect(wrapper.text()).toContain('停止共享后，聊天记录会清空')
+    expect(wrapper.findAll('.chat-author').map(author => author.text())).toEqual(['共享方', '访客', '你'])
+    expect(wrapper.html()).not.toMatch(/192\.0\.2\.|访客-\d|管理员|来源/)
+    expect(wrapper.find('.chat-message-select, .chat-bulk-toolbar, .chat-message-footer details').exists()).toBe(false)
+    await wrapper.get('[aria-label="撤回消息"]').trigger('click')
+    const dialog = document.querySelector('[role="dialog"]')
+    expect(dialog?.textContent).toContain('撤回后，聊天中只会显示撤回提示。')
+    expect(dialog?.textContent).not.toContain('管理员')
+    dialog?.querySelector<HTMLButtonElement>('.confirm-actions .primary-btn')?.click()
+    await flushPromises()
+    expect(feed.withdraw).toHaveBeenCalledWith(3)
+    wrapper.unmount()
+  })
+
   it('retains the exact draft and shows Retry-After feedback when sending fails', async () => {
     const feed = createFeed([message(1)])
     feed.send.mockRejectedValueOnce(new ApiError('rate limited', 429, undefined, 'chat_send_rate_limited', 3))

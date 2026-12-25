@@ -1,18 +1,24 @@
 import { computed, onBeforeUnmount, ref, shallowReactive, shallowRef } from 'vue'
 import {
   clearSession, control, ControlError, messageFor, SessionError,
-  type HostState, type Mode, type Resource, type SaveRequest, type Settings, type SystemInfo,
+  type Access, type HostState, type LinkOptions, type Mode, type Resource, type SaveRequest,
+  type Settings, type StorageInfo, type SystemInfo,
 } from './control'
-import { boundOrigin, isAbsolutePath, isLoopback, readOnlyFile, shareKind } from './sharing'
+import { isAbsolutePath, readOnlyFile, shareKind, validPassword } from './sharing'
 
-type Panel = 'settings' | 'add' | 'edit' | 'remove' | 'quit' | 'stop' | 'transfers' | 'update' | 'import'
-type Action = 'profile' | 'save' | 'start' | 'stop' | 'quit' | 'link' | 'integration' | 'import'
+export type Panel = 'settings' | 'add' | 'edit' | 'toggle' | 'remove' | 'quit' | 'stop' | 'transfers' | 'update' | 'import'
+  | 'storage' | 'inbox' | 'accounts' | 'activity' | 'messages' | 'links' | 'link'
+type Action = 'profile' | 'save' | 'start' | 'stop' | 'stop-now' | 'quit' | 'link' | 'integration' | 'import' | 'storage'
 
-type ShareIntent = { resource: Resource; host: string; port: number }
+type ShareIntent = { resource: Resource; host: string; port: number; managementId: string; access: Access }
+
+const drainDelays = [60, 120, 250, 500]
+const staleForm = '设置已更改，请关闭后重新打开再保存。'
 
 function sameContent(a: Resource, b: Resource) {
   return a.type === b.type && a.path === b.path && a.name === b.name
     && a.allowDownload === b.allowDownload && a.allowUpload === b.allowUpload
+    && !!a.disabled === !!b.disabled
 }
 
 // Draft objects are immutable and have no ID yet. Persisted items require both
@@ -39,6 +45,7 @@ function savedTarget(draft: Resource, submitted: Resource[], previous: Resource[
 
 export function useHost(launchKey: string | null) {
   const state = shallowRef<HostState>()
+  const storage = shallowRef<StorageInfo>()
   const system = shallowRef<SystemInfo>()
   const pending = ref<Action>()
   const error = ref('')
@@ -47,35 +54,55 @@ export function useHost(launchKey: string | null) {
   const exited = ref(false)
   const panel = ref<Panel>()
   const editTarget = shallowRef<{ mode: Mode; resource: Resource }>()
-  const startAfterSave = ref(false)
-  const importFile = shallowRef<File>()
-  const importedPath = ref('')
+  const importFiles = shallowRef<File[]>([])
+  const importedPaths = ref<string[]>([])
+  const importFile = computed(() => importFiles.value[0])
+  const importedPath = computed(() => importedPaths.value[0] ?? '')
   const notice = ref('')
-  const locked = computed(() => Boolean(state.value?.running || state.value?.stopping))
+  const locked = computed(() => Boolean(state.value?.stopping))
   const busy = computed(() => Boolean(pending.value || connectionError.value))
-  const waitingForExit = computed(() => pending.value === 'quit' && locked.value)
+  const waitingForExit = computed(() => pending.value === 'quit' && Boolean(state.value?.running || locked.value))
 
   // Each profile owns its edits. Polling updates the live service, not the working copies.
   const preview = shallowRef<Settings>()
+  const resourceBase = shallowRef<Settings>()
+  let settingsOrigin: Settings | undefined
   const drafts = shallowReactive<Partial<Record<Mode, Settings>>>({})
   const settings = computed(() => {
-    const current = state.value?.settings
-    if (!current || locked.value) return current
-    const profile = preview.value ?? current
-    return drafts[profile.mode] ?? profile
+    const profile = preview.value ?? resourceBase.value ?? state.value?.settings
+    return profile && (drafts[profile.mode] ?? profile)
   })
-  const dirty = computed(() => !locked.value && settings.value && (
-    settings.value.mode !== state.value?.settings.mode || Boolean(drafts[settings.value.mode])
-  ))
-  const hasDrafts = computed(() => Object.keys(drafts).length > 0)
+
+  function staleSnapshot() {
+    const live = state.value?.settings
+    const source = settings.value
+    if (!source || !live) return false
+    // Only an explicit profile switch may target an inactive profile. The
+    // backend compares that profile's revision atomically on save.
+    if (settingsOrigin && (settingsOrigin.mode !== live.mode || settingsOrigin.revision !== live.revision)) return true
+    if (source.mode !== live.mode) return !preview.value
+    if (resourceBase.value && source.access !== live.access) return true
+    return source.revision !== live.revision
+  }
+
+  function checkSnapshot() {
+    if (!staleSnapshot()) return true
+    error.value = staleForm
+    return false
+  }
+
+  const dirty = computed(() => Boolean(settings.value && (
+    settings.value.access !== state.value?.settings.access || drafts[settings.value.mode]
+  )))
+  const hasDrafts = computed(() => dirty.value || Object.keys(drafts).length > 0)
   const editing = computed(() => {
     const target = editTarget.value
     return target && settings.value?.mode === target.mode ? resourceIndex(settings.value.resources, target.resource) : -1
   })
-  // undefined: first visit to quick mode. null: the choice was cleared and
+  // undefined: first visit. null: the choice was cleared and
   // must not silently fall back to another file, even on the next poll.
   const choice = shallowRef<Resource | null>()
-  const selected = computed(() => settings.value?.mode === 'quick' && choice.value
+  const selected = computed(() => settings.value && choice.value
     ? resourceIndex(settings.value.resources, choice.value) : -1)
   const item = computed(() => settings.value?.resources[selected.value])
   const link = shallowRef<ShareIntent & { path: string }>()
@@ -91,7 +118,7 @@ export function useHost(launchKey: string | null) {
 
   function reconcile(previous: Resource[] = [], submitted?: Resource[]) {
     const profile = settings.value
-    if (!profile || profile.mode !== 'quick') return
+    if (!profile) return
     if (choice.value === undefined) choose(profile.resources[0])
     const target = choice.value
     if (!target) return
@@ -105,16 +132,20 @@ export function useHost(launchKey: string | null) {
   }
 
   function confirmedTarget(intent: ShareIntent, current?: HostState) {
-    if (current !== state.value || !current?.running || current.stopping || current.settings.mode !== 'quick') return
+    if (current !== state.value || !current?.running || current.stopping || dirty.value) return
+    if (!intent.managementId || intent.managementId !== current.managementId || intent.access !== current.settings.access) return
     const { resources, host, port } = current.settings
-    if (intent.host !== host || intent.port !== port || !intent.resource.id) return
+    if (intent.host !== host || intent.port !== port || !intent.resource.id || intent.resource.disabled) return
     const index = resourceIndex(resources, intent.resource)
     if (index >= 0 && selected.value === index) return resources[index]
   }
 
   const lifetime = new AbortController()
   let refreshRequest: AbortController | undefined
+  let readingSystem = false
   let timer: number | undefined
+  let drainStep = 0
+  let interruptingExit = false
 
   function pause() {
     window.clearTimeout(timer)
@@ -123,23 +154,49 @@ export function useHost(launchKey: string | null) {
 
   function schedule() {
     window.clearTimeout(timer)
-    if (lifetime.signal.aborted || expired.value || exited.value || pending.value) return
-    timer = window.setTimeout(refresh, state.value?.stopping ? 800 : document.hidden ? 12000 : 3000)
+    if (lifetime.signal.aborted || expired.value || exited.value || pending.value || !storage.value?.root) return
+    if (!state.value?.stopping) drainStep = 0
+    const delay = state.value?.stopping ? drainDelays[drainStep++] ?? 800 : document.hidden ? 12000 : 3000
+    timer = window.setTimeout(refresh, delay)
   }
 
   function fail(reason: unknown, connection = false) {
+    if (lifetime.signal.aborted || exited.value) return
     if (reason instanceof SessionError) {
       expired.value = true
       state.value = undefined
-      panel.value = undefined
-      link.value = undefined
+      system.value = undefined
+      storage.value = undefined
+      reset()
+      lifetime.abort()
       pause()
     }
     if (expired.value || connection) connectionError.value = messageFor(reason)
     else error.value = messageFor(reason)
   }
 
-  const refresh = () => readState()
+  // Reading system consumes the next shell request. Don't fetch a second one
+  // while a file awaits a decision, and never abort it when pausing state polls.
+  async function readSystem() {
+    if (readingSystem || system.value?.pendingFile || !state.value || lifetime.signal.aborted) return
+    readingSystem = true
+    try {
+      const next = await control.system(lifetime.signal)
+      if (!lifetime.signal.aborted && !exited.value) system.value = next
+    } catch (reason) {
+      if (reason instanceof SessionError) fail(reason, true)
+    } finally {
+      readingSystem = false
+    }
+  }
+
+  async function refresh() {
+    if (pending.value || lifetime.signal.aborted || exited.value) return
+    if (!storage.value?.root) return loadStorage()
+    const next = await readState()
+    if (next && !next.stopping) void readSystem()
+    return next
+  }
 
   async function readState(submitted?: Resource[]) {
     pause()
@@ -148,16 +205,34 @@ export function useHost(launchKey: string | null) {
     try {
       const next = await control.state(request.signal)
       if (request.signal.aborted) return
+      next.managementId ??= ''
       next.settings.resources ??= []
       next.interfaces ??= []
       next.addresses ??= []
-      const previous = state.value?.settings
+      const last = state.value
+      const previous = last?.settings
       state.value = next
-      if (preview.value?.mode === next.settings.mode) preview.value = undefined
-      reconcile(previous?.mode === 'quick' ? previous.resources : [], submitted)
+      const changedDomain = previous && previous.access !== next.settings.access
+      const replaced = last?.running && last.managementId !== next.managementId
+      // Older desktops have no revision. Keep following reorderings by full
+      // identity, but never adopt a new revision into an already open form.
+      const base = resourceBase.value
+      if (base && base.access === next.settings.access && base.revision === undefined && next.settings.revision === undefined) {
+        resourceBase.value = next.settings
+      }
+      if (!submitted && (changedDomain || replaced)) {
+        choose()
+        if (panel.value === 'link') {
+          closePanel()
+          error.value = '服务已更改，请重新选择。'
+        }
+      }
+      reconcile(previous?.mode === next.settings.mode ? previous.resources : [], submitted)
       if (link.value && !confirmedTarget(link.value, next)) link.value = undefined
-      if (editTarget.value && editing.value < 0) {
-        open()
+      if (staleSnapshot()) {
+        if (!error.value.includes(staleForm)) error.value = error.value ? `${error.value} ${staleForm}` : staleForm
+      } else if (editTarget.value && editing.value < 0) {
+        closePanel()
         error.value = '这项内容已更改，请重新选择。'
       }
       connectionError.value = ''
@@ -172,6 +247,21 @@ export function useHost(launchKey: string | null) {
     }
   }
 
+  async function loadStorage() {
+    try {
+      const info = await control.storage(lifetime.signal)
+      if (lifetime.signal.aborted || exited.value) return
+      storage.value = info
+      connectionError.value = ''
+      if (!info.root) return
+      const next = await readState()
+      if (next) void readSystem()
+      return next
+    } catch (reason) {
+      fail(reason, true)
+    }
+  }
+
   async function connect() {
     try {
       if (launchKey !== null) {
@@ -179,17 +269,15 @@ export function useHost(launchKey: string | null) {
         launchKey = null
         await exchange
       }
-      await refresh()
-      if (!state.value || lifetime.signal.aborted) return
-      system.value = await control.system(lifetime.signal)
+      await loadStorage()
     } catch (reason) {
-      // System integration is optional; failure there must not block file sharing.
-      if (!state.value || reason instanceof SessionError) fail(reason, true)
+      fail(reason, true)
     }
   }
 
   async function run(action: Action, operation: () => Promise<void>) {
-    if (busy.value || !state.value) return
+    if (busy.value || lifetime.signal.aborted || exited.value) return
+    if (!state.value && !(storage.value && (action === 'storage' || action === 'quit'))) return
     pause()
     pending.value = action
     error.value = ''
@@ -198,57 +286,147 @@ export function useHost(launchKey: string | null) {
     } catch (reason) {
       if (action === 'quit') panel.value = undefined
       fail(reason)
-      if (!expired.value && (action === 'start' || action === 'stop' || action === 'link' || action === 'quit')) await refresh()
+      if (state.value && ['start', 'stop', 'stop-now', 'link', 'quit', 'save', 'import'].includes(action)) await readState()
     } finally {
       pending.value = undefined
       schedule()
     }
   }
 
-  function open(next?: Panel, index = -1) {
-    if (pending.value && !(waitingForExit.value && (!next || next === 'transfers'))) return
-    if (locked.value && next && !['stop', 'quit', 'transfers', 'update'].includes(next)) return
-    const profile = settings.value
-    const resource = profile?.resources[index]
-    editTarget.value = profile && resource ? { mode: profile.mode, resource: snapshot(resource) } : undefined
-    panel.value = next
-    if (next !== 'import') {
-      importFile.value = undefined
-      importedPath.value = ''
+  function setStorage(path: string, migrate = false) {
+    if (!storage.value || storage.value.fixed || busy.value) return
+    if (!isAbsolutePath(path)) {
+      error.value = '请选择数据文件夹或输入完整路径。'
+      return
     }
-    startAfterSave.value = false
-    error.value = ''
-  }
-
-  function switchMode(mode: Mode) {
-    if (mode === settings.value?.mode || locked.value) return
-    return run('profile', async () => {
-      notice.value = ''
-      const profile = await control.profile(mode)
-      profile.resources ??= []
-      preview.value = profile
-      reconcile()
-      link.value = undefined
+    return run('storage', async () => {
+      const result = await control.setStorage(path, migrate)
+      if (!result.ok) throw new ControlError('未能更改数据位置，请重试。')
+      reset()
+      state.value = undefined
+      storage.value = undefined
+      await loadStorage()
     })
   }
 
-  function editResource(resource?: Resource) {
+  function closePanel() {
+    panel.value = undefined
+    editTarget.value = undefined
+    resourceBase.value = undefined
+    settingsOrigin = undefined
+    importFiles.value = []
+    importedPaths.value = []
+  }
+
+  function reset() {
+    closePanel()
+    preview.value = undefined
+    delete drafts.quick
+    delete drafts.server
+    choice.value = undefined
+    link.value = undefined
+    notice.value = ''
+    error.value = ''
+  }
+
+  function discard() {
+    if (pending.value) return
+    preview.value = undefined
+    delete drafts.quick
+    delete drafts.server
+    closePanel()
+    error.value = ''
+    reconcile()
+  }
+
+  function open(next?: Panel, index = -1) {
+    if (pending.value && !(waitingForExit.value && (!next || next === 'transfers'))) return
+    if (locked.value && next && !['stop', 'quit', 'transfers', 'update'].includes(next)) return
+    const targetsResource = next === 'edit' || next === 'toggle' || next === 'remove'
+    const changesResources = targetsResource || next === 'add' || next === 'import'
+    if (panel.value === 'settings' && changesResources) {
+      error.value = '请先保存或取消设置更改。'
+      return
+    }
+    if (panel.value === 'settings' && next !== 'settings') discard()
+    closePanel()
+    const profile = settings.value
+    const resource = profile?.resources[index]
+    if (targetsResource) {
+      if (!profile || !resource || resourceIndex(profile.resources, resource) < 0) return
+      editTarget.value = { mode: profile.mode, resource: snapshot(resource) }
+    }
+    if (next === 'settings') {
+      settingsOrigin = state.value?.settings
+      preview.value = profile
+    }
+    if (changesResources) resourceBase.value = profile
+    panel.value = next
+    error.value = ''
+  }
+
+  function switchAccess(access: Access) {
     const current = settings.value
-    if (!current || locked.value || busy.value) return
+    if (!current || access === current.access || !checkSnapshot() || locked.value || busy.value) return
+    const mode = access === 'accounts' ? 'server' : 'quick'
+    return run('profile', async () => {
+      const profile = current.mode === mode ? current : await control.profile(mode, lifetime.signal)
+      if (lifetime.signal.aborted) return
+      if (profile.mode !== mode) throw new ControlError('无法读取访问设置，请重试。')
+      settingsOrigin ??= state.value?.settings
+      preview.value = { ...profile, access, resources: profile.resources ?? [] }
+      if (drafts[mode]) drafts[mode] = { ...drafts[mode], access }
+      if (current.mode !== mode) choose()
+      else link.value = undefined
+      notice.value = ''
+    })
+  }
+
+  function resourceChange(resource?: Resource) {
+    const current = settings.value
+    if (!current || !checkSnapshot() || locked.value || busy.value) return
     const resources = [...current.resources]
     const index = editing.value
     if (index < 0 && (editTarget.value || !resource)) return
-    const updateChoice = current.mode === 'quick' && (index < 0 || index === selected.value)
+    if (resource && (!isAbsolutePath(resource.path) || resource.id !== (resources[index]?.id ?? ''))) {
+      error.value = '请重新选择文件或文件夹。'
+      return
+    }
     if (resource) {
+      if (resources[index]?.disabled && resource.disabled === undefined) resource = { ...resource, disabled: true }
       if (index < 0) resources.push(resource)
       else resources[index] = resource
     } else {
       resources.splice(index, 1)
     }
-    drafts[current.mode] = { ...current, resources }
-    if (updateChoice) choose(resource)
+    return { profile: { ...current, resources }, target: index < 0 || index === selected.value ? resource : item.value }
+  }
+
+  function editResource(resource?: Resource) {
+    const change = resourceChange(resource)
+    if (!change) return
+    drafts[change.profile.mode] = change.profile
+    choose(change.target)
     notice.value = ''
     open()
+  }
+
+  function canSaveResource() {
+    if (busy.value || !state.value || !checkSnapshot() || locked.value) return false
+    if (hasDrafts.value || preview.value) {
+      error.value = '请先保存或取消设置更改。'
+      return false
+    }
+    return true
+  }
+
+  async function saveResource(resource?: Resource) {
+    if (!canSaveResource()) return
+    const change = resourceChange(resource)
+    if (!change) return
+    await run('save', async () => {
+      await persist(change.profile, change.target)
+    })
   }
 
   function setHost(host: string) {
@@ -260,129 +438,155 @@ export function useHost(launchKey: string | null) {
 
   function ignorePending() {
     if (system.value) system.value = { ...system.value, pendingFile: undefined }
+    void readSystem()
   }
 
   async function acceptPending() {
     const path = system.value?.pendingFile
-    if (!path || locked.value || busy.value) return
-    if (settings.value?.mode !== 'quick') await switchMode('quick')
-    if (settings.value?.mode !== 'quick' || locked.value || busy.value) return
+    if (!path || panel.value || !settings.value || !canSaveResource()) return
     const index = settings.value.resources.findIndex(resource => resource.path === path && resource.type === 'file')
-    if (index < 0) editResource(readOnlyFile(path))
+    if (index < 0) await saveResource(readOnlyFile(path))
     else selectResource(index)
-    ignorePending()
+    if (!error.value && !connectionError.value && system.value?.pendingFile === path) ignorePending()
   }
 
-  function offerImport(files: FileList | null, directory = false) {
-    if (panel.value || busy.value || !state.value) return
-    if (locked.value || settings.value?.mode !== 'quick') {
-      error.value = locked.value ? '请先停止服务，再导入文件。' : '请切换到快速共享，再导入文件。'
+  function offerImport(files: FileList | File[] | null, directory = false) {
+    if (panel.value || !canSaveResource()) return
+    if (directory || !files?.length) {
+      error.value = '请选择文件。若要共享文件夹，请点「添加共享内容」。'
       return
     }
-    if (!files?.length || files.length > 1 || directory) {
-      error.value = '一次只能导入一个文件。要共享目录，请点「添加」。'
-      return
-    }
-    importFile.value = files[0]
-    importedPath.value = ''
-    notice.value = ''
     open('import')
+    importFiles.value = Array.from(files)
+    notice.value = ''
   }
 
   function importCopy() {
-    const file = importFile.value
+    const files = importFiles.value
     const profile = settings.value
-    if (!file || !profile || profile.mode !== 'quick' || locked.value) return
+    if (!files.length || !profile || !canSaveResource()) return
     return run('import', async () => {
-      // If saving fails, retry with the already-created copy instead of copying twice.
-      if (!importedPath.value) {
-        const { path } = await control.importFile(file)
+      // Resume at the first missing copy after an upload or save failure.
+      for (const file of files.slice(importedPaths.value.length)) {
+        const { path } = await control.importFile(file, lifetime.signal)
+        if (lifetime.signal.aborted) return
         if (!isAbsolutePath(path)) throw new ControlError('无法确认副本路径，请重新导入。')
-        importedPath.value = path
+        importedPaths.value.push(path)
       }
-      const copy = readOnlyFile(importedPath.value, file.name)
-      await persist({ ...profile, resources: [...profile.resources, copy] }, copy)
-      if (item.value) notice.value = `已添加文件副本：${importedPath.value}`
-      importFile.value = undefined
-      importedPath.value = ''
+      const copies = files.map((file, i) => readOnlyFile(importedPaths.value[i], file.name))
+      const saved = await persist({ ...profile, resources: [...profile.resources, ...copies] }, copies[0])
+      if (saved && item.value) notice.value = `已添加 ${copies.length} 个文件副本。`
     })
   }
 
   async function persist(input: SaveRequest, target?: Resource) {
-    await control.save(input)
+    await control.save(input, lifetime.signal)
+    if (lifetime.signal.aborted) return
     delete drafts[input.mode]
     preview.value = undefined
-    panel.value = undefined
-    if (input.mode === 'quick') choose(target)
-    return readState(input.mode === 'quick' ? input.resources : undefined)
+    closePanel()
+    notice.value = ''
+    choose(target)
+    return readState(input.resources)
   }
 
-  function save(start: boolean, payload?: SaveRequest) {
+  function save(andStart: boolean, payload?: SaveRequest) {
     const profile = settings.value
-    if (!profile || locked.value || busy.value) return
-    if (!payload && profile.mode === 'server' && !state.value?.adminConfigured) {
-      open('settings')
-      startAfterSave.value = start
+    if (!profile || !checkSnapshot() || locked.value || busy.value) return
+    if (payload && (payload.access !== profile.access || payload.mode !== profile.mode)) {
+      error.value = '访问方式已更改，请重新选择。'
       return
     }
-    const input = payload ?? profile
-    const requested = item.value
-    return run(start ? 'start' : 'save', async () => {
-      if (payload || dirty.value) {
-        const saved = await persist(input, requested)
-        if (!saved || saved.settings.mode !== input.mode || saved.running || saved.stopping) return
-      }
-      if (!start) return
-      // Freeze the selected resource before starting. A later refresh may
-      // reorder it, but must never substitute another item for auto-sharing.
-      const target = item.value
-      const intent = input.mode === 'quick' && requested && target && sameContent(requested, target)
-        && (!requested.id || requested.id === target.id)
-        ? { resource: snapshot(target), host: input.host, port: input.port } : undefined
-      if (input.mode === 'quick' && !intent) {
-        error.value = '请重新选择要分享的文件或目录。'
-        return
-      }
-      await control.command('start')
-      const current = await refresh()
-      if (!current || !intent) return
-      const address = boundOrigin(current.settings, current.addresses)
-      if (address && !isLoopback(address)) await issueLink(intent, current)
+    if (andStart && !payload && !dirty.value) return start()
+    // The settings form does not own the resource list. Preserve live edits in
+    // this profile, but never substitute resources from another access domain.
+    const current = state.value?.settings
+    const resources = profile.revision === undefined && current?.mode === profile.mode && !drafts[profile.mode]
+      ? current.resources : profile.resources
+    const input: SaveRequest = { ...profile, ...payload }
+    const { password, guestPassword, accessPassword, disableGuest, ...base } = input
+    const request: SaveRequest = { ...base, resources, revision: profile.revision }
+    if (request.access === 'accounts') {
+      if (password) request.password = password
+      if (disableGuest) request.disableGuest = true
+      else if (guestPassword) request.guestPassword = guestPassword
+    } else if (request.access === 'password' && accessPassword) request.accessPassword = accessPassword
+    if ([request.password, request.guestPassword, request.accessPassword].some(value => value && !validPassword(value))) {
+      error.value = '密码不能超过 1024 字节。'
+      return
+    }
+    return run('save', async () => {
+      const saved = await persist(request, item.value)
+      if (!andStart || !saved || saved.running || saved.stopping || saved.settings.access !== request.access) return
+      await startService()
     })
   }
 
-  async function issueLink(intent: ShareIntent, current?: HostState) {
-    link.value = undefined
-    const target = confirmedTarget(intent, current ?? await refresh())
-    const kind = shareKind(target)
-    if (!target || !kind) return
-    const { path } = await control.link(target, kind)
-    if (!/^\/share\/[\w.~-]+$/.test(path)) throw new ControlError('临时链接无效，请重新生成。')
-    const verified = await refresh()
-    if (confirmedTarget(intent, verified)) link.value = { ...intent, path }
+  async function startService() {
+    await control.command('start', lifetime.signal)
+    await readState()
   }
 
-  function generateLink() {
+  function start() {
+    if (locked.value || state.value?.running) return
+    return run('start', startService)
+  }
+
+  async function issueLink(intent: ShareIntent, options?: LinkOptions) {
+    link.value = undefined
+    const target = confirmedTarget(intent, await readState())
+    const kind = shareKind(target)
+    if (!target || !kind) {
+      if (!connectionError.value) error.value = '请重新选择可分享的文件或文件夹。'
+      return
+    }
+    const { path } = await control.link(target, kind, intent.managementId, options, lifetime.signal)
+    if (!/^\/share\/[\w.~-]+$/.test(path)) throw new ControlError('临时链接无效，请重新生成。')
+    const verified = await readState()
+    if (confirmedTarget(intent, verified)) link.value = { ...intent, path }
+    else if (!connectionError.value) error.value = '共享内容已更改，请重新生成链接。'
+  }
+
+  function generateLink(options?: LinkOptions) {
     const profile = settings.value
-    if (!profile || !item.value) return
-    const intent = { resource: snapshot(item.value), host: profile.host, port: profile.port }
-    return run('link', () => issueLink(intent))
+    const managementId = state.value?.managementId
+    if (!profile || !item.value || item.value.disabled || !managementId || !state.value?.running || locked.value || dirty.value) return
+    const intent = { resource: snapshot(item.value), host: profile.host, port: profile.port, access: profile.access, managementId }
+    return run('link', () => issueLink(intent, options))
   }
 
   function selectResource(index: number) {
-    if (pending.value || settings.value?.mode !== 'quick' || selected.value === index) return
+    if (pending.value || !settings.value || selected.value === index) return
     choose(settings.value.resources[index])
     notice.value = ''
     error.value = ''
   }
 
-  function stop() {
-    if (state.value?.active && panel.value !== 'stop') return open('stop')
-    return run('stop', async () => {
-      await control.command('stop')
+  // Quit holds the command slot until draining finishes. Escalation must not
+  // replace that pending action or take away the transfer controls.
+  async function interruptExit() {
+    if (interruptingExit) return
+    interruptingExit = true
+    try {
+      await control.command('stop-now', lifetime.signal)
+    } catch (reason) {
+      fail(reason)
+    } finally {
+      interruptingExit = false
+    }
+  }
+
+  function stop(now = false) {
+    if (waitingForExit.value && now === true) return interruptExit()
+    if (busy.value || (locked.value && now !== true)) return
+    if (!locked.value && state.value?.active && panel.value !== 'stop') return open('stop')
+    const action = now === true ? 'stop-now' : 'stop'
+    return run(action, async () => {
+      await control.command(action, lifetime.signal)
       link.value = undefined
-      panel.value = undefined
-      await refresh()
+      if (panel.value !== 'transfers') closePanel()
+      drainStep = 0
+      await readState()
     })
   }
 
@@ -391,11 +595,14 @@ export function useHost(launchKey: string | null) {
       // The active count is only a snapshot. Keep transfer controls available
       // until the server acknowledges that it has finished draining.
       link.value = undefined
-      panel.value = locked.value ? 'transfers' : undefined
-      await control.command('quit')
+      panel.value = waitingForExit.value ? 'transfers' : undefined
+      await control.command('quit', lifetime.signal)
+      if (lifetime.signal.aborted) return
       exited.value = true
-      panel.value = undefined
+      reset()
       state.value = undefined
+      storage.value = undefined
+      system.value = undefined
       clearSession()
     })
   }
@@ -405,7 +612,7 @@ export function useHost(launchKey: string | null) {
     if (!current?.[`${key}Supported`] || locked.value) return
     return run('integration', async () => {
       await control.integration(key, !current[key])
-      system.value = { ...current, [key]: !current[key] }
+      if (system.value) system.value = { ...system.value, [key]: !current[key] }
     })
   }
 
@@ -422,9 +629,10 @@ export function useHost(launchKey: string | null) {
   })
 
   return {
-    state, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError, expired, exited,
-    selected, item, sharePath, panel, editing, startAfterSave, waitingForExit,
-    acceptPending, ignorePending, offerImport, importCopy, importFile, importedPath, notice,
-    refresh, open, switchMode, selectResource, editResource, setHost, save, generateLink, stop, quit, toggleIntegration,
+    state, storage, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError, expired, exited,
+    selected, item, sharePath, panel, editing, waitingForExit,
+    acceptPending, ignorePending, offerImport, importCopy, importFiles, importFile, importedPath, notice,
+    refresh, open, discard, fail, switchAccess, selectResource, editResource, saveResource, setHost, setStorage,
+    save, start, generateLink, stop, quit, toggleIntegration,
   }
 }

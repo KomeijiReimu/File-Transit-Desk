@@ -6,6 +6,7 @@ import type { ChatMessage } from '@/types'
 const props = withDefaults(defineProps<{
   message: ChatMessage
   admin: boolean
+  visitor?: boolean
   selectable?: boolean
   selected?: boolean
   selectionDisabled?: boolean
@@ -32,7 +33,14 @@ const showWithdraw = computed(() => !props.admin
   && props.message.canWithdraw
   && withdrawAvailable.value)
 const canDelete = computed(() => props.admin && props.message.status !== 'deleted')
-const authorInitial = computed(() => props.message.role === 'admin' ? '管' : props.message.authorTag.slice(-1).toUpperCase())
+const authorLabel = computed(() => {
+  if (!props.visitor) return props.message.authorTag
+  if (props.message.role === 'admin') return '共享方'
+  return props.message.isMine ? '你' : '访客'
+})
+const authorInitial = computed(() => props.visitor ? authorLabel.value.slice(0, 1) : authorLabel.value.slice(-1).toUpperCase())
+const showSource = computed(() => !props.visitor && Boolean(props.message.sourceIP))
+const messageDescription = computed(() => `${authorLabel.value}，${formatFull(props.message.createdAt)}`)
 
 const shortTime = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit',
@@ -101,14 +109,15 @@ onBeforeUnmount(clearExpiryTimer)
     class="chat-message"
     :class="{ mine: message.isMine, admin: message.role === 'admin', tombstone: message.status !== 'active', selected }"
     :data-status="message.status"
-    :aria-label="`${message.authorTag} 的消息`"
+    :aria-label="visitor ? `${authorLabel}的消息` : `${authorLabel} 的消息`"
   >
     <label v-if="selectable" class="chat-message-select" :class="{ selected }">
       <input
         type="checkbox"
         :checked="selected"
         :disabled="selectionDisabled"
-        :aria-label="`选择 ${message.authorTag} 的消息`"
+        :aria-label="`选择 ${authorLabel} 的消息`"
+        :aria-description="formatFull(message.createdAt)"
         @change="emit('selection-change', message, ($event.target as HTMLInputElement).checked)"
       />
     </label>
@@ -119,14 +128,14 @@ onBeforeUnmount(clearExpiryTimer)
 
     <div class="chat-bubble">
       <header class="chat-message-meta">
-        <span class="chat-author">{{ message.isMine ? '你' : message.authorTag }}</span>
-        <span v-if="message.role === 'admin' && (message.isMine || message.authorTag !== '管理员')" class="chat-role-badge">管理员</span>
+        <span class="chat-author">{{ !visitor && message.isMine ? '你' : authorLabel }}</span>
+        <span v-if="!visitor && message.role === 'admin' && (message.isMine || message.authorTag !== '管理员')" class="chat-role-badge">管理员</span>
         <time :datetime="message.createdAt" :title="formatFull(message.createdAt)">{{ formatShort(message.createdAt) }}</time>
       </header>
 
       <div v-if="message.status === 'deleted'" class="chat-tombstone-copy">
         <AppIcon name="trash" :size="17" />
-        <span>该消息已由管理员删除</span>
+        <span>{{ visitor ? '该消息已删除' : '该消息已由管理员删除' }}</span>
       </div>
 
       <template v-else-if="message.status === 'withdrawn'">
@@ -146,8 +155,8 @@ onBeforeUnmount(clearExpiryTimer)
 
       <p v-else class="chat-message-body">{{ message.body }}</p>
 
-      <footer v-if="message.sourceIP || showWithdraw || canDelete" class="chat-message-footer">
-        <details v-if="message.sourceIP" class="message-details"><summary>来源</summary><span class="chat-source-ip">{{ message.sourceIP }}</span></details>
+      <footer v-if="showSource || showWithdraw || canDelete" class="chat-message-footer">
+        <details v-if="showSource" class="message-details"><summary>来源 IP</summary><span class="chat-source-ip">{{ message.sourceIP }}</span></details>
         <div v-if="showWithdraw || canDelete" class="chat-message-actions">
           <button
             v-if="showWithdraw"
@@ -155,12 +164,13 @@ onBeforeUnmount(clearExpiryTimer)
             type="button"
             :disabled="actionsDisabled"
             aria-label="撤回消息"
+            :aria-description="messageDescription"
             @click="emit('withdraw', message)"
           >
             <AppIcon name="undo" :size="16" />
             撤回
           </button>
-          <button v-if="canDelete" class="chat-action-button danger" type="button" :disabled="actionsDisabled" @click="emit('delete', message)">
+          <button v-if="canDelete" class="chat-action-button danger" type="button" :aria-description="messageDescription" :disabled="actionsDisabled" @click="emit('delete', message)">
             <AppIcon name="trash" :size="16" />
             删除
           </button>

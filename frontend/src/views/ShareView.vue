@@ -143,6 +143,7 @@ const nextId = () => `up-${Date.now()}-${++counter}`
 const {
   queue,
   uploading,
+  currentUpload,
   busy: uploadBusy,
   hasPendingUploads,
   totalBytes,
@@ -203,12 +204,8 @@ function addFiles(files: FileList | File[]) {
   const blocked = info.value?.blockedExtensions || []
   for (const file of list) {
     const ext = fileExtension(file.name)
-    if (blocked.includes(ext)) {
-      error.value = `“${file.name}” 的扩展名不允许上传。`
-      return
-    }
-    if (allowed.length && !allowed.includes(ext)) {
-      error.value = `“${file.name}” 不在允许上传的扩展名范围内。`
+    if (blocked.includes(ext) || (allowed.length && !allowed.includes(ext))) {
+      error.value = `不允许上传“${file.name}”这种文件类型。`
       return
     }
     if (maxFileBytes > 0 && file.size > maxFileBytes) {
@@ -277,6 +274,7 @@ function needsConfirmation() {
 }
 
 const leaveDialogOpen = ref(false)
+const leaveMessage = '上传队列中仍有未完成或结果待确认的文件。离开后队列会清空，已发出的文件仍可能保存。'
 let resolveLeave: ((leave: boolean) => void) | undefined
 
 function finishLeave(leave: boolean) {
@@ -300,7 +298,7 @@ onBeforeRouteUpdate(to => to.params.token === token || confirmLeave())
 function beforeUnload(event: BeforeUnloadEvent) {
   if (!needsConfirmation()) return
   event.preventDefault()
-  event.returnValue = '文件正在上传，关闭页面会中断上传。'
+  event.returnValue = leaveMessage
 }
 
 async function uploadAll() {
@@ -323,14 +321,7 @@ onUnmounted(() => {
 
 <template>
   <main id="main-content" class="share-page" tabindex="-1" data-route-focus>
-    <div class="share-shell">
-      <header class="share-header">
-        <div class="brand" aria-label="文件传输台临时分享">
-          <span class="brand-mark">FT</span>
-          <strong>文件传输台</strong>
-        </div>
-      </header>
-
+    <div class="share-shell ft-glass">
       <StateBlock :loading="loading" :error="error" :retry-label="!info ? '重新加载' : ''" @retry="loadInfo" />
 
       <article v-if="info" class="share-card" :data-kind="tokenType">
@@ -362,10 +353,10 @@ onUnmounted(() => {
               @dragleave="dragOver = false"
               @drop="onDrop"
             >
-              <div class="dropzone-symbol" aria-hidden="true"><span /></div>
+              <div class="dropzone-symbol"><AppIcon name="upload" :size="24" /></div>
               <strong>将文件拖到这里</strong>
-              <button class="upload-btn" type="button" :disabled="uploadBusy" @click="pickFiles">选择文件</button>
-              <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="uploadBusy" @change="onFileChange" />
+              <button class="upload-btn" type="button" :disabled="uploadBusy" @click="pickFiles"><AppIcon name="plus" />选择文件</button>
+              <input ref="fileInput" hidden type="file" multiple :disabled="uploadBusy" @change="onFileChange" />
             </section>
 
             <div class="upload-constraints" aria-label="上传限制">
@@ -386,12 +377,13 @@ onUnmounted(() => {
                 </div>
                 <div class="upload-progress wide" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
                 <button v-if="validFlag" class="primary-btn" type="button" :disabled="!hasPendingUploads || uploadBusy" @click="uploadAll">{{ uploading ? '上传中…' : '开始上传' }}</button>
-                <button v-if="uploading" class="ghost-btn danger" type="button" @click="cancelCurrentUpload">取消当前上传</button>
+                <button v-if="uploading" class="ghost-btn danger" type="button" :aria-description="currentUpload?.file.name" @click="cancelCurrentUpload">取消当前上传</button>
               </div>
             </div>
 
             <ul v-if="queue.length" class="upload-queue">
               <li v-for="item in queue" :key="item.id" :data-status="item.status">
+                <AppIcon class="q-icon" :name="item.status === 'success' ? 'check' : item.status === 'error' ? 'alert-triangle' : 'file'" />
                 <div class="q-file">
                   <strong>{{ item.savedName || item.file.name }}</strong>
                   <small>{{ formatBytes(item.file.size) }} · <span class="q-status">{{
@@ -408,10 +400,10 @@ onUnmounted(() => {
                   </small>
                 </div>
                 <div class="q-actions">
-                  <button v-if="validFlag && item.status === 'error'" class="mini-btn" type="button" :disabled="uploadBusy" @click="retryItem(item)">重试</button>
-                  <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
-                  <button v-if="item.status === 'uploading'" class="mini-btn danger" type="button" @click="cancelUpload(item)">取消上传</button>
-                  <button v-if="item.status !== 'uploading'" class="mini-btn danger" type="button" :disabled="uploadBusy" @click="removeItem(item.id)">移除</button>
+                  <button v-if="validFlag && item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryItem(item)">重试</button>
+                  <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
+                  <button v-if="item.status === 'uploading'" class="mini-btn danger" type="button" :aria-description="item.file.name" @click="cancelUpload(item)">取消上传</button>
+                  <button v-if="item.status !== 'uploading'" class="mini-btn danger" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeItem(item.id)">移除</button>
                 </div>
               </li>
             </ul>
@@ -419,7 +411,7 @@ onUnmounted(() => {
 
         <div v-else-if="!validFlag" class="alert error" role="alert">{{ reasonLabel }}</div>
         <template v-else>
-          <EmptyState title="未知链接类型" description="无法判断该分享的用途，请确认链接是否完整。" />
+          <EmptyState title="无法识别分享类型，请联系分享者。" />
         </template>
         <footer v-if="info.expiresAt || usesLabel || downloadSize || locationName || locationPath" class="share-footer">
           <dl v-if="info.expiresAt || usesLabel || downloadSize" class="share-meta">
@@ -439,7 +431,7 @@ onUnmounted(() => {
       <ConfirmDialog
         :open="leaveDialogOpen"
         title="离开上传页面？"
-        message="还有未完成的上传。离开后会清空队列，已发出的文件仍可能保存。"
+        :message="leaveMessage"
         confirm-label="离开页面"
         cancel-label="留在此页"
         danger

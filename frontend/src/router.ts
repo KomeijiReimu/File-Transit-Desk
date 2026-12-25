@@ -2,7 +2,7 @@ import { nextTick, watch } from 'vue'
 import type { WatchStopHandle } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteLocationNormalized, RouteLocationRaw } from 'vue-router'
-import { authState, restoreSession } from '@/auth'
+import { authState, prepareAccess, restoreSession, setSessionRouteActive } from '@/auth'
 import { recordInitialNavigationActivity } from '@/sessionActivity'
 
 const router = createRouter({
@@ -38,7 +38,9 @@ const router = createRouter({
 
 router.afterEach(async (to, from, failure) => {
   if (failure) return
-  const title = typeof to.meta.title === 'string' ? to.meta.title : '文件传输台'
+  const title = to.name === 'login' && authState.options?.access === 'password'
+    ? '访问密码'
+    : typeof to.meta.title === 'string' ? to.meta.title : '文件传输台'
   document.title = title === '文件传输台' ? title : `${title} · 文件传输台`
   if (to.name === from.name) return
   const previousFocus = document.activeElement
@@ -54,13 +56,23 @@ router.afterEach(async (to, from, failure) => {
   })
 })
 
+let navigationGeneration = 0
+
 export async function authNavigationGuard(to: RouteLocationNormalized) {
+  const generation = ++navigationGeneration
+  const sessionRoute = to.name === 'login' || !to.meta.public
+  setSessionRouteActive(sessionRoute)
+  if (!sessionRoute) return true
   // 首次进入受保护页面前先恢复会话，避免刷新后短暂闪到登录页。
-  if ((to.name === 'login' || !to.meta.public) && (authState.status === 'unknown' || !authState.ready)) {
+  if (authState.status === 'unknown' || !authState.ready) {
     recordInitialNavigationActivity(typeof document !== 'undefined' && document.visibilityState === 'visible')
     await restoreSession()
+    if (generation !== navigationGeneration) return false
   }
+  if (authState.status === 'anonymous') await prepareAccess()
 
+  // 等待入口配置时可能已切换到分享页或控制台，旧守卫不能再发起重定向。
+  if (generation !== navigationGeneration) return false
   return authenticationRedirectForRoute(to) || true
 }
 
@@ -98,6 +110,10 @@ export function authenticationRedirectForRoute(to: AuthenticationRoute): RouteLo
 
   if (authState.status === 'authenticated') {
     if (to.name === 'login') return safePostLoginRedirect(to.query.redirect) || { name: 'files' }
+    if (authState.user?.authMethod === 'visitor') {
+      const chatAllowed = to.name === 'chat' && authState.role === 'user' && authState.user.visitorChat === true
+      if (to.name !== 'files' && to.name !== 'upload' && !chatAllowed) return { name: 'files' }
+    }
     // 管理页角色在其他标签页降级后，不能等待下一次手动导航。
     if (to.meta.adminOnly && authState.role !== 'admin') return { name: 'files' }
   }
@@ -137,7 +153,7 @@ export function installAuthenticationRouteSync() {
   authenticationRouteSyncOwners += 1
   if (!authenticationRouteSyncStop) {
     authenticationRouteSyncStop = watch(
-      () => [authState.status, authState.role, authState.ready] as const,
+      () => [authState.status, authState.role, authState.ready, authState.user?.authMethod, authState.user?.visitorChat] as const,
       () => { void synchronizeAuthenticationRoute() },
       { flush: 'post' },
     )

@@ -28,7 +28,7 @@ export function chatErrorMessage(error: unknown, context: ChatErrorContext) {
     case 'chat_withdraw_forbidden':
       return '你无权撤回这条消息。'
     case 'chat_state_conflict':
-      return '消息状态已经变化，请同步后再试。'
+      return '消息状态已变化，请等待消息更新后重试。'
     case 'chat_message_not_found':
       return '这条消息已不存在。'
     case 'chat_request_too_large':
@@ -45,13 +45,13 @@ export function chatErrorMessage(error: unknown, context: ChatErrorContext) {
     case 'chat_content_type_invalid':
       return '服务器未接受消息格式，请刷新页面后重试。'
     case 'chat_page_invalid':
-      return '聊天分页参数已失效，请重新加载聊天记录。'
+      return '聊天记录加载失败，请重新加载。'
     case 'chat_generation_invalid':
-      return '聊天同步参数已失效，请重新加载聊天记录。'
+      return '聊天记录更新失败，请重新加载。'
     case 'chat_cursor_reset_required':
       return '聊天记录状态已变化，正在重新加载。'
     case 'chat_batch_delete_conflict':
-      return '消息状态已更新，请同步后重试。'
+      return '消息状态已变化，请等待消息更新后重试。'
     case 'chat_batch_delete_request_invalid':
       return '所选消息无效，请重新选择。'
     case 'chat_batch_delete_request_too_large':

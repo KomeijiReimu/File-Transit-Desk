@@ -8,6 +8,7 @@ import type { ChatMessage } from '@/types'
 const props = withDefaults(defineProps<{
   messages: ChatMessage[]
   admin: boolean
+  visitor?: boolean
   hasMore?: boolean
   loadingOlder?: boolean
   olderError?: string
@@ -128,8 +129,9 @@ defineExpose({ isNearBottom, scrollToBottom, loadOlderPreservingPosition, focusL
           v-for="message in messages"
           :key="message.id"
           :message="message"
-          :admin="admin"
-          :selectable="admin && message.status !== 'deleted'"
+          :visitor="visitor"
+          :admin="admin && !visitor"
+          :selectable="admin && !visitor && message.status !== 'deleted'"
           :selected="selectedSet.has(message.id)"
           :selection-disabled="selectionDisabled || (!selectedSet.has(message.id) && selectionAtLimit)"
           :actions-disabled="actionsDisabled"

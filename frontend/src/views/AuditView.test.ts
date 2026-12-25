@@ -55,6 +55,26 @@ describe('AuditView server-side filtering', () => {
     vi.useRealTimers()
   })
 
+  it('优先采用明确的状态，再读取布尔结果；旧记录只有已知失败操作可以推断', async () => {
+    const logs = [
+      { action: 'login_failed', status: 'ok', success: false },
+      { action: 'token_created', status: 'failed', success: true },
+      { action: 'forbidden', success: true },
+      { action: 'legacy', success: false },
+      { action: ' TOKEN_DENIED ' },
+      { action: 'token_created' },
+      { action: 'legacy', status: 'other', success: 'false' },
+    ]
+    auditLogPage.mockResolvedValue({ ...pageResult(''), logs, total: logs.length })
+    const wrapper = mount(AuditView)
+    await flushPromises()
+    expect(wrapper.findAll('.audit-result').map(result => result.text())).toEqual([
+      '成功', '失败 / 拒绝', '成功', '失败 / 拒绝', '失败 / 拒绝', '结果未知', '结果未知',
+    ])
+    expect(wrapper.findAll('.audit-record[data-status="unknown"]')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
   it('renders the initial logs and pagination after the first request', async () => {
     auditLogPage.mockResolvedValue(pageResult('login_success', 2, 120, 3))
     const wrapper = mount(AuditView)

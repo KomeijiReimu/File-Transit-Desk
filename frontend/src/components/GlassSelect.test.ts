@@ -17,6 +17,17 @@ describe('GlassSelect', () => {
   beforeEach(() => vi.useFakeTimers())
   afterEach(() => vi.useRealTimers())
 
+  it('closes an open list and disables the trigger while the form is busy', async () => {
+    const wrapper = mount(GlassSelect, { props: { modelValue: 'alpha', options } })
+    const trigger = wrapper.get('[role="combobox"]')
+    await trigger.trigger('click')
+    await wrapper.setProps({ disabled: true })
+    expect(trigger.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[role="listbox"]').exists()).toBe(false)
+    expect(lastModelUpdate(wrapper)).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('closes and restores focus after a mouse choice, then can reopen immediately', async () => {
     const wrapper = mount(GlassSelect, {
       attachTo: document.body,

@@ -1,24 +1,35 @@
-import type { Mode, Resource, Settings } from './control'
+import { isResourcePathText } from '@/utils/resourcePath'
+import type { HostState, Mode, Resource, Settings } from './control'
 
 export function shareKind(item?: Resource) {
+  if (item?.disabled) return null
   if (item?.type === 'file' && item.allowDownload) return 'download'
   if (item?.type === 'directory' && item.allowUpload) return 'upload'
   return null
 }
 
-export function permissionLabel(item: Resource, mode: Mode) {
-  if (mode === 'quick') {
-    const kind = shareKind(item)
-    if (!kind) return '不可分享'
-    return kind === 'download' ? '文件下载' : '仅收件'
-  }
+export function permissionLabel(item: Resource, _mode?: Mode) {
   if (item.allowDownload && item.allowUpload) return '可下载、可上传'
   if (item.allowDownload) return '仅下载'
   return item.allowUpload ? '仅上传' : '无权限'
 }
 
+export function restartNotice({ running, stopping, settings }: HostState) {
+  if (!running || stopping) return ''
+  if (settings.access === 'accounts') return '共享服务将重启，其他设备需重新连接。'
+  const messages = settings.visitorChat ? '本次共享的访客消息会清空，' : ''
+  return `共享将重启，所有访客需重新连接。${messages}所有临时链接将失效。`
+}
+
+// Visitor additions, renames and restores are applied live. Account links
+// persist across restarts, but a removed or changed grant is revoked on save.
+export function resourceNotice(state: HostState, revokesAccess: boolean) {
+  if (state.settings.access !== 'accounts') return revokesAccess ? restartNotice(state) : ''
+  return restartNotice(state) + (revokesAccess ? '这项内容的临时链接将失效。' : '')
+}
+
 export function isAbsolutePath(path: string) {
-  return /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/.test(path)
+  return isResourcePathText(path) && /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/.test(path)
 }
 
 export function pathName(path: string) {
@@ -30,10 +41,11 @@ export function readOnlyFile(path: string, name = pathName(path)): Resource {
   return { id: '', name, type: 'file', path, allowDownload: true, allowUpload: false }
 }
 
-export function validAdminPassword(password: string) {
-  const groups = [/\p{L}/u, /\p{N}/u, /[\p{P}\p{S}]/u]
-  return Array.from(password.trim()).length >= 12 && groups.filter(re => re.test(password)).length >= 2
+export function validPassword(password: string) {
+  return password.trim().length > 0 && new TextEncoder().encode(password).length <= 1024
 }
+
+export const validAdminPassword = validPassword
 
 export function interfaceName(host: string) {
   if (host === '0.0.0.0') return '全部 IPv4 网卡'

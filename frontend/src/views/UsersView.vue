@@ -2,8 +2,10 @@
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ApiError, api } from '@/api'
 import type { AccountUser } from '@/types'
+import AppIcon from '@/components/AppIcon.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import GlassSelect from '@/components/GlassSelect.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import { formatDate } from '@/utils'
 
@@ -31,6 +33,10 @@ const pending = ref<{ kind: 'disable' | 'delete' | 'reset'; user: AccountUser } 
 const actionError = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const statusLabels = { pending: '待批准', active: '正常', disabled: '已停用', deleted: '已删除' }
+const statusFilters = [
+  { value: '', label: '全部用户' },
+  ...(['pending', 'active', 'disabled'] as const).map(value => ({ value, label: statusLabels[value] })),
+]
 const dialogTitle = computed(() => pending.value?.kind === 'delete' ? '删除此账号？' : pending.value?.kind === 'reset' ? '重置此账号的密码？' : '停用此账号？')
 const dialogMessage = computed(() => {
   const accountEffect = pending.value?.kind === 'delete'
@@ -145,7 +151,12 @@ onMounted(() => load())
 
 <template>
   <section class="page-stack users-page">
-    <header class="page-header"><h1 ref="listTitle" tabindex="-1">用户管理<span class="count-badge">{{ total }}</span></h1><button class="primary-btn" type="button" :disabled="saving" @click="formOpen = !formOpen; formError = ''; form.password = ''; nextTick(() => usernameInput?.focus())">{{ formOpen ? '收起' : '创建账号' }}</button></header>
+    <header class="page-header">
+      <h1 ref="listTitle" tabindex="-1">用户管理<span class="count-badge">{{ total }}</span></h1>
+      <button :class="formOpen ? 'ghost-btn' : 'primary-btn'" type="button" :aria-expanded="formOpen" :disabled="saving" @click="formOpen = !formOpen; formError = ''; form.password = ''; nextTick(() => usernameInput?.focus())">
+        <AppIcon :name="formOpen ? 'close' : 'plus'" :size="18" />{{ formOpen ? '收起' : '创建账号' }}
+      </button>
+    </header>
     <div v-if="notice" class="alert success" role="status">{{ notice }}</div>
 
     <div class="management-layout" :class="{ 'with-editor': formOpen || resetUser }">
@@ -171,7 +182,7 @@ onMounted(() => load())
     <div class="data-workbench">
     <form class="filter-bar" @submit.prevent="searchUsers">
       <label>搜索用户<input v-model="query" type="search" placeholder="账号或显示名称" :disabled="loading" /></label>
-      <label>状态<select v-model="status" :disabled="loading"><option value="">全部用户</option><option value="pending">待批准</option><option value="active">正常</option><option value="disabled">已停用</option></select></label>
+      <label>状态<GlassSelect v-model="status" :options="statusFilters" :disabled="loading" aria-label="用户状态" /></label>
       <button class="ghost-btn" type="submit" :disabled="loading">搜索</button>
     </form>
     <StateBlock :loading="loading && !users.length" :error="error" retry-label="重试" @retry="load()" />
@@ -180,19 +191,19 @@ onMounted(() => load())
         <table class="data-table users-table">
           <thead><tr><th scope="col">账号</th><th scope="col">显示名称</th><th scope="col">状态</th><th scope="col">注册时间</th><th scope="col">操作</th></tr></thead>
           <tbody><tr v-for="user in users" :key="user.id">
-            <td data-label="账号">{{ user.username }}</td><td data-label="显示名称">{{ user.displayName || '—' }}</td>
+            <td :id="`account-name-${user.id}`" data-label="账号">{{ user.username }}</td><td data-label="显示名称">{{ user.displayName || '—' }}</td>
             <td data-label="状态"><span class="pill" :class="user.status === 'active' ? 'ok' : user.status === 'disabled' ? 'danger' : ''">{{ statusLabels[user.status] }}</span></td>
             <td data-label="注册时间">{{ formatDate(user.createdAt) }}</td>
             <td data-label="操作"><div v-if="user.status !== 'deleted'" class="row-actions">
-              <button v-if="user.status === 'pending' || user.status === 'disabled'" class="mini-btn" type="button" :disabled="saving" @click="activateUser(user)">{{ user.status === 'pending' ? '批准' : '启用' }}</button>
-              <button v-if="user.status === 'active'" class="mini-btn" type="button" :disabled="saving" @click="pending = { kind: 'disable', user }; actionError = ''">停用</button>
-              <button class="mini-btn" type="button" :disabled="saving" @click="resetUser = user; resetPassword = ''; nextTick(() => resetInput?.focus())">重置密码</button>
-              <button v-if="user.id !== hostGuestId" class="mini-btn danger" type="button" :disabled="saving" @click="pending = { kind: 'delete', user }; actionError = ''">删除</button>
+              <button v-if="user.status === 'pending' || user.status === 'disabled'" class="mini-btn" type="button" :aria-describedby="`account-name-${user.id}`" :disabled="saving" @click="activateUser(user)">{{ user.status === 'pending' ? '批准' : '启用' }}</button>
+              <button v-if="user.status === 'active'" class="mini-btn" type="button" :aria-describedby="`account-name-${user.id}`" :disabled="saving" @click="pending = { kind: 'disable', user }; actionError = ''">停用</button>
+              <button class="mini-btn" type="button" :aria-describedby="`account-name-${user.id}`" :disabled="saving" @click="resetUser = user; resetPassword = ''; nextTick(() => resetInput?.focus())">重置密码</button>
+              <button v-if="user.id !== hostGuestId" class="mini-btn danger" type="button" :aria-describedby="`account-name-${user.id}`" :disabled="saving" @click="pending = { kind: 'delete', user }; actionError = ''">删除</button>
             </div></td>
           </tr></tbody>
         </table>
       </div>
-      <EmptyState v-else-if="!loading && !error" title="没有匹配的用户" />
+      <EmptyState v-else-if="!loading && !error" :title="appliedFilters.query || appliedFilters.status ? '没有匹配的用户' : '还没有用户'" />
       <footer v-if="total > pageSize" class="pagination-bar"><span>第 {{ page }} / {{ totalPages }} 页</span><div class="row-actions"><button class="mini-btn" type="button" :disabled="loading || page <= 1" @click="load(page - 1)">上一页</button><button class="mini-btn" type="button" :disabled="loading || page >= totalPages" @click="load(page + 1)">下一页</button></div></footer>
     </section>
     </div>

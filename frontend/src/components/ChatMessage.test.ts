@@ -27,6 +27,14 @@ afterEach(() => {
 })
 
 describe('ChatMessage', () => {
+  it.each([undefined, '', '192.0.2.1'])('hides the source and device tag of a visitor message with IP %s', (sourceIP) => {
+    const wrapper = mount(ChatMessageCard, { props: { visitor: true, admin: false, message: message({ sourceIP }) } })
+    expect(wrapper.get('article').attributes('aria-label')).toBe('访客的消息')
+    expect(wrapper.get('.chat-avatar').text()).toBe('访')
+    expect(wrapper.html()).not.toMatch(/访客-ABC123|192\.0\.2\.|来源/)
+    expect(wrapper.find('footer').exists()).toBe(false)
+  })
+
   it('hides withdrawn originals and administrator controls from ordinary users', async () => {
     const entry = {
       ...message({

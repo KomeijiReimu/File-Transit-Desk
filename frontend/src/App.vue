@@ -5,6 +5,8 @@ import { authState, isAdmin, logout } from '@/auth'
 import { authenticationEpoch, invalidateSessionSubject } from '@/authEpoch'
 import AppIcon from '@/components/AppIcon.vue'
 import TransferDock from '@/components/TransferDock.vue'
+import WorkspaceTabs from '@/components/WorkspaceTabs.vue'
+import LightField from '@/design-system/LightField.vue'
 import ThemeSwitch from '@/design-system/ThemeSwitch.vue'
 import { useThemeSync } from '@/design-system/theme'
 import { useSessionActivity } from '@/useSessionActivity'
@@ -13,48 +15,46 @@ const route = useRoute()
 useThemeSync()
 
 const chromeless = computed(() => route.name === 'login' || route.name === 'share' || route.name === 'control')
+const visitor = computed(() => authState.user?.authMethod === 'visitor')
+const showLogout = computed(() => !visitor.value || authState.user?.access !== 'open')
+const logoutLabel = computed(() => visitor.value ? '退出访问' : '退出登录')
 const protectedSessionBinding = computed(() => authState.user?.sessionBinding?.trim() || '')
+const visitorChat = computed(() => visitor.value && authState.role === 'user' && authState.user?.visitorChat === true)
 const protectedSubjectReady = computed(() => (
   authState.status === 'authenticated'
   && authState.authenticated
   && protectedSessionBinding.value !== ''
+  && (!visitor.value || route.name === 'files' || route.name === 'upload' || (route.name === 'chat' && visitorChat.value))
 ))
-const displayName = computed(() => authState.name || (isAdmin.value ? '管理员' : '访客'))
-const roleLabel = computed(() => (isAdmin.value ? '管理员' : '普通用户'))
-const primaryLinks = [
-  { to: '/files', icon: 'folder', label: '文件' },
-  { to: '/upload', icon: 'transmit', label: '我的传输' },
-  { to: '/chat', icon: 'message-circle', label: '交流' },
-] as const
+const displayName = computed(() => authState.name || authState.user?.username || (isAdmin.value ? '管理员' : ''))
 const adminLinks = [
   { to: '/tokens', icon: 'link', label: '分享链接' },
   { to: '/transfers', icon: 'pulse', label: '全站传输' },
   { to: '/audit', icon: 'history', label: '访问记录' },
   { to: '/users', icon: 'users', label: '用户管理' },
-  { to: '/config', icon: 'sliders', label: '设置' },
+  { to: '/config', icon: 'sliders', label: '服务设置' },
 ] as const
 const inSecondaryNav = computed(() => route.name === 'account' || adminLinks.some(({ to }) => route.path === to))
-const mobileNavOpen = ref(false)
-const mobileNavToggle = ref<HTMLButtonElement | null>(null)
+const settings = ref<HTMLDialogElement | null>(null)
+const settingsOpen = ref(false)
 
-function closeMobileNav() {
-  if (!mobileNavOpen.value) return
-  mobileNavOpen.value = false
-  mobileNavToggle.value?.focus({ preventScroll: true })
+function openSettings() {
+  settings.value?.showModal()
+  settingsOpen.value = true
 }
 
-function onSidebarBlur(event: FocusEvent) {
-  if (event.relatedTarget instanceof Node && !(event.currentTarget as HTMLElement).contains(event.relatedTarget)) {
-    mobileNavOpen.value = false
-  }
+function closeSettings() {
+  settings.value?.close()
+  settingsOpen.value = false
 }
 
-watch([() => route.fullPath, protectedSessionBinding], () => { mobileNavOpen.value = false })
+watch([() => route.fullPath, protectedSessionBinding], closeSettings)
 
 let missingBindingRevalidationRequested = false
 watch(
-  () => [authState.status, protectedSessionBinding.value] as const,
+  () => [authState.status, protectedSessionBinding.value, chromeless.value] as const,
   ([status, binding]) => {
+    if (chromeless.value) return
     if (binding) {
       missingBindingRevalidationRequested = false
       return
@@ -81,72 +81,69 @@ async function handleLogout() {
 
 <template>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
-  <template v-if="chromeless">
-    <ThemeSwitch v-if="route.name !== 'control'" class="entry-theme" />
-    <RouterView :key="route.name === 'share' ? String(route.params?.token || '') : undefined" />
-  </template>
-  <main v-else-if="!route.name" id="main-content" class="launch-splash" tabindex="-1">
-    <div class="state-block" role="status"><span class="loader" aria-hidden="true" />正在连接…</div>
-  </main>
-  <div v-else class="app-shell">
-    <aside class="sidebar" @keydown.esc="closeMobileNav" @focusout="onSidebarBlur">
-      <RouterLink class="brand" to="/files" aria-label="回到文件浏览">
-        <img class="brand-mark" src="/workbench-mark.svg" width="40" height="40" alt="" aria-hidden="true" />
-        <strong>文件传输台</strong>
-      </RouterLink>
+  <RouterView v-if="route.name === 'control'" />
+  <div v-else class="web-frame">
+    <LightField />
+    <main v-if="!route.name" id="main-content" class="launch-splash" tabindex="-1">
+      <div class="state-block" role="status"><span class="loader" aria-hidden="true" />正在连接…</div>
+    </main>
+    <div v-else class="app-shell" :class="{ 'visitor-shell': visitor, 'entry-shell': chromeless }" :data-page="route.name">
+      <header class="app-head">
+        <component :is="chromeless ? 'div' : 'RouterLink'" class="brand" v-bind="chromeless ? {} : { to: '/files', 'aria-label': '回到文件浏览' }">
+          <img class="brand-mark" src="/workbench-mark.svg" width="43" height="43" alt="" />
+          <strong>文件传输台</strong>
+        </component>
+        <ThemeSwitch v-if="chromeless" class="entry-theme" />
+        <div v-else class="head-actions">
+          <span v-if="!visitor && displayName" class="account-name" :title="displayName"><AppIcon name="user" :size="17" /><span>{{ displayName }}</span></span>
+          <button
+            type="button" :class="[visitor ? 'guest-settings' : 'ghost-btn settings-btn', { 'is-current': inSecondaryNav }]"
+            :aria-label="visitor ? '访客设置' : '设置'" aria-haspopup="dialog" aria-controls="workspace-settings"
+            :aria-expanded="settingsOpen" @click="openSettings"
+          >
+            <AppIcon :name="visitor ? 'user' : 'sliders'" :size="visitor ? 17 : 19" />
+            {{ visitor ? '访客' : '设置' }}
+          </button>
+        </div>
+      </header>
 
-      <div v-if="mobileNavOpen" class="nav-scrim" aria-hidden="true" @click="closeMobileNav" />
-      <nav id="main-navigation" class="nav-list primary-nav" aria-label="主导航">
-        <RouterLink v-for="item in primaryLinks" :key="item.to" :to="item.to" @click="mobileNavOpen = false">
-          <AppIcon class="nav-ico" :name="item.icon" />
-          <span>{{ item.label }}</span>
-        </RouterLink>
-        <button
-          ref="mobileNavToggle" class="mobile-nav-toggle" type="button" aria-controls="more-navigation"
-          :aria-label="mobileNavOpen ? '收起菜单' : '更多选项'" :aria-current="inSecondaryNav ? 'true' : undefined"
-          :aria-expanded="mobileNavOpen" :class="{ 'is-current': inSecondaryNav }"
-          @click="mobileNavOpen = !mobileNavOpen"
+      <RouterView v-if="chromeless" :key="route.name === 'share' ? String(route.params?.token || '') : undefined" />
+      <template v-else>
+        <main id="main-content" class="content ft-glass" tabindex="-1" data-route-focus>
+          <!-- FilesView places the same navigation below its destination and send action. -->
+          <WorkspaceTabs v-if="protectedSubjectReady && route.name !== 'files'" />
+          <RouterView v-if="protectedSubjectReady" :key="route.name === 'chat' && visitorChat ? `visitor-chat-${protectedSessionBinding}` : protectedSessionBinding" />
+          <TransferDock v-if="protectedSubjectReady && route.name !== 'upload'" :key="`dock-${protectedSessionBinding}`" />
+        </main>
+
+        <dialog
+          id="workspace-settings" ref="settings" class="workspace-settings" aria-labelledby="settings-heading"
+          @click.self="closeSettings" @cancel.prevent="closeSettings" @close="settingsOpen = false"
         >
-          <AppIcon :name="mobileNavOpen ? 'close' : 'more'" />
-          <span>{{ mobileNavOpen ? '收起' : '更多' }}</span>
-        </button>
-      </nav>
-
-      <div id="more-navigation" class="sidebar-extras" :class="{ 'is-open': mobileNavOpen }">
-        <nav v-if="isAdmin" class="nav-list admin-nav" aria-label="管理">
-          <span class="nav-section-label">管理</span>
-          <RouterLink v-for="item in adminLinks" :key="item.to" :to="item.to" @click="mobileNavOpen = false">
-            <AppIcon class="nav-ico" :name="item.icon" />
-            <span>{{ item.label }}</span>
-          </RouterLink>
-        </nav>
-        <div class="sidebar-profile">
-          <RouterLink v-if="authState.user?.authMethod === 'account'" class="account-link" to="/account" @click="mobileNavOpen = false">
-            <AppIcon name="user" />
-            <span>账号设置</span>
-          </RouterLink>
-          <ThemeSwitch />
-          <div class="sidebar-card">
-            <span class="avatar" aria-hidden="true">{{ Array.from(displayName)[0] }}</span>
-            <div class="meta">
-              <strong :title="displayName">{{ displayName }}</strong>
-              <small>{{ roleLabel }}</small>
+          <div class="settings-body">
+            <div class="settings-heading">
+              <h2 id="settings-heading">{{ visitor ? '访客设置' : '设置' }}</h2>
+              <button type="button" class="icon-btn" aria-label="关闭设置" autofocus @click="closeSettings"><AppIcon name="close" /></button>
             </div>
-            <button class="full sidebar-logout" type="button" title="退出登录" aria-label="退出登录" :disabled="!protectedSubjectReady" @click="handleLogout">
-              <AppIcon name="logout" :size="18" />
-              <span>退出登录</span>
+            <div v-if="!visitor && displayName" class="settings-identity">
+              <span class="avatar" aria-hidden="true">{{ Array.from(displayName)[0] }}</span>
+              <strong>{{ displayName }}</strong>
+            </div>
+            <nav v-if="isAdmin && !visitor" class="settings-group" aria-label="管理">
+              <RouterLink v-for="item in adminLinks" :key="item.to" :to="item.to" @click="closeSettings">
+                <AppIcon :name="item.icon" /><span>{{ item.label }}</span><AppIcon name="chevron-down" :size="17" />
+              </RouterLink>
+            </nav>
+            <div v-if="!visitor && authState.user?.authMethod === 'account'" class="settings-group">
+              <RouterLink to="/account" @click="closeSettings"><AppIcon name="user" /><span>账号设置</span><AppIcon name="chevron-down" :size="17" /></RouterLink>
+            </div>
+            <ThemeSwitch />
+            <button v-if="showLogout" class="full ghost-btn danger workspace-logout" type="button" :disabled="!protectedSubjectReady" @click="handleLogout">
+              <AppIcon name="logout" :size="18" />{{ logoutLabel }}
             </button>
           </div>
-        </div>
-      </div>
-    </aside>
-
-    <main id="main-content" class="content" tabindex="-1" data-route-focus>
-      <RouterView
-        v-if="protectedSubjectReady"
-        :key="protectedSessionBinding"
-      />
-      <TransferDock v-if="protectedSubjectReady && route.name !== 'upload'" :key="`dock-${protectedSessionBinding}`" />
-    </main>
+        </dialog>
+      </template>
+    </div>
   </div>
 </template>

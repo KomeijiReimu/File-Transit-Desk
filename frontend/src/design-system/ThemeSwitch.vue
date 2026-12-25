@@ -13,7 +13,7 @@ const options = [
   <div class="theme-switch" role="group" aria-label="外观" :data-preference="theme">
     <button
       v-for="item in options" :key="item.value" type="button"
-      :aria-label="item.label" :title="item.value === 'auto' ? '跟随系统' : item.label"
+      :aria-label="item.value === 'auto' ? '跟随系统' : item.label" :title="item.value === 'auto' ? '跟随系统' : item.label"
       :aria-pressed="theme === item.value" @click="setTheme(item.value)"
     >
       <AppIcon :name="item.icon" :size="17" />
