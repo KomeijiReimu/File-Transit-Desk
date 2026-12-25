@@ -6,13 +6,13 @@
 
 | 使用场景 | Actions 工件 | 运行方式与数据 |
 | --- | --- | --- |
-| Windows x64 | `desktop-windows-amd64` | 解压内层 ZIP；Edge 应用窗口优先，也可用默认浏览器。托盘、登录时启动、文件右键分享和启动通知由 Windows 提供。 |
-| macOS Apple Silicon / Intel | `desktop-darwin-arm64` / `desktop-darwin-amd64` | 打开 DMG，复制 `.app`。控制中心用默认浏览器，系统选择器用 `osascript`。 |
+| Windows x64 | `desktop-windows-amd64` | 解压内层 ZIP。控制中心使用 WebView2，不可用时尝试独立的 Edge 窗口。支持托盘、登录时启动、文件右键分享和启动通知。 |
+| macOS Apple Silicon / Intel | `desktop-darwin-arm64` / `desktop-darwin-amd64` | 打开 DMG，复制 `.app`。控制中心使用 WKWebView，系统选择器用 `osascript`。 |
 | Linux x64 / arm64 | `desktop-linux-amd64` / `desktop-linux-arm64` | 解压 tar.gz。使用 Ubuntu 24.04 的原生 CGO 工具链，依赖 glibc。旧系统或 musl 环境可选容器。 |
-| Android 8.0+ arm64 | `android-apk` | 安装 `FileTransitDesk-Android-arm64-debug.apk` 试用快速共享。导入和接收的副本在应用私有目录内，卸载前先导出。 |
+| Android 8.0+ arm64 | `android-apk` | 安装 `FileTransitDesk-Android-arm64-debug.apk`。导入和接收的副本在应用私有目录内，卸载前先导出。 |
 | Linux 单容器 | `server-amd64` / `server-arm64` | 用 `docker load` 加载内层 `.tar.gz`。容器以 `10001:10001` 运行，配置和持久数据放在 `/data`。 |
 
-桌面程序支持快速共享和长期服务。快速共享的链接和回执只在本次运行的共享服务内有效；收件文件保留在磁盘。长期服务将配置、账号和操作记录保存在本机。桌面启动器的 `-no-open` 会在终端输出一次性本机控制链接，请勿转发或写入日志。服务器使用 [初始化和常驻命令](../README.md#无桌面环境)。
+桌面程序在首次启动时确认数据位置。免密或访问密码共享的链接和回执只在本次运行期间有效，文件保留在磁盘。账号登录使用独立的持久数据库。桌面启动器的 `-no-open` 会在终端输出一次性本机控制链接，请勿转发或写入日志。服务器使用[初始化和常驻命令](../README.md#无桌面环境)。
 
 ## 从同一提交获取安装包
 

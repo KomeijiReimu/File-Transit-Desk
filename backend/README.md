@@ -50,7 +50,7 @@ go run ./cmd/server -config config.yaml
 - 上传默认不覆盖同名文件，会使用原子创建方式自动追加 `-1`、`-2` 等后缀，避免并发同名上传互相覆盖；登录态和公开分享前端默认走原始字节流上传，后端从连接开始直接读取请求体、写临时文件并更新传输进度。旧的 `multipart/form-data` 上传接口仍兼容保留，但不再是前端默认路径；上传还会校验单次文件数量、单文件大小、请求总量、扩展名白/黑名单，以及上传令牌累计容量。
 - 登录态先创建独立上传票据，再通过不依赖 Cookie 的 `upload-raw-by-lease` 传输。票据只保存哈希，绑定账号、目录、路径、文件名、大小、资源授权指纹和期限，且一次性使用。普通会话过期或退出不撤销票据；账号停用、删除、改密或重置密码会撤销尚未开始的上传授权，已准入连接允许完成。资源路径、类型或权限变化后，旧票据失效。前端通过 `Authorization: Bearer` 发送票据，不放入分享链接或页面 URL。所有 `/t/...` 及票据响应设置 `no-store`、`no-referrer`、`noindex`。内置 nginx 脱敏分享路径并忽略查询参数；外部代理日志也需禁止记录票据、Referer 与 Authorization。
 - 管理员可查看活跃上传和下载。原始字节流上传显示已接收进度、速度，并支持取消；下载保留快速发送路径，记录响应处理期间的活跃连接，不提供可靠进度、速度或取消。反向代理应关闭上传请求体缓冲，例如 Nginx `proxy_request_buffering off;`，否则后端观测会滞后。
-- 上传临时文件写在目标目录内，使用保留名称 `.upload-*.tmp`。上传结束会清理对应临时文件。长期服务的后台清理只删除已过保留期、能验证本库签名、位置及文件身份并取得独占锁的残留文件。快速共享不扫描目录清理。旧版或无法验证的残留文件需停服后人工核对，不能只按文件名批量删除。
+- 上传临时文件写在目标目录内，使用保留名称 `.upload-*.tmp`。上传结束会清理对应临时文件。使用持久数据库时，后台清理只删除已过保留期、能验证本库签名、位置及文件身份并取得独占锁的残留文件。访客服务不扫描目录清理。旧版或无法验证的残留文件需停服后人工核对，不能只按文件名批量删除。
 - 普通账号、TOTP 访客和管理员登录后均可使用聊天；公开分享访客不可使用。所有登录用户可见 `sourceIP`，普通响应不包含撤回原文、`authorKey` 或 `deletedBy`；管理员可见撤回原文，并可单删、批删及清空。来源 IP 是后端观察到的地址，受 NAT、VPN、CDN 和代理影响。删除清除应用数据库当前正文，审计不写正文；历史页、WAL、备份和快照需单独处理。
 
 ## 配置说明
@@ -216,7 +216,7 @@ python3 scripts/hash-admin-password.py --format bootstrap
 - `GET /api/files/download-by-lease?lease=...`：使用下载票据下载文件，支持 HTTP Range 断点续传；不要求页面会话仍然有效，但会校验票据未过期、目录仍允许下载、文件大小、修改时间和可用内容哈希未变化。
 - `GET /api/files/download?dirId=default&path=a.txt`：兼容保留的直接下载接口，仍要求请求开始时有有效会话。
 - `POST /api/files/upload-lease`：登录态创建上传票据，请求 `{ "dirId": "default", "path": "subdir", "fileName": "a.bin", "fileSize": 123, "resourceVersion": "...", "operationId": "..." }`。入队时从 `/api/dirs` 保存 `resourceVersion`；返回 409 `resource_version_changed` 时须重新选择目标。响应包含 `lease`、`uploadUrl`、`rawUploadUrl`、`expiresAt`、`operationId` 和 `operationToken`。一次性上传用 `Authorization: Bearer <lease>`，状态查询和取消另用 `operationToken`，二者均不得写入 URL。
-- `GET /t/upload-operation` 和 `POST /t/upload-operation/cancel`：登录态和公开上传共用，携带 `Authorization: Bearer <operationToken>`。以响应中的 `state` 为准：`ready` 尚未开始，`uploading` 正在写入，`committing` 正在发布，`completed` 已保存并返回最终 `fileName`，`failed` 或 `cancelled` 可重试，`unknown` 需核对实际文件。取消请求不能撤回已经发布的文件。终态查询窗口为 24 小时；快速共享的回执随服务停止而失效。
+- `GET /t/upload-operation` 和 `POST /t/upload-operation/cancel`：登录态和公开上传共用，携带 `Authorization: Bearer <operationToken>`。以响应中的 `state` 为准：`ready` 尚未开始，`uploading` 正在写入，`committing` 正在发布，`completed` 已保存并返回最终 `fileName`，`failed` 或 `cancelled` 可重试，`unknown` 需核对实际文件。取消请求不能撤回已经发布的文件。终态查询窗口为 24 小时；免密或访问密码共享的回执随服务停止而失效。
 - 每个文件生成独立 `operationId`（1–128 个 ASCII 字母、数字或 `._:-`）。同一主体重试未保存的文件时沿用该 ID 和原目标。若签票响应丢失且确定尚未发送文件，请在人工重试时换用新 ID。正文发出后若响应丢失，先查回执；遇到 409 `upload_operation_conflict` 或无法确认结果时，不要换 ID 自动重发。
 - `POST /api/files/upload-raw-by-lease`：推荐路径。使用上传票据提交原始文件字节流，必须带 `Authorization: Bearer <lease>`，请求体就是文件内容，`Content-Length` 必须等于创建票据时的 `fileSize`，允许 `0` 字节文件。后端使用票据绑定的目录、路径、文件名、大小和资源授权指纹，不信任 Cookie、查询参数或请求体里的目标字段；同名文件仍不覆盖。该入口会从连接开始登记传输记录，管理员页可实时看到进度并取消。
 - `POST /api/files/upload-by-lease`：兼容保留路径。仅接受登录态上传票据，使用 `multipart/form-data` 文件，必须带 `Authorization: Bearer <lease>`；新前端默认不再使用它。公开上传票据不能调用该接口，公开 raw 上传必须走 `/t/upload-raw-by-lease`，公开旧客户端继续使用 `/t/:token/upload`。
