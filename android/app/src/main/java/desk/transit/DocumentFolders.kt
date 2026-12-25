@@ -1,0 +1,273 @@
+package desk.transit
+
+import android.content.ContentResolver
+import android.content.Context
+import android.content.Intent
+import android.database.Cursor
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import java.io.IOException
+import java.util.Locale
+import java.util.UUID
+
+data class FolderFile(val id: String, val name: String, val size: Long?)
+
+internal data class FolderStatus(val name: String? = null, val issue: String? = null)
+internal data class FolderEntry(val uri: Uri, val name: String, val size: Long, val modified: Long?)
+internal data class FolderSelection(
+    val tree: Uri, val name: String, val entries: Map<String, FolderEntry>, val truncated: Boolean,
+) {
+    val files get() = entries.map { (id, file) -> FolderFile(id, file.name, file.size) }
+}
+
+internal class StorageIssue(message: String) : IOException(message)
+internal class NoSpace : IOException()
+
+internal fun Throwable.outOfSpace() = generateSequence(this) { it.cause }.any {
+    it is NoSpace || it is ErrnoException && it.errno == OsConstants.ENOSPC
+}
+
+internal fun ParcelFileDescriptor.regularSize(): Long? = try {
+    val stat = Os.fstat(fileDescriptor)
+    if (OsConstants.S_ISREG(stat.st_mode) && Os.lseek(fileDescriptor, 0, OsConstants.SEEK_CUR) == 0L)
+        stat.st_size.takeIf { it >= 0 } else null
+} catch (_: ErrnoException) {
+    null
+}
+
+internal fun exportName(original: String, used: Set<String>): String {
+    val dot = original.lastIndexOf('.').takeIf { it > 0 } ?: original.length
+    for (index in 0..used.size) {
+        val suffix = if (index == 0) "" else " ($index)"
+        val ending = suffix + original.substring(dot)
+        var stem = original.substring(0, dot)
+        while (stem.isNotEmpty() && (stem + ending).toByteArray().size > 255) {
+            stem = stem.dropLast(if (stem.last().isLowSurrogate()) 2 else 1)
+        }
+        if (stem.isEmpty()) break
+        val candidate = stem + ending
+        if (candidate.lowercase(Locale.ROOT) !in used) return candidate
+    }
+    throw StorageIssue("文件名过长，请使用另存为。")
+}
+
+internal fun exportBatch(names: List<String>, copy: (String) -> Unit): String {
+    require(names.size in 1..100 && names.distinct().size == names.size)
+    var done = 0
+    var reason = "请检查文件和导出位置。"
+    for (name in names) {
+        try {
+            copy(name)
+            done++
+        } catch (e: Exception) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            if (e.outOfSpace()) {
+                reason = "导出位置空间不足。"
+                break
+            }
+            if (e is SecurityException) {
+                reason = "请重新授权导出文件夹。"
+                break
+            }
+            if (e is StorageIssue) reason = e.message ?: reason
+        }
+    }
+    return if (done == names.size) "已导出 $done 个文件。"
+        else "已导出 $done 个，剩余 ${names.size - done} 个未导出。$reason"
+}
+
+private const val READ = Intent.FLAG_GRANT_READ_URI_PERMISSION
+private const val WRITE = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+private const val PERSIST = Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+private const val RESELECT = "导出文件夹已不可用，请重新选择。"
+private const val IMPORT_LIMIT = 200
+private const val EXPORT_SCAN_LIMIT = 10000
+private val unsafeName = Regex("[\\p{Cc}\\p{Cf}/\\\\]")
+
+// Only tree URIs obtained through the system picker enter this class. A
+// document ID is opaque: never parse it as a filesystem path or join it to one.
+internal class DocumentFolders(context: Context) {
+    private val resolver = context.contentResolver
+    private val prefs = context.getSharedPreferences("document-folders", Context.MODE_PRIVATE)
+    private val saved get() = prefs.getString("tree", null)?.let(Uri::parse)
+
+    private fun root(tree: Uri): Uri {
+        require(tree.scheme == ContentResolver.SCHEME_CONTENT && !tree.authority.isNullOrEmpty() &&
+            DocumentsContract.isTreeUri(tree) && tree.pathSegments.size == 2)
+        return DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+    }
+
+    private fun folderName(tree: Uri, writable: Boolean): String {
+        val columns = arrayOf(Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS)
+        return checkNotNull(resolver.query(root(tree), columns, null, null, null)).use { rows ->
+            check(rows.moveToFirst() && rows.getString(1) == Document.MIME_TYPE_DIR)
+            if (writable && rows.getInt(2) and Document.FLAG_DIR_SUPPORTS_CREATE == 0) {
+                throw StorageIssue("此文件夹不支持新建文件，请选择其他位置。")
+            }
+            rows.getString(0).orEmpty().replace(unsafeName, "_").take(120).ifBlank { "所选文件夹" }
+        }
+    }
+
+    private fun held(tree: Uri): Int {
+        val grant = resolver.persistedUriPermissions.firstOrNull { it.uri == tree } ?: return 0
+        return (if (grant.isReadPermission) READ else 0) or (if (grant.isWritePermission) WRITE else 0)
+    }
+
+    private fun release(tree: Uri) {
+        val modes = held(tree)
+        if (modes != 0) resolver.releasePersistableUriPermission(tree, modes)
+    }
+
+    private fun releasePrevious() {
+        val previous = prefs.getString("release", null)?.let(Uri::parse) ?: return
+        if (previous != saved) release(previous)
+        check(prefs.edit().remove("release").commit())
+    }
+
+    fun status(): FolderStatus {
+        // Retry a release if replacement committed just before process death.
+        runCatching { releasePrevious() }
+        val tree = saved ?: return FolderStatus()
+        return try {
+            check(held(tree) == (READ or WRITE))
+            FolderStatus(folderName(tree, true))
+        } catch (_: Exception) {
+            FolderStatus(prefs.getString("name", "所选文件夹"), RESELECT)
+        }
+    }
+
+    fun remember(tree: Uri, flags: Int) {
+        val modes = READ or WRITE
+        if (flags and (modes or PERSIST) != (modes or PERSIST)) {
+            throw StorageIssue("此位置无法长期读写，请换一个文件夹或使用另存为。")
+        }
+        val name = folderName(tree, true)
+        releasePrevious()
+        val old = saved
+        val oldName = prefs.getString("name", null)
+        val before = held(tree)
+        try {
+            resolver.takePersistableUriPermission(tree, modes)
+            check(held(tree) == modes)
+            check(prefs.edit().putString("tree", tree.toString()).putString("name", name)
+                .putString("release", old?.takeIf { it != tree }?.toString()).commit())
+        } catch (_: Exception) {
+            // A failed commit may still have changed SharedPreferences in memory.
+            prefs.edit().putString("tree", old?.toString()).putString("name", oldName).remove("release").commit()
+            val added = modes and before.inv()
+            if (added != 0) runCatching { resolver.releasePersistableUriPermission(tree, added) }
+            throw StorageIssue("无法记住此文件夹，请换一个位置或使用另存为。")
+        }
+        try {
+            releasePrevious()
+        } catch (_: Exception) {
+            throw StorageIssue("已保存新位置。旧文件夹的授权暂时无法撤销，请刷新重试。")
+        }
+    }
+
+    fun forget() {
+        releasePrevious()
+        saved?.let { release(it) }
+        check(prefs.edit().clear().commit())
+    }
+
+    private fun children(tree: Uri, columns: Array<String>, visit: (Cursor) -> Unit) {
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        checkNotNull(resolver.query(uri, columns, null, null, null)).use { rows ->
+            if (rows.extras.getBoolean(DocumentsContract.EXTRA_LOADING) || rows.extras.containsKey(DocumentsContract.EXTRA_ERROR)) {
+                throw StorageIssue("暂时无法读取完整的文件列表，请稍后再试。")
+            }
+            visit(rows)
+        }
+    }
+
+    fun select(tree: Uri, flags: Int): FolderSelection {
+        if (flags and (READ or PERSIST) != (READ or PERSIST)) {
+            throw StorageIssue("此位置只提供临时授权，请改用文件选择器导入。")
+        }
+        val name = folderName(tree, false)
+        val files = linkedMapOf<String, FolderEntry>()
+        val truncated = scan(tree) { uri, title, declared, modified ->
+            val size = runCatching { resolver.openFileDescriptor(uri, "r")?.use { it.regularSize() } }.getOrNull()
+            if (size != null && (declared == null || declared == size)) {
+                files[UUID.randomUUID().toString()] = FolderEntry(uri, title, size, modified)
+            }
+        }
+        if (files.isEmpty()) throw StorageIssue("未找到可直接读取的文件，请改用文件选择器导入。")
+        return FolderSelection(tree, name, files, truncated)
+    }
+
+    // Re-list before copying; a stale selection must not follow a renamed,
+    // moved, replaced or newly virtual document. Never accept a URI from UI.
+    fun selected(selection: FolderSelection, ids: List<String>): List<ShareSource.Document> {
+        require(ids.size in 1..100 && ids.distinct().size == ids.size)
+        val requested = ids.map { checkNotNull(selection.entries[it]) }.associateBy { it.uri }
+        val found = mutableListOf<ShareSource.Document>()
+        scan(selection.tree) { uri, title, size, modified ->
+            val old = requested[uri] ?: return@scan
+            if (old.name == title && old.modified == modified && (size == null || old.size == size)) {
+                found.add(ShareSource.Document(uri, old))
+            }
+        }
+        if (found.size != ids.size) throw StorageIssue("所选文件已改变，请重新选择。")
+        return found
+    }
+
+    private fun scan(tree: Uri, visit: (Uri, String, Long?, Long?) -> Unit): Boolean {
+        val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+            Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
+        val seen = mutableSetOf<String>()
+        var count = 0
+        children(tree, columns) { rows ->
+            while (rows.moveToNext() && ++count <= IMPORT_LIMIT) {
+                val id = rows.getString(0)?.takeIf { it.isNotEmpty() } ?: continue
+                check(seen.add(id))
+                val title = rows.getString(1) ?: continue
+                val mime = rows.getString(2) ?: continue
+                if (mime.isBlank() || mime == Document.MIME_TYPE_DIR || rows.isNull(3) ||
+                    rows.getInt(3) and (Document.FLAG_VIRTUAL_DOCUMENT or Document.FLAG_PARTIAL) != 0 ||
+                    title.isBlank() || title != title.trim() || title == "." || title == ".." ||
+                    title.toByteArray().size > 240 || unsafeName.containsMatchIn(title)) continue
+                val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+                visit(uri, title, if (rows.isNull(4)) null else rows.getLong(4), if (rows.isNull(5)) null else rows.getLong(5))
+            }
+        }
+        return count > IMPORT_LIMIT
+    }
+
+    fun export(names: List<String>, storage: PrivateFiles): String {
+        val tree = saved ?: throw StorageIssue("请先选择导出文件夹。")
+        if (held(tree) != (READ or WRITE)) throw StorageIssue(RESELECT)
+        folderName(tree, true)
+        val used = mutableSetOf<String>()
+        val ids = mutableSetOf<String>()
+        children(tree, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME)) { rows ->
+            while (rows.moveToNext()) {
+                if (ids.size >= EXPORT_SCAN_LIMIT) throw StorageIssue("文件夹中的项目太多，请换一个位置或使用另存为。")
+                check(ids.add(checkNotNull(rows.getString(0))))
+                used.add(checkNotNull(rows.getString(1)).lowercase(Locale.ROOT))
+            }
+        }
+        return exportBatch(names) { name ->
+            val filename = exportName(name.substringAfterLast('/').replace(unsafeName, "_"), used)
+            val uri = checkNotNull(DocumentsContract.createDocument(resolver, root(tree), "application/octet-stream", filename))
+            check(uri.authority == tree.authority && DocumentsContract.isTreeUri(uri) &&
+                DocumentsContract.getTreeDocumentId(uri) == DocumentsContract.getTreeDocumentId(tree) &&
+                DocumentsContract.getDocumentId(uri) != DocumentsContract.getTreeDocumentId(tree) &&
+                ids.add(DocumentsContract.getDocumentId(uri)))
+            used.add(filename.lowercase(Locale.ROOT))
+            try {
+                storage.export(name, uri)
+            } catch (e: Exception) {
+                // Delete only an explicitly created document with a new ID.
+                runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+                throw e
+            }
+        }
+    }
+}

@@ -2,11 +2,15 @@ package desk.transit
 
 import android.Manifest
 import android.app.Application
+import android.content.Context
 import android.content.pm.PackageManager.PERMISSION_GRANTED
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
-import java.net.NetworkInterface
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -20,7 +24,13 @@ import mobile.Mobile
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class SharedFile(val id: String, val name: String)
+data class SharedFile(val id: String, val name: String, val disabled: Boolean = false, val size: Long? = null)
+
+data class DeskSession(val name: String, val method: String, val lastSeenAt: String, val expiresAt: String)
+data class DeskEvent(val action: String, val ip: String, val createdAt: String, val detail: String)
+data class DeskMessage(val id: Long, val author: String, val body: String, val mine: Boolean)
+
+internal data class ImportTarget(val serviceId: String?, val running: Boolean, val managementId: String?)
 
 data class Transfer(
     val id: String, val fileName: String, val direction: String,
@@ -38,12 +48,29 @@ data class DeskState(
     val draining: Boolean = false,
     val active: Int = 0,
     val transfers: List<Transfer> = emptyList(),
-    val host: String = "127.0.0.1",
+    val host: String = "",
+    val autoHost: Boolean = true,
     val port: Int = 17878,
+    val networkHint: String? = null,
+    val passwordRequired: Boolean = false,
+    val visitorChat: Boolean = false,
+    val messages: List<DeskMessage> = emptyList(),
+    internal val managementId: String? = null,
+    val uploadMaxMB: Int = 102400,
+    val uploadMaxFileMB: Int = 102400,
+    val importing: Boolean = false,
     val interfaces: List<String> = emptyList(),
     val addresses: List<String> = emptyList(),
     val incoming: List<String> = emptyList(),
+    val exportFolder: String? = null,
+    val exportFolderIssue: String? = null,
+    val storageBusy: Boolean = false,
+    val importFolder: String? = null,
+    val folderFiles: List<FolderFile> = emptyList(),
     val files: List<SharedFile> = emptyList(),
+    val sessions: List<DeskSession> = emptyList(),
+    val events: List<DeskEvent> = emptyList(),
+    val activityError: String? = null,
     val error: String? = null,
     val message: String? = null,
     val link: String? = null,
@@ -52,8 +79,17 @@ data class DeskState(
     // A stopped Go listener does not mean Android has destroyed its service yet.
     val busy get() = changing || starting
     val stopping get() = draining || (serviceId != null && !starting && !running)
-    val canStart get() = ready && !busy && !running && !stopping && serviceId == null
+    val canStart get() = ready && !busy && !importing && !running && !stopping && serviceId == null
+    val canEdit get() = ready && !busy && !importing && !stopping && active == 0
+    val canImport get() = ready && !busy && !importing && !storageBusy && !stopping &&
+        (!running || (serviceId != null && managementId != null))
     val canCancelUploads get() = ready && !busy && serviceId != null && (running || draining)
+    internal val messageGeneration get() = managementId.takeIf { visitorChat && running && !stopping }
+
+    // An Apply restart may keep the Android service, and chat may be disabled.
+    // Bind copies to the actual host generation, not just the notification owner.
+    internal val importTarget get() = ImportTarget(serviceId, running, managementId)
+    internal fun sameImportTarget(target: ImportTarget): Boolean = ready && !stopping && !starting && importTarget == target
 
     internal fun releaseIfStopped(owner: String): DeskState =
         if (serviceId == owner && ready && !running && !draining) copy(serviceId = null, starting = false) else this
@@ -62,9 +98,25 @@ data class DeskState(
 interface DeskActions {
     fun start(host: String, port: Int)
     fun stop(owner: String?)
+    fun stopNow(owner: String?)
+    fun setPassword(password: String)
+    fun setVisitorChat(enabled: Boolean)
+    fun sendMessage(body: String)
+    fun refreshMessages()
+    fun setLimits(totalMB: Int, fileMB: Int)
+    fun setNetwork(host: String, port: Int)
+    fun toggle(id: String, enabled: Boolean)
+    fun rename(id: String, name: String)
+    fun shareIncoming(name: String)
     fun cancel(owner: String, id: String)
     fun refresh()
     fun pick()
+    fun pickFolder()
+    fun importSelected(ids: List<String>)
+    fun dismissFolder()
+    fun chooseExportFolder()
+    fun forgetExportFolder()
+    fun exportToFolder(names: List<String>)
     fun remove(id: String)
     fun export(name: String)
     fun link(id: String)
@@ -84,14 +136,28 @@ class DeskApplication : Application() {
 }
 
 private fun JSONArray?.strings() = if (this == null) emptyList() else List(length()) { getString(it) }
+private fun <T> JSONArray?.objects(convert: (JSONObject) -> T): List<T> =
+    if (this == null) emptyList() else List(length()) { convert(getJSONObject(it)) }
 
-// On Android, netlink access may be restricted even with INTERNET permission.
-private fun interfaces(): List<String>? = runCatching {
-    NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
-        .flatMap { it.inetAddresses.toList() }
-        .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress || it.isMulticastAddress }
-        .mapNotNull { it.hostAddress?.substringBefore('%') }
-}.getOrNull()
+internal const val NO_WIFI = "没有可用的局域网地址。请连接 Wi-Fi 后刷新，或选择仅本机。"
+private const val LOOPBACK = "127.0.0.1"
+
+// VPNs and cellular networks can also have private addresses. Only trust a
+// Wi-Fi link reported by Android, including LANs without Internet access.
+@Suppress("DEPRECATION")
+private fun Application.interfaces(): List<String> = runCatching {
+    val manager = checkNotNull(getSystemService(ConnectivityManager::class.java))
+    val networks = (listOfNotNull(manager.activeNetwork) + manager.allNetworks).distinct()
+    networks.flatMap { network ->
+        val caps = manager.getNetworkCapabilities(network)
+        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return@flatMap emptyList()
+        manager.getLinkProperties(network)?.linkAddresses.orEmpty().map { it.address }
+    }.filter { address ->
+        address is Inet4Address && address.isSiteLocalAddress ||
+            address is Inet6Address && (address.address[0].toInt() and 0xfe) == 0xfc
+    }.sortedBy { it is Inet6Address }.mapNotNull { it.hostAddress?.substringBefore('%') }.distinct()
+}.getOrDefault(emptyList()) + LOOPBACK
 
 // Go compresses IPv6 addresses; Android's NetworkInterface generally does not.
 private fun sameIP(a: String, b: String) = a == b || (':' in a && ':' in b &&
@@ -102,6 +168,10 @@ class Desk(private val app: Application) {
     private val operations = Mutex()
     private val client: Client by lazy { Mobile.open(app.filesDir.canonicalPath) }
     private val storage by lazy { PrivateFiles(app, File(app.filesDir.canonicalFile, "transit")) }
+    private val folders by lazy { DocumentFolders(app) }
+    private val folderOperations = Mutex()
+    @Volatile private var selection: FolderSelection? = null
+    private val network by lazy { app.getSharedPreferences("network", Context.MODE_PRIVATE) }
     private val current = MutableStateFlow(DeskState())
     val state = current.asStateFlow()
 
@@ -118,7 +188,7 @@ class Desk(private val app: Application) {
     }
 
     fun lanPermission(host: String): String? = when {
-        host == "127.0.0.1" -> null
+        host == LOOPBACK -> null
         Build.VERSION.SDK_INT >= 37 && app.applicationInfo.targetSdkVersion >= 37 -> "android.permission.ACCESS_LOCAL_NETWORK"
         Build.VERSION.SDK_INT == 36 -> Manifest.permission.NEARBY_WIFI_DEVICES
         else -> null
@@ -127,6 +197,7 @@ class Desk(private val app: Application) {
     private fun networkIssue(host: String, available: List<String>): String? {
         val permission = lanPermission(host)
         return when {
+            host.isBlank() || (host != LOOPBACK && available == listOf(LOOPBACK)) -> NO_WIFI
             permission != null && app.checkSelfPermission(permission) != PERMISSION_GRANTED ->
                 "没有局域网访问权限。请在系统设置中授权，或改用仅本机。"
             available.none { sameIP(host, it) } -> "所选 IP 地址已不可用，请重新选择网络。"
@@ -137,18 +208,37 @@ class Desk(private val app: Application) {
     private fun snapshot() {
         val root = JSONObject(client.snapshot())
         val settings = root.getJSONObject("settings")
-        val resources = settings.optJSONArray("resources") ?: JSONArray()
-        val files = List(resources.length()) { resources.getJSONObject(it) }
+        val sizes = root.optJSONObject("sizes")
+        val files = settings.optJSONArray("resources").objects { it }
             .filter { it.getString("type") == "file" }
-            .map { SharedFile(it.getString("id"), it.getString("name")) }
-        val host = settings.getString("host")
-        val available = (listOf("127.0.0.1") + (interfaces() ?: root.optJSONArray("interfaces").strings()))
-            .filterNot { it == "::1" || it.startsWith("127.") && it != "127.0.0.1" }
-            .map { if (sameIP(host, it)) host else it }.distinct()
+            .map { item ->
+                val id = item.getString("id")
+                SharedFile(id, item.getString("name"), item.optBoolean("disabled"), sizes?.optLong(id, -1L)?.takeIf { it >= 0 })
+            }
+        val bound = settings.getString("host")
+        // The Go listener always uses a concrete IP. Remember which bind was
+        // resolved automatically without treating an explicit loopback as LAN.
+        val auto = settings.getBoolean("autoHost") || (bound != LOOPBACK &&
+            network.getString("automaticAddress", null)?.let { sameIP(bound, it) } == true)
+        val available = app.interfaces().map { if (sameIP(bound, it)) bound else it }
+        val host = when {
+            root.getBoolean("running") || root.getBoolean("stopping") || !auto -> bound
+            else -> available.firstOrNull { it != LOOPBACK }.orEmpty()
+        }
         val issue = if (root.getBoolean("running")) networkIssue(host, available) else null
         if (issue != null) client.stop() // Serialized with Start and Stop by operations.
         val running = root.getBoolean("running") && issue == null
         val stopping = root.getBoolean("stopping") || issue != null
+        val chat = settings.optBoolean("visitorChat")
+        val managementId = root.optString("managementId").takeIf { !stopping && it.isNotBlank() }
+        val generation = managementId.takeIf { running && chat }
+        val activity = root.optJSONObject("activity").takeIf { running }
+        val sessions = activity?.optJSONArray("sessions").objects {
+            DeskSession(it.optString("name"), it.optString("method"), it.optString("lastSeenAt"), it.optString("expiresAt"))
+        }
+        val events = activity?.optJSONArray("events").objects {
+            DeskEvent(it.optString("action"), it.optString("ip"), it.optString("createdAt"), it.optString("detail"))
+        }
         val entries = root.getJSONArray("transfers")
         val transfers = List(entries.length()) { index ->
             val item = entries.getJSONObject(index)
@@ -160,14 +250,25 @@ class Desk(private val app: Application) {
             it.copy(
                 ready = true, running = running, draining = stopping, active = root.optInt("active"),
                 starting = it.starting && !running && !stopping,
-                message = if (issue != null) "传输服务已停止。$issue" else it.message,
+                message = if (issue != null) "正在停止共享。$issue" else it.message,
                 transfers = transfers,
-                host = host, port = settings.getInt("port"),
+                host = host, autoHost = auto, port = settings.getInt("port"),
+                networkHint = when {
+                    host.isEmpty() -> NO_WIFI
+                    host !in available -> "所选 IP 地址已不可用，请在网络设置中重新选择。"
+                    else -> null
+                },
+                passwordRequired = settings.getString("access") == "password",
+                visitorChat = chat, managementId = managementId,
+                messages = if (generation != null && generation == it.messageGeneration) it.messages else emptyList(),
+                uploadMaxMB = settings.getInt("uploadMaxMB"), uploadMaxFileMB = settings.getInt("uploadMaxFileMB"),
                 interfaces = available, addresses = if (running) root.optJSONArray("addresses").strings() else emptyList(),
                 incoming = incoming ?: it.incoming, files = files,
+                sessions = sessions, events = events,
+                activityError = root.optString("activityError").takeIf { text -> running && text.isNotBlank() },
                 error = root.optString("error").takeUnless { text -> text.isBlank() || text == "null" }
                     ?: if (incoming == null) "暂时无法读取收件箱，请刷新重试。" else null,
-                link = it.link?.takeIf { running && !stopping },
+                link = if (running && !stopping && managementId == it.managementId) it.link else null,
             )
         }
     }
@@ -179,7 +280,8 @@ class Desk(private val app: Application) {
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            current.update { it.copy(ready = false, error = "暂时无法读取服务状态。", link = null) }
+            current.update { it.copy(ready = false, error = "暂时无法读取共享状态，请刷新重试。", link = null,
+                messages = emptyList(), managementId = null) }
             return
         }
         if (releaseOwner != null) current.update { it.releaseIfStopped(releaseOwner) }
@@ -192,16 +294,111 @@ class Desk(private val app: Application) {
         }
     }
 
-    fun refresh() { scope.launch { poll() } }
+    fun refresh() {
+        scope.launch { poll() }
+        scope.launch { folderOperations.withLock { refreshFolder() } }
+    }
 
-    private suspend fun change(owner: String? = null, release: Boolean = false, action: () -> Unit) = withContext(Dispatchers.IO) {
+    private fun refreshFolder() {
+        val status = folders.status()
+        current.update { it.copy(exportFolder = status.name, exportFolderIssue = status.issue) }
+    }
+
+    // A document provider can be remote or temporarily unavailable. Never
+    // hold the host operations mutex while calling it, including at startup.
+    private fun folderWork(action: () -> Unit) {
+        while (true) {
+            val state = current.value
+            if (state.storageBusy) return
+            if (current.compareAndSet(state, state.copy(storageBusy = true))) break
+        }
+        scope.launch {
+            try {
+                folderOperations.withLock {
+                    try {
+                        action()
+                    } finally {
+                        refreshFolder()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: StorageIssue) {
+                message(e.message)
+            } catch (_: Exception) {
+                message("无法使用此文件夹，请重新授权或改用文件选择器。")
+            } finally {
+                current.update { it.copy(storageBusy = false) }
+            }
+        }
+    }
+
+    fun rememberFolder(uri: Uri, flags: Int) = folderWork {
+        folders.remember(uri, flags)
+        message("已保存导出位置。")
+    }
+
+    fun forgetExportFolder() = folderWork {
+        folders.forget()
+        message("已撤销文件夹授权。")
+    }
+
+    fun exportToFolder(names: List<String>) {
+        val requested = names.distinct()
+        if (requested.size !in 1..100 || !current.value.incoming.containsAll(requested)) {
+            message("请从收件箱选择 1 至 100 个文件。")
+            return
+        }
+        folderWork { message(folders.export(requested, storage)) }
+    }
+
+    fun selectFolder(uri: Uri, flags: Int) = folderWork {
+        val result = folders.select(uri, flags)
+        selection = result
+        current.update { it.copy(importFolder = result.name, folderFiles = result.files) }
+        if (result.truncated) message("仅列出本层前 200 项中的可读文件。其他文件请用文件选择器导入。")
+    }
+
+    fun dismissFolder() {
+        selection = null
+        current.update { it.copy(importFolder = null, folderFiles = emptyList()) }
+    }
+
+    fun importSelected(ids: List<String>) {
+        val pending = selection ?: return
+        val requested = ids.toList()
+        if (requested.size !in 1..100) {
+            message("请选择 1 至 100 个文件。")
+            return
+        }
+        // Reserve before querying the provider, not after a potentially slow
+        // re-list, so the selection cannot be applied to a replacement service.
+        val started = importFiles {
+            try {
+                folderOperations.withLock { folders.selected(pending, requested) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: StorageIssue) {
+                throw e
+            } catch (_: Exception) {
+                throw StorageIssue("无法读取所选文件，请重新选择。")
+            }
+        }
+        if (started) dismissFolder()
+    }
+
+    private suspend fun change(owner: String? = null, release: Boolean = false, action: () -> Unit): Boolean = withContext(Dispatchers.IO) {
         operations.withLock {
-            if (owner != null && current.value.serviceId != owner) return@withLock
+            if (owner != null && current.value.serviceId != owner) return@withLock false
             current.update { it.copy(changing = true) }
             try {
                 action()
+                true
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 message(e.message ?: "操作失败，请重试。")
+                false
             } finally {
                 try {
                     observe(if (release) owner else null)
@@ -213,17 +410,40 @@ class Desk(private val app: Application) {
     }
 
     suspend fun start(owner: String, host: String, port: Int) = change(owner) {
-        networkIssue(host, current.value.interfaces)?.let { error(it) }
-        client.configure(host, port)
+        networkIssue(host, app.interfaces())?.let { error(it) }
+        val state = current.value
+        bind(host, port, state.autoHost && sameIP(state.host, host))
         client.start()
     }
 
+    private fun bind(host: String, port: Int, automatic: Boolean) {
+        client.configure(host, port)
+        val selected = host.takeIf { automatic && it != LOOPBACK }
+        if (!network.edit().putString("automaticAddress", selected).commit()) {
+            message("未能保存网络偏好，请在下次开启前确认地址。")
+        }
+    }
+
+    fun setNetwork(host: String, port: Int) = edit {
+        val automatic = host.isEmpty()
+        val state = current.value
+        if (automatic && !state.running) {
+            client.configureAuto(port)
+        } else {
+            val available = app.interfaces()
+            val address = if (automatic) available.firstOrNull { it != LOOPBACK }.orEmpty() else host
+            if (state.running) networkIssue(address, available)?.let { error(it) }
+            check(available.any { sameIP(address, it) }) { "所选 IP 地址已不可用，请重新选择。" }
+            bind(address, port, automatic)
+        }
+    }
+
     // Capture ownership before dispatch. A delayed command must not stop the next host.
-    fun stop(owner: String?, release: Boolean = false) = scope.launch {
+    fun stop(owner: String?, release: Boolean = false, immediate: Boolean = false) = scope.launch {
         if (owner == null) return@launch
         change(owner, release) {
             dismissLink()
-            client.stop()
+            if (immediate) client.stopNow() else client.stop()
         }
         // While alive, TransferService polls the host. After destruction this
         // job keeps draining uploads cancellable, even across failed reads.
@@ -252,16 +472,110 @@ class Desk(private val app: Application) {
     }
 
     fun include(uris: List<Uri>) {
+        // Explicit confirmation (ACTION_SEND) targets the current instance.
+        includePicked(uris, current.value.importTarget)
+    }
+
+    internal fun includePicked(uris: List<Uri>, target: ImportTarget?): Boolean {
+        if (uris.isEmpty()) return false
+        if (target == null) {
+            message("未导入文件，请重新选择。")
+            return false
+        }
+        val sources = uris.distinct().map { ShareSource.Document(it) }
+        return importFiles(target) { sources }
+    }
+    fun shareIncoming(name: String) { importFiles { listOf(ShareSource.Incoming(name)) } }
+
+    private fun importFiles(
+        target: ImportTarget = current.value.importTarget,
+        resolve: suspend () -> List<ShareSource>,
+    ): Boolean {
+        while (true) {
+            val state = current.value
+            if (!state.canImport || !state.sameImportTarget(target)) {
+                message(when {
+                    state.stopping -> "共享正在停止，请稍后再导入。"
+                    state.busy || state.storageBusy || state.importing -> "请等当前操作结束后再导入。"
+                    else -> "共享状态已改变，请重新导入。"
+                })
+                return false
+            }
+            if (current.compareAndSet(state, state.copy(importing = true))) break
+        }
+        scope.launch {
+            try {
+                // Provider reads can block. Only hold the operation lock when
+                // publishing; Stop and cancellation must remain available.
+                val sources = resolve()
+                storage.importCopies(sources, client::canDiscardCopy) { copies ->
+                    change {
+                        observe()
+                        check(current.value.sameImportTarget(target)) {
+                            "共享状态已改变，请重新导入。"
+                        }
+                        client.include(JSONArray(copies).toString())
+                        message(if (sources.first() is ShareSource.Incoming) "已将副本加入共享。" else "已导入 ${sources.size} 个文件。")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message(e.message ?: "导入失败，请重试。")
+            } finally {
+                current.update { it.copy(importing = false) }
+            }
+        }
+        return true
+    }
+
+    private fun edit(action: () -> Unit) {
         scope.launch {
             change {
-                check(!current.value.running && !current.value.stopping) { "请先停止传输服务。" }
-                storage.importCopies(uris) { client.include(JSONArray(it).toString()) }
-                message("已导入 ${uris.size} 个文件。")
+                check(!current.value.stopping && !current.value.importing) { "请等当前操作结束后再试。" }
+                check(current.value.active == 0) { "请等当前传输结束后再修改。" }
+                action()
+                dismissLink() // Applying settings replaces the temporary-link store.
             }
         }
     }
 
-    fun remove(id: String) { scope.launch { change { client.remove(id) } } }
+    fun remove(id: String) = edit { client.remove(id) }
+    fun toggle(id: String, enabled: Boolean) = edit { client.toggle(id, enabled) }
+    fun rename(id: String, name: String) = edit { client.rename(id, name) }
+    fun setPassword(password: String) = edit {
+        client.setPassword(password)
+        message(if (password.isEmpty()) "已取消访问密码。" else "已设置访问密码。")
+    }
+    fun setVisitorChat(enabled: Boolean) = edit { client.setVisitorChat(enabled) }
+    fun sendMessage(body: String) = loadMessages(body)
+    fun refreshMessages() = loadMessages(null)
+
+    private fun loadMessages(body: String?) {
+        val state = current.value
+        val owner = state.serviceId ?: return
+        val generation = state.messageGeneration ?: return
+        scope.launch {
+            change(owner) {
+                // An Apply restart can keep the foreground service ID while
+                // replacing the entire visitor store. Never rebind a send.
+                check(current.value.messageGeneration == generation) { "共享已重新开启，请刷新消息。" }
+                if (body != null) client.sendMessage(generation, body)
+                val items = try {
+                    JSONArray(client.messages(generation)).objects {
+                        DeskMessage(it.getLong("id"), it.getString("author"), it.getString("body"), it.getBoolean("mine"))
+                    }
+                } catch (_: Exception) {
+                    error(if (body == null) "暂时无法读取消息，请刷新重试。" else "消息已发送，请稍后刷新查看。")
+                }
+                current.update { if (it.messageGeneration == generation) it.copy(messages = items) else it }
+            }
+        }
+    }
+    fun setLimits(totalMB: Int, fileMB: Int) = edit {
+        client.setLimits(totalMB, fileMB)
+        message("已更新上传限制。")
+    }
 
     fun export(name: String, uri: Uri) {
         // A slow or remote document provider must not block Stop or status updates.
@@ -269,8 +583,8 @@ class Desk(private val app: Application) {
             try {
                 storage.export(name, uri)
                 message("已导出 $name。")
-            } catch (_: Exception) {
-                message("导出失败，请检查文件和保存位置后重试。")
+            } catch (e: Exception) {
+                message(if (e.outOfSpace()) "导出位置空间不足，请选择其他位置。" else "导出失败，请检查文件和保存位置后重试。")
             }
         }
     }
@@ -278,7 +592,7 @@ class Desk(private val app: Application) {
     fun link(id: String) {
         scope.launch {
             change {
-                val base = checkNotNull(current.value.addresses.firstOrNull()) { "请先启动传输服务。" }
+                val base = checkNotNull(current.value.addresses.firstOrNull()) { "请先开启共享。" }
                 val path = client.link(id)
                 current.update { it.copy(link = base.trimEnd('/') + path) }
             }

@@ -9,7 +9,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <application android:name=".DeskApplication" android:allowBackup="false"
-        android:icon="@drawable/ic_transfer" android:label="文件传输台"
+        android:icon="@mipmap/ic_launcher" android:label="文件传输台"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
             <intent-filter>

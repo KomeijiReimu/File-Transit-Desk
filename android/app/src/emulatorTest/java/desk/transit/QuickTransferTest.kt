@@ -13,12 +13,13 @@ import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.StatFs
 import android.provider.MediaStore
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
-import androidx.compose.ui.graphics.asAndroidBitmap
+import android.view.KeyEvent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -34,6 +35,7 @@ import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import mobile.Mobile
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Rule
 import org.junit.Test
@@ -63,6 +65,8 @@ class QuickTransferTest {
         PAUSE_OPEN, PAUSE_LEASE, PAUSE_SEND, PAUSE_REGISTER, DRAIN, CONFIRM_CANCEL,
         SHARE_SEND, SHARE_PENDING, SHARE_CONFIRM, SHARE_COPY, SHARE_CLEANUP,
         EXPORT_PICK, EXPORT_BYTES, EXPORT_CLEANUP,
+        VISIT, PASSWORD, OPEN_ACCESS, LIMITS, LIVE_FILES, IMMEDIATE_STOP, LEGACY_INBOX,
+        NETWORK, VISITOR_SCREEN, INBOX_SCREEN, ACTIVITY, FILE_CONTROLS, SHARE_INCOMING, SAF_FOLDER, VISITOR_CHAT,
     }
 
     private enum class Failure {
@@ -162,16 +166,24 @@ class QuickTransferTest {
 
     private fun classify(connection: HttpURLConnection): Failure = when (connection.responseCode) {
         400 -> {
-            val message = runCatching {
-                val bytes = ByteArray(2048)
-                val count = checkNotNull(connection.errorStream).use { it.read(bytes) }
-                JSONObject(String(bytes, 0, count, Charsets.UTF_8)).optString("error")
+            val code = runCatching {
+                val body = checkNotNull(connection.errorStream).bufferedReader().use { reader ->
+                    val buffer = CharArray(2048)
+                    var count = 0
+                    while (count < buffer.size) {
+                        val n = reader.read(buffer, count, buffer.size - count)
+                        if (n <= 0) break
+                        count += n
+                    }
+                    String(buffer, 0, count)
+                }
+                JSONObject(body).optString("code")
             }.getOrNull()
-            when (message) {
-                "上传请求格式不正确，请重新选择文件后再试。" -> Failure.HTTP_400_FORMAT
-                "上传请求流不可用，请使用直连后端上传。", "原始上传请求流不可用，请使用直连后端上传。" -> Failure.HTTP_400_STREAM
-                "上传请求读取失败，请重试。" -> Failure.HTTP_400_READ
-                "上传内容大小与票据不一致。" -> Failure.HTTP_400_SIZE
+            when (code) {
+                "upload_invalid_format" -> Failure.HTTP_400_FORMAT
+                "upload_stream_unavailable" -> Failure.HTTP_400_STREAM
+                "upload_read_failed" -> Failure.HTTP_400_READ
+                "upload_size_mismatch" -> Failure.HTTP_400_SIZE
                 else -> Failure.HTTP_400
             }
         }
@@ -197,9 +209,31 @@ class QuickTransferTest {
         ui.waitForIdle()
     }
 
+    // Include the actual settings dialog and app window, but only on an
+    // emulator with our app in front, synthetic data and a loopback listener.
+    private fun screenshot(name: String) {
+        ui.waitForIdle()
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        check(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        ui.waitUntil(timeoutMillis = 5_000) {
+            automation.rootInActiveWindow?.packageName?.toString() == app.packageName
+        }
+        check(state.host == "127.0.0.1" && !state.autoHost && state.link == null && !state.passwordRequired)
+        check(state.addresses.all { it == base } && state.interfaces.all { it == "127.0.0.1" || it.startsWith("10.0.2.") })
+        val image = checkNotNull(automation.takeScreenshot())
+        try {
+            File(app.filesDir, "acceptance-$name.png").outputStream().use {
+                check(image.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+        } finally {
+            image.recycle()
+        }
+    }
+
     private fun request(
         path: String, body: ByteArray? = null, type: String = "application/json",
         status: Int = 200, bearer: String? = null, phase: Phase = currentPhase,
+        cookie: String? = null, saveCookie: ((String) -> Unit)? = null,
     ): ByteArray {
         check(path.startsWith('/') && !path.startsWith("//"))
         val connection = URL(base + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection
@@ -209,7 +243,9 @@ class QuickTransferTest {
             connection.readTimeout = 10000
             connection.setRequestProperty("Connection", "close")
             if (bearer != null) connection.setRequestProperty("Authorization", "Bearer $bearer")
+            if (cookie != null) connection.setRequestProperty("Cookie", cookie)
             if (body != null) {
+                if (path.startsWith("/api/")) connection.setRequestProperty("Origin", base)
                 connection.requestMethod = "POST"
                 connection.doOutput = true
                 connection.setFixedLengthStreamingMode(body.size)
@@ -219,9 +255,104 @@ class QuickTransferTest {
             val code = connection.responseCode
             report.appendText("cycle=$cycle phase=$phase http=${code.takeIf { it in 100..599 } ?: 0}\n")
             if (code != status) throw HttpFailure(classify(connection))
+            saveCookie?.invoke(checkNotNull(connection.getHeaderField("Set-Cookie")).substringBefore(';'))
             return if (status >= 400) byteArrayOf() else connection.inputStream.use { it.readBytes() }
         } finally {
             connection.disconnect()
+        }
+    }
+
+    private fun visit(password: String = ""): String {
+        var cookie = ""
+        val body = JSONObject().put("password", password).toString().toByteArray()
+        val result = JSONObject(request("/api/auth/visit", body, saveCookie = { cookie = it }).decodeToString())
+        check(result.getBoolean("authenticated") && result.getString("role") == "user" && cookie.isNotEmpty())
+        return cookie
+    }
+
+    private fun checkVisitorAccess() {
+        val owner = checkNotNull(state.serviceId)
+        val pickedBeforeRestart = state.importTarget
+        val initial = step(Phase.VISIT) {
+            check(request("/").isNotEmpty())
+            check(JSONObject(request("/api/auth/options").decodeToString()).getString("access") == "open")
+            val cookie = visit()
+            val resources = JSONArray(request("/api/dirs", cookie = cookie).decodeToString())
+            check(resources.length() == 2)
+            val inbox = List(resources.length()) { resources.getJSONObject(it) }.single { it.getString("id") == "inbox" }
+            check(inbox.getBoolean("allowUpload") && !inbox.getBoolean("allowDownload") && !inbox.has("root"))
+            cookie
+        }
+        step(Phase.ACTIVITY) {
+            desk.refresh()
+            await { state.sessions.any { it.method == "visitor" } && state.events.any { it.action == "dirs" } }
+            check(state.activityError == null)
+        }
+        step(Phase.PASSWORD) {
+            desk.setPassword("1234")
+            await { state.running && state.passwordRequired && !state.busy }
+            request("/api/dirs", cookie = initial, status = 401)
+            request("/api/auth/visit", "{}".toByteArray(), status = 401)
+            request("/api/dirs", cookie = visit("1234"))
+            token("inbox", "upload")
+        }
+        step(Phase.LIMITS) {
+            desk.setLimits(32, 16)
+            await { state.running && state.uploadMaxMB == 32 && state.uploadMaxFileMB == 16 && !state.busy }
+            check(state.passwordRequired)
+            val limits = JSONObject(request("/api/upload-policy", cookie = visit("1234")).decodeToString())
+            check(limits.getInt("uploadMaxMB") == 32 && limits.getInt("uploadMaxFileMB") == 16)
+        }
+        step(Phase.FILE_CONTROLS) {
+            val file = state.files.single()
+            check(file.size == payload.size.toLong() && !file.disabled)
+            desk.rename(file.id, "renamed.txt")
+            await { state.canEdit && state.files.single().name == "renamed.txt" }
+            desk.toggle(file.id, false)
+            await { state.running && state.canEdit && state.files.single().disabled }
+            val visible = JSONArray(request("/api/dirs", cookie = visit("1234")).decodeToString())
+            check(visible.length() == 1 && visible.getJSONObject(0).getString("id") == "inbox")
+            desk.toggle(file.id, true)
+            await { state.running && state.canEdit && !state.files.single().disabled }
+            desk.rename(file.id, file.name)
+            await { state.canEdit && state.files.single() == file }
+        }
+        step(Phase.OPEN_ACCESS) {
+            desk.setPassword("")
+            await { state.running && !state.passwordRequired && !state.busy }
+            request("/api/dirs", cookie = visit())
+        }
+        step(Phase.VISITOR_CHAT) {
+            check(!state.visitorChat && state.messages.isEmpty())
+            desk.setVisitorChat(true)
+            await { state.running && !state.busy && state.visitorChat }
+            desk.sendMessage("fixture")
+            await { !state.busy && state.messages.singleOrNull()?.body == "fixture" }
+            check(state.messages.single().mine && state.messages.single().author == "我")
+            desk.setVisitorChat(false)
+            await { state.running && !state.busy && !state.visitorChat && state.messages.isEmpty() }
+        }
+        step(Phase.LIVE_FILES) {
+            val name = "live-${UUID.randomUUID()}.txt"
+            val uri = createDownload(name)
+            try {
+                checkNotNull(app.contentResolver.openOutputStream(uri)).use { it.write(payload) }
+                // Password and chat edits replaced the listener but not its
+                // foreground service. A late picker result must not publish.
+                check(state.serviceId == owner && state.managementId != pickedBeforeRestart.managementId)
+                check(state.canImport && !desk.includePicked(listOf(uri), pickedBeforeRestart))
+                check(!state.importing && state.files.none { it.name == name })
+                // Explicitly confirming the same source now is still allowed.
+                desk.include(listOf(uri))
+                await { state.running && state.canEdit && state.files.any { it.name == name } }
+                val id = state.files.single { it.name == name }.id
+                token(id, "download")
+                desk.remove(id)
+                await { state.running && state.canEdit && state.files.none { it.id == id } }
+                check(state.serviceId == owner && state.addresses == listOf(base))
+            } finally {
+                check(app.contentResolver.delete(uri, null, null) == 1)
+            }
         }
     }
 
@@ -295,6 +426,26 @@ class QuickTransferTest {
 
     private val pausedName = "paused.txt"
 
+    private fun addDuringUpload(name: String, upload: String): SharedFile {
+        val before = state
+        check(before.canImport && !before.canEdit && before.managementId != null && before.messageGeneration == null)
+        val activeId = before.transfers.single { it.fileName == pausedName }.id
+        val cookie = visit()
+        val existing = token(before.files.single().id, "download")
+        val ticket = JSONObject(request("$existing/download-lease", byteArrayOf()).decodeToString()).getString("url")
+        desk.shareIncoming(name)
+        await { state.canImport && state.files.any { it.name == name } }
+        val added = state.files.single { it.name == name }
+        check(state.sameImportTarget(before.importTarget) && !state.canEdit && state.files.containsAll(before.files))
+        val visible = JSONArray(request("/api/dirs", cookie = cookie).decodeToString())
+        check((0 until visible.length()).any { visible.getJSONObject(it).getString("id") == added.id })
+        check(JSONObject(request("$upload/info").decodeToString()).getBoolean("valid"))
+        check(ticket.startsWith("/t/") && request(ticket).contentEquals(payload))
+        desk.refresh()
+        await { state.transfers.any { it.id == activeId && it.fileName == pausedName && it.canCancel } }
+        return added
+    }
+
     private fun pauseUpload(socket: SocketChannel, upload: String) {
         val size = 8 * 1024 * 1024
         val lease = step(Phase.PAUSE_LEASE) {
@@ -325,9 +476,9 @@ class QuickTransferTest {
     private fun cancelDuringDrain() {
         step(Phase.DRAIN) {
             await { state.draining && !state.busy && state.transfers.any { it.fileName == pausedName && it.canCancel } }
-            check(!state.running && !state.canStart && state.serviceId != null)
-            ui.onNodeWithText("停止服务").assertIsNotEnabled()
-            ui.onNodeWithText("生成收件链接").assertIsNotEnabled()
+            check(!state.running && !state.canStart && !state.canImport && state.serviceId != null)
+            ui.onAllNodes(hasText("停止共享") and isEnabled()).assertCountEquals(0)
+            ui.onAllNodes(hasText("生成收件链接") and isEnabled()).assertCountEquals(0)
             ui.onNodeWithContentDescription("取消上传：$pausedName").assertIsEnabled().performClick()
         }
         step(Phase.CONFIRM_CANCEL) {
@@ -357,8 +508,14 @@ class QuickTransferTest {
         }))
         try {
             checkNotNull(resolver.openOutputStream(uri)).use { it.write(payload) }
-            desk.include(listOf(uri))
-            await { !state.busy && state.files.size == 1 }
+            val target = state.importTarget
+            check(state.canImport && !target.running && target.serviceId == null)
+            check(!desk.includePicked(emptyList(), target))
+            check(!desk.includePicked(listOf(uri), null))
+            check(!desk.includePicked(listOf(uri), target.copy(managementId = "obsolete")))
+            check(state.files.isEmpty() && !state.importing)
+            check(desk.includePicked(listOf(uri, uri), target))
+            await { state.canEdit && state.files.size == 1 }
         } finally {
             resolver.delete(uri, null, null)
         }
@@ -369,6 +526,15 @@ class QuickTransferTest {
         check(failed.serviceId == "old" && !failed.canStart)
         val running = failed.copy(ready = true, running = true).releaseIfStopped("old")
         check(running.serviceId == "old")
+        val moving = running.copy(active = 1, managementId = "first")
+        check(moving.canImport && !moving.canEdit && moving.messageGeneration == null)
+        check(!moving.copy(changing = true).canImport && !moving.copy(storageBusy = true).canImport)
+        check(!moving.copy(importing = true).canImport && !moving.copy(draining = true).canImport)
+        val target = moving.importTarget
+        check(moving.copy(active = 0).sameImportTarget(target))
+        check(!moving.copy(serviceId = "new").sameImportTarget(target))
+        check(!moving.copy(managementId = "second").sameImportTarget(target))
+        check(!moving.copy(running = false, serviceId = null).sameImportTarget(target))
         val draining = running.copy(running = false, draining = true).releaseIfStopped("old")
         check(draining.serviceId == "old" && draining.canCancelUploads && !draining.canStart)
         val stopped = draining.copy(draining = false).releaseIfStopped("old")
@@ -421,7 +587,7 @@ class QuickTransferTest {
             }
             step(Phase.SHARE_CONFIRM) {
                 ui.onNodeWithText("确认导入").performClick()
-                await { !state.busy && state.files.size == before.size + 1 }
+                await { state.canEdit && state.files.size == before.size + 1 }
                 ui.onNodeWithText("确认导入").assertDoesNotExist()
                 check(state.canStart && state.files.containsAll(before))
                 check((state.files - before.toSet()).single().name == name)
@@ -465,10 +631,15 @@ class QuickTransferTest {
                 }
                 instrumentation.addMonitor(monitor)
                 try {
-                    val list = ui.onNode(hasScrollToIndexAction())
-                    list.performScrollToNode(hasText("收件箱"))
-                    ui.onNodeWithText("收件箱").performClick()
-                    list.performScrollToNode(hasContentDescription("导出：$name"))
+                    ui.onNodeWithTag("inbox-tab").performClick()
+                    val export = hasContentDescription("导出：$name")
+                    if (ui.onAllNodes(export).fetchSemanticsNodes().isEmpty()) {
+                        ui.onNode(hasScrollToIndexAction()).performScrollToNode(export)
+                    }
+                    step(Phase.INBOX_SCREEN) {
+                        ui.onNode(export).performScrollTo().assertIsDisplayed()
+                        screenshot("inbox")
+                    }
                     ui.onNodeWithContentDescription("导出：$name").assertIsEnabled().performClick()
                     await {
                         picked.get() && app.contentResolver.query(destination, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use {
@@ -481,7 +652,37 @@ class QuickTransferTest {
                 } finally {
                     instrumentation.removeMonitor(monitor)
                 }
-                check(File(app.filesDir, "transit/inbox/$name").readBytes().contentEquals(payload))
+                check(File(app.filesDir, "transit/desk-inbox/$name").readBytes().contentEquals(payload))
+                step(Phase.SHARE_INCOMING) {
+                    desk.shareIncoming(name)
+                    await { state.canEdit && state.files.any { it.name == name } }
+                    val added = state.files.single { it.name == name }
+                    val copy = checkNotNull(File(app.filesDir, "transit/outbox").listFiles())
+                        .map { File(it, name) }.single { it.isFile }
+                    check(copy.readBytes().contentEquals(payload))
+                    desk.remove(added.id)
+                    await { state.canEdit && added !in state.files }
+                    check(!copy.exists() && File(app.filesDir, "transit/desk-inbox/$name").readBytes().contentEquals(payload))
+                }
+                step(Phase.LEGACY_INBOX) {
+                    val legacy = File(app.filesDir, "transit/inbox/$name")
+                    val bytes = "legacy".toByteArray()
+                    check(legacy.createNewFile())
+                    try {
+                        legacy.writeBytes(bytes)
+                        desk.refresh()
+                        await { name in state.incoming && "旧收件箱/$name" in state.incoming }
+                        val storage = PrivateFiles(app, File(app.filesDir.canonicalFile, "transit"))
+                        storage.export("旧收件箱/$name", destination)
+                        checkNotNull(app.contentResolver.openInputStream(destination)).use {
+                            check(it.readBytes().contentEquals(bytes))
+                        }
+                        check(runCatching { storage.export("旧收件箱/../desk-inbox/$name", destination) }.isFailure)
+                    } finally {
+                        check(legacy.delete())
+                        desk.refresh()
+                    }
+                }
             }
         } finally {
             step(Phase.EXPORT_CLEANUP) { check(app.contentResolver.delete(destination, null, null) == 1) }
@@ -493,7 +694,8 @@ class QuickTransferTest {
         step(Phase.READY) {
             checkRecoveryGuards()
             await { state.ready && !state.busy }
-            check(!state.running && state.host == "127.0.0.1" && state.files.isEmpty())
+            check(!state.running && !state.passwordRequired && state.files.isEmpty() && state.incoming.isEmpty())
+            check(state.host != "127.0.0.1" && (state.host.isEmpty() && state.networkHint != null || state.host in state.interfaces))
             check(app.checkSelfPermission(Manifest.permission.INTERNET) == PERMISSION_GRANTED)
             check(app.checkSelfPermission(Manifest.permission.ACCESS_NETWORK_STATE) == PERMISSION_GRANTED)
             check(app.checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PERMISSION_GRANTED)
@@ -501,13 +703,14 @@ class QuickTransferTest {
             check(version.matches(Regex("3\\.[0-9]+\\.[0-9]+")))
             report.appendText("sqlite=$version\nloopback_without_nearby_permission=true\n")
         }
-        step(Phase.SCREENSHOT) {
-            ui.onNodeWithText("启动服务").assertIsDisplayed().assertIsEnabled()
-            // Capture only the fresh, empty Compose root, before creating any tokens.
-            val image = ui.onRoot().captureToImage().asAndroidBitmap()
-            File(app.filesDir, "acceptance-compose.png").outputStream().use {
-                check(image.compress(Bitmap.CompressFormat.PNG, 100, it))
-            }
+        step(Phase.NETWORK) {
+            ui.onNodeWithText("开启共享").assertIsDisplayed().assertIsEnabled()
+            desk.setNetwork("127.0.0.1", 17878)
+            await { state.canStart && state.host == "127.0.0.1" && !state.autoHost }
+            desk.setNetwork("", 17879)
+            await { state.canStart && state.autoHost && state.port == 17879 && state.host != "127.0.0.1" }
+            desk.setNetwork("127.0.0.1", 17878)
+            await { state.canStart && state.host == "127.0.0.1" && !state.autoHost && state.port == 17878 }
         }
         probeStorage()
         step(Phase.IMPORT) { importFixture() }
@@ -517,13 +720,13 @@ class QuickTransferTest {
         repeat(5) { round ->
             cycle = round + 1
             step(Phase.START) {
-                ui.onNodeWithText("启动服务").assertIsEnabled().performClick()
+                ui.onNodeWithText("开启共享").assertIsEnabled().performClick()
                 await {
                     val notice = foreground
                     state.running && !state.busy && notice?.actions?.singleOrNull()?.actionIntent != null &&
                         notice?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.startsWith(base) == true
                 }
-                ui.onNodeWithText("服务运行中").assertIsDisplayed()
+                ui.onNodeWithText("共享中").assertIsDisplayed()
                 check(state.addresses == listOf(base))
                 check(state.serviceId != null && !state.canStart)
                 val stopAction = checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent)
@@ -539,7 +742,23 @@ class QuickTransferTest {
                 previousStop = stopAction
             }
             step(Phase.HEALTH) { request("/api/health") }
-            step(Phase.QUICK_GUARD) { request("/api/dirs", status = 404) }
+            step(Phase.QUICK_GUARD) {
+                request("/api/dirs", status = 401)
+                request("/api/config", status = 404)
+            }
+            if (round == 0) {
+                step(Phase.SCREENSHOT) { screenshot("compose") }
+                step(Phase.VISITOR_SCREEN) {
+                    val previousFiles = state.files
+                    ui.onNodeWithTag("visitor-settings").performClick()
+                    ui.onNodeWithText("上传限制").assertIsDisplayed()
+                    screenshot("visitor")
+                    InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    ui.onNodeWithText("停止共享").assertIsEnabled()
+                    check(state.running && state.files == previousFiles && state.host == "127.0.0.1" && !state.autoHost)
+                }
+                checkVisitorAccess()
+            }
             previous?.let { old ->
                 step(Phase.OLD_TOKEN) { check(!JSONObject(request("$old/info").decodeToString()).getBoolean("valid")) }
             }
@@ -547,24 +766,29 @@ class QuickTransferTest {
             previous = upload
             val name = "inbound-$round.txt"
             if (round % 2 == 0) rawUpload(upload, name) else multipartUpload(upload, name)
-            step(Phase.INBOX) { check(File(app.filesDir, "transit/inbox/$name").readBytes().contentEquals(payload)) }
+            step(Phase.INBOX) { check(File(app.filesDir, "transit/desk-inbox/$name").readBytes().contentEquals(payload)) }
             val download = step(Phase.DOWNLOAD_TOKEN) { token(state.files.single().id, "download") }
             val url = step(Phase.DOWNLOAD_LEASE) {
                 JSONObject(request("$download/download-lease", byteArrayOf()).decodeToString()).getString("url")
             }
             step(Phase.DOWNLOAD) { check(url.startsWith("/t/") && request(url).contentEquals(payload)) }
             step(Phase.INBOX_UI) { await { name in state.incoming && state.link == null } }
-            // Keep the third cycle's incomplete request open until destruction:
+            // Keep incomplete requests open until destruction in cycles 3 and 5:
             // closing the client first would mask a host-side cancellation failure.
-            val paused = if (round == 2) step(Phase.PAUSE_OPEN) { SocketChannel.open() } else null
+            val paused = if (round == 2 || round == 4) step(Phase.PAUSE_OPEN) { SocketChannel.open() } else null
             paused.use { socket ->
                 if (socket != null) pauseUpload(socket, upload)
+                val added = if (round == 2) step(Phase.LIVE_FILES) { addDuringUpload(name, upload) } else null
                 if (round % 2 == 0) step(Phase.STOP_UI) {
-                    ui.onNodeWithText("停止服务").assertIsEnabled().performClick()
+                    ui.onNodeWithText("停止共享").assertIsEnabled().performClick()
+                    if (round == 2) ui.onNodeWithText("等待传输完成").assertIsEnabled().performClick()
                 } else step(Phase.STOP_NOTIFICATION) {
                     checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent).send()
                 }
-                if (socket != null) cancelDuringDrain()
+                if (round == 2) cancelDuringDrain()
+                if (round == 4) step(Phase.IMMEDIATE_STOP) {
+                    ui.onNodeWithText("立即停止").assertIsEnabled().performClick()
+                }
                 step(Phase.STOPPED) {
                     await {
                         val snapshot = state
@@ -573,11 +797,17 @@ class QuickTransferTest {
                             foreground == null && serviceGone()
                     }
                     check(state.canStart)
-                    ui.onNodeWithText("启动服务").assertIsEnabled()
+                    ui.onNodeWithText("开启共享").assertIsEnabled()
                     check(state.error == null && state.addresses.isEmpty() && state.active == 0 && state.transfers.isEmpty())
+                    check(state.sessions.isEmpty() && state.events.isEmpty() && state.host == "127.0.0.1" && !state.autoHost)
                     if (socket != null) {
                         check(socket.isOpen && pausedName !in state.incoming)
-                        check(!File(app.filesDir, "transit/inbox/$pausedName").exists())
+                        check(!File(app.filesDir, "transit/desk-inbox/$pausedName").exists())
+                    }
+                    if (added != null) {
+                        desk.remove(added.id)
+                        await { state.canStart && state.files.size == 1 && added !in state.files }
+                        check(File(app.filesDir, "transit/desk-inbox/$name").readBytes().contentEquals(payload))
                     }
                 }
             }
@@ -591,5 +821,6 @@ class QuickTransferTest {
         report.appendText("completed=5\n")
         checkSharedCopy()
         checkInboxExport()
+        step(Phase.SAF_FOLDER) { checkFolderAccess(app) }
     }
 }

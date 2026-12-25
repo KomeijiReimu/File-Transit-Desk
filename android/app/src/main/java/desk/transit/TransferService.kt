@@ -33,7 +33,7 @@ class TransferService : Service() {
             return START_NOT_STICKY
         }
         if (owner != null) {
-            desk.message("服务尚未退出，请稍后再启动。")
+            desk.message("共享正在停止，请稍后再开启。")
             return START_NOT_STICKY
         }
         val id = intent?.getStringExtra("serviceId")
@@ -46,7 +46,7 @@ class TransferService : Service() {
         val port = intent.getIntExtra("port", 0)
         try {
             notifications.createNotificationChannel(NotificationChannel(CHANNEL, "传输服务", NotificationManager.IMPORTANCE_LOW))
-            val initial = notification("正在启动…")
+            val initial = notification("正在开启共享…")
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIFICATION, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
@@ -63,7 +63,13 @@ class TransferService : Service() {
             while (isActive) {
                 val state = desk.state.value
                 if (state.serviceId != id || !state.ready || (!state.running && !state.draining)) break
-                val status = if (state.stopping) "正在停止…" else "${state.addresses.firstOrNull().orEmpty()} · ${state.active} 项传输中"
+                val address = state.addresses.firstOrNull { it.isNotBlank() } ?: "共享已开启"
+                val status = when {
+                    state.draining && state.active > 0 -> "正在等待 ${state.active} 项传输完成"
+                    state.stopping -> "正在停止共享…"
+                    state.active == 0 -> address
+                    else -> "$address · ${state.active} 项传输中"
+                }
                 if (previous != status) {
                     runCatching { notifications.notify(NOTIFICATION, notification(status)) }
                     previous = status
@@ -94,12 +100,13 @@ class TransferService : Service() {
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "停止服务", stop).build())
+            .addAction(Notification.Action.Builder(null, "停止共享", stop).build())
             .build()
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        desk.message("已达到系统允许的后台传输时长，服务已停止。")
+        desk.message("已达到系统允许的后台传输时长，正在停止共享。")
+        desk.stop(owner, immediate = true)
         shutdown()
     }
 
@@ -128,16 +135,18 @@ class TransferTile : TileService() {
             desk.state.collect { snapshot ->
                 qsTile?.apply {
                     this.state = when {
-                        !snapshot.ready || snapshot.stopping || snapshot.busy -> Tile.STATE_UNAVAILABLE
+                        !snapshot.ready || snapshot.stopping || snapshot.busy || (!snapshot.running && snapshot.importing) -> Tile.STATE_UNAVAILABLE
                         snapshot.running -> Tile.STATE_ACTIVE
                         else -> Tile.STATE_INACTIVE
                     }
                     if (Build.VERSION.SDK_INT >= 29) subtitle = when {
-                        snapshot.starting -> "正在启动"
+                        snapshot.starting -> "正在开启"
                         snapshot.stopping -> "正在停止"
                         !snapshot.ready -> "状态未知"
                         snapshot.running -> "轻触停止"
-                        else -> "轻触启动"
+                        snapshot.importing -> "正在导入"
+                        snapshot.host.isBlank() -> "请连接 Wi-Fi"
+                        else -> "轻触开启"
                     }
                     updateTile()
                 }

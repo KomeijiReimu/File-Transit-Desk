@@ -31,9 +31,31 @@ open class MainActivity : ComponentActivity(), DeskActions {
     private var exportName: String? = null
     private var requestedHost: String? = null
     private var requestedPort = 0
+    private var networkOwner: String? = null
+
+    // ActivityResultRegistry can redeliver a result after recreation. Restore
+    // only the outstanding slot, never reconstruct its target from current state.
+    private var pickerWaiting = false
+    private var pickerTarget: ImportTarget? = null
 
     private val picker = registerForActivityResult(OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) desk.include(uris.distinct())
+        val target = pickerTarget
+        pickerWaiting = false
+        pickerTarget = null
+        desk.includePicked(uris, target)
+    }
+    private val importTree = registerForActivityResult(StartActivityForResult()) { result ->
+        val data = result.data
+        if (result.resultCode == RESULT_OK && data != null) data.data?.let {
+            if (data.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION == 0) {
+                desk.message("此位置只提供临时授权，请直接选择要导入的文件。")
+                pick()
+            } else desk.selectFolder(it, data.flags)
+        }
+    }
+    private val exportTree = registerForActivityResult(StartActivityForResult()) { result ->
+        val data = result.data
+        if (result.resultCode == RESULT_OK && data != null) data.data?.let { desk.rememberFolder(it, data.flags) }
     }
     private val saver = registerForActivityResult(CreateDocument("application/octet-stream")) { uri ->
         val name = exportName
@@ -43,12 +65,16 @@ open class MainActivity : ComponentActivity(), DeskActions {
     private val permissionRequest = registerForActivityResult(RequestMultiplePermissions()) {
         val host = requestedHost ?: return@registerForActivityResult
         requestedHost = null
+        val owner = networkOwner
+        networkOwner = null
         val lan = desk.lanPermission(host)
         if (lan != null && checkSelfPermission(lan) != PERMISSION_GRANTED) {
             desk.message("未获局域网访问权限。请在系统设置中授权，或改用仅本机。")
+        } else if (owner != null) {
+            if (desk.state.value.serviceId == owner) desk.setNetwork(host, requestedPort)
         } else {
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PERMISSION_GRANTED) {
-                desk.message("通知已关闭，可在应用内停止传输。")
+                desk.message("通知已关闭，可在应用内停止共享。")
             }
             launchService(host, requestedPort)
         }
@@ -58,9 +84,11 @@ open class MainActivity : ComponentActivity(), DeskActions {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState != null) {
+            pickerWaiting = savedInstanceState.getBoolean("pickerWaiting")
             exportName = savedInstanceState.getString("exportName")
             requestedHost = savedInstanceState.getString("requestedHost")
             requestedPort = savedInstanceState.getInt("requestedPort")
+            networkOwner = savedInstanceState.getString("networkOwner")
             pending = savedInstanceState.getStringArrayList("pending").orEmpty().map(Uri::parse)
         } else if (this is TileStartActivity) {
             lifecycleScope.launch {
@@ -68,7 +96,7 @@ open class MainActivity : ComponentActivity(), DeskActions {
                 lifecycle.withResumed {
                     val state = desk.state.value
                     if (state.canStart) start(state.host, state.port)
-                    else if (state.stopping) desk.message("服务正在停止，请稍后再启动。")
+                    else if (state.stopping) desk.message("共享正在停止，请稍后再开启。")
                 }
             }
         } else if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
@@ -81,9 +109,11 @@ open class MainActivity : ComponentActivity(), DeskActions {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("pickerWaiting", pickerWaiting)
         outState.putString("exportName", exportName)
         outState.putString("requestedHost", requestedHost)
         outState.putInt("requestedPort", requestedPort)
+        outState.putString("networkOwner", networkOwner)
         outState.putStringArrayList("pending", ArrayList(pending.map { it.toString() }))
         super.onSaveInstanceState(outState)
     }
@@ -121,6 +151,12 @@ open class MainActivity : ComponentActivity(), DeskActions {
     }
 
     override fun start(host: String, port: Int) {
+        if (requestedHost != null) return
+        if (host.isBlank()) {
+            desk.message(NO_WIFI)
+            desk.refresh()
+            return
+        }
         val missing = buildList {
             desk.lanPermission(host)?.let { add(it) }
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
@@ -132,12 +168,24 @@ open class MainActivity : ComponentActivity(), DeskActions {
         }
     }
 
+    override fun setNetwork(host: String, port: Int) {
+        if (requestedHost != null) return
+        val state = desk.state.value
+        val lan = desk.lanPermission(host)
+        if (state.running && state.serviceId != null && lan != null && checkSelfPermission(lan) != PERMISSION_GRANTED) {
+            requestedHost = host
+            requestedPort = port
+            networkOwner = state.serviceId
+            permissionRequest.launch(arrayOf(lan))
+        } else desk.setNetwork(host, port)
+    }
+
     private fun launchService(host: String, port: Int) {
         lifecycleScope.launch {
             lifecycle.withResumed {
                 val owner = desk.reserveService()
                 if (owner == null) {
-                    desk.message("暂时无法启动，请查看当前服务状态。")
+                    desk.message("暂时无法开启共享，请稍后再试。")
                     return@withResumed
                 }
                 try {
@@ -145,23 +193,62 @@ open class MainActivity : ComponentActivity(), DeskActions {
                         .putExtra("serviceId", owner).putExtra("host", host).putExtra("port", port)))
                 } catch (_: RuntimeException) {
                     desk.stop(owner, release = true)
-                    desk.message("系统未允许启动传输服务，请在应用前台重试。")
+                    desk.message("系统未允许开启共享，请在应用前台重试。")
                 }
             }
         }
     }
 
     override fun stop(owner: String?) { desk.stop(owner) }
+    override fun stopNow(owner: String?) { desk.stop(owner, immediate = true) }
+    override fun setPassword(password: String) = desk.setPassword(password)
+    override fun setVisitorChat(enabled: Boolean) = desk.setVisitorChat(enabled)
+    override fun sendMessage(body: String) = desk.sendMessage(body)
+    override fun refreshMessages() = desk.refreshMessages()
+    override fun setLimits(totalMB: Int, fileMB: Int) = desk.setLimits(totalMB, fileMB)
     override fun cancel(owner: String, id: String) = desk.cancel(owner, id)
     override fun refresh() = desk.refresh()
     override fun pick() {
-        runCatching { picker.launch(arrayOf("*/*")) }.onFailure { desk.message("无法打开文件选择器。") }
+        val state = desk.state.value
+        if (pickerWaiting || !state.canImport) {
+            desk.message("暂时无法导入文件，请稍后再试。")
+            return
+        }
+        pickerTarget = state.importTarget
+        pickerWaiting = true
+        runCatching { picker.launch(arrayOf("*/*")) }.onFailure {
+            pickerWaiting = false
+            pickerTarget = null
+            desk.message("无法打开文件选择器。")
+        }
     }
+    private fun chooseTree(writable: Boolean) {
+        if (desk.state.value.storageBusy) return
+        val request = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
+        )
+        if (writable) request.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        runCatching { (if (writable) exportTree else importTree).launch(request) }
+            .onFailure {
+                desk.message(if (writable) "无法打开文件夹选择器，请在文件详情中选择“另存为”。"
+                    else "无法打开文件夹选择器，请改用“选择文件”。")
+            }
+    }
+    override fun pickFolder() = chooseTree(false)
+    override fun chooseExportFolder() = chooseTree(true)
+    override fun forgetExportFolder() = desk.forgetExportFolder()
+    override fun exportToFolder(names: List<String>) = desk.exportToFolder(names)
+    override fun importSelected(ids: List<String>) = desk.importSelected(ids)
+    override fun dismissFolder() = desk.dismissFolder()
     override fun export(name: String) {
         exportName = name
         runCatching { saver.launch(name.substringAfterLast('/')) }.onFailure { desk.message("无法选择保存位置。") }
     }
     override fun remove(id: String) = desk.remove(id)
+    override fun toggle(id: String, enabled: Boolean) = desk.toggle(id, enabled)
+    override fun rename(id: String, name: String) = desk.rename(id, name)
+    override fun shareIncoming(name: String) = desk.shareIncoming(name)
     override fun link(id: String) = desk.link(id)
     override fun dismissLink() = desk.dismissLink()
     override fun acceptShare() {
