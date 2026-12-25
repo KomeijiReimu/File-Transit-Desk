@@ -198,16 +198,18 @@
   .hd-brand img { width: 34px; height: 34px; }
   .hd-brand h1 { font-size: 1.12rem; }
   .hd-top-actions { gap: 6px; }
-  .hd-top-actions .theme-switch button { padding: 0; justify-content: center; width: 34px; }
+  .hd-top-actions .theme-switch button { padding: 0; justify-content: center; width: 44px; }
   .hd-top-actions .theme-switch span, .hd-settings-button span { display: none; }
-  .host-desk .hd-settings-button { width: 40px; padding: 0; }
+  .host-desk .hd-settings-button { width: 44px; padding: 0; }
   .hd-workspace { grid-template-columns: minmax(0, 1fr); gap: 16px; --hd-pad: clamp(14px, 4.7cqw, 22px); }
   .hd-pane { min-height: 0; }
   /* On short, single-column windows reserve space for the header, caption,
      full-size action and its bottom inset. Only the decorative ring shrinks. */
   .hd-access {
-    grid-template-rows: auto min(clamp(142px, 46cqw, 211px), max(112px, 100dvh - 286px)) auto;
+    --hd-reserve: 286px;
+    grid-template-rows: auto min(clamp(142px, 46cqw, 211px), max(112px, 100dvh - var(--hd-reserve))) auto;
   }
+  .hd-access:has(.hd-connection-actions) { --hd-reserve: 337px; } /* Extra 44px action + 7px gap. */
   .hd-access:has(.hd-code) { grid-template-rows: auto clamp(185px, 57cqw, 248px) auto; }
   .hd-showcase { margin: 0; }
   .hd-caption .hd-tip { max-width: none; font-size: .84rem; }
@@ -235,13 +237,26 @@
 @media (max-width: 700px) {
   .host-desk { align-content: start; padding-block: max(16px, env(safe-area-inset-top)) max(30px, env(safe-area-inset-bottom)); }
 }
-@media (max-width: 365px) {
-  .host-desk .hd-top-actions .theme-switch button { width: 28px; }
-  .hd-brand img { width: 29px; height: 29px; }
+@container desk (max-width: 337px) {
+  .hd-top { gap: 4px; flex-wrap: wrap; }
+  .hd-brand img { display: none; }
   .hd-brand h1 { font-size: 1rem; }
+  .host-desk .theme-switch { padding-inline: 1px; gap: 0; }
   .hd-toolbar .hd-search svg { display: none; }
   .hd-tabs { gap: 15px; }
   .hd-tabs :is(h2, button) { font-size: .9rem; }
+  .hd-settings-layout nav button { padding-inline: 4px; }
+}
+/* Size the actual controls, including on hybrid laptops. Native labels carry
+   the hit area for switches and checkboxes; their glyphs stay compact. */
+@media (any-pointer: coarse), (hover: none), (max-width: 700px) {
+  .host-desk :is(.theme-switch button, .hd-settings-button, .hd-icon-button, .hd-inline,
+    .hd-address-select select, .hd-tabs button, .hd-search input, .hd-switch,
+    .hd-settings-layout nav button, .hd-segments label) {
+    min-width: 44px; min-height: 44px;
+  }
+  .hd-tabs button { justify-content: center; }
+  .hd-settings-layout nav button, .hd-tabs button, .hd-switch { flex: none; }
 }
 @keyframes hd-appear { from { opacity: 0; transform: translateY(17px); } }
 @keyframes hd-code-in { 0%, 18% { opacity: 0; transform: translateY(10px); } 70%, 100% { opacity: 1; transform: none; } }
