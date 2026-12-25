@@ -18,22 +18,31 @@ class TransferService : Service() {
     private val desk get() = (application as DeskApplication).desk
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val notifications by lazy { checkNotNull(getSystemService(NotificationManager::class.java)) }
-    private var started = false
+    private var owner: String? = null
 
     override fun onBind(intent: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP) {
-            desk.stop()
-            if (!started) stopSelf()
+        val action = intent?.action
+        if (action?.startsWith("$STOP.") == true) {
+            val id = owner
+            if (id == null) stopSelf(startId)
+            else if (action == "$STOP.$id") {
+                if (desk.state.value.starting) shutdown() else desk.stop(id)
+            }
             return START_NOT_STICKY
         }
-        if (started) return START_NOT_STICKY
+        if (owner != null) {
+            desk.message("服务尚未退出，请稍后再启动。")
+            return START_NOT_STICKY
+        }
+        val id = intent?.getStringExtra("serviceId")
         val host = intent?.getStringExtra("host")
-        if (intent == null || host == null) {
-            stopSelf()
+        if (intent == null || host == null || id == null || id != desk.state.value.serviceId) {
+            stopSelf(startId)
             return START_NOT_STICKY
         }
+        owner = id
         val port = intent.getIntExtra("port", 0)
         try {
             notifications.createNotificationChannel(NotificationChannel(CHANNEL, "传输服务", NotificationManager.IMPORTANCE_LOW))
@@ -48,13 +57,12 @@ class TransferService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        started = true
         scope.launch {
-            desk.start(host, port)
+            desk.start(id, host, port)
             var previous = ""
             while (isActive) {
                 val state = desk.state.value
-                if (!state.ready || (!state.running && !state.stopping)) break
+                if (!state.ready || (!state.running && !state.draining)) break
                 val status = if (state.stopping) "正在停止…" else "${state.addresses.firstOrNull().orEmpty()} · ${state.active} 项传输中"
                 if (previous != status) {
                     runCatching { notifications.notify(NOTIFICATION, notification(status)) }
@@ -62,7 +70,7 @@ class TransferService : Service() {
                 }
                 // Tear down immediately after a manual stop instead of leaving
                 // the old notification and service alive until the next tick.
-                withTimeoutOrNull(1500) { desk.state.first { !it.running && !it.stopping } }
+                withTimeoutOrNull(1500) { desk.state.first { !it.running && !it.draining } }
                 desk.poll()
             }
             shutdown()
@@ -72,7 +80,9 @@ class TransferService : Service() {
 
     private fun notification(status: String): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), FLAGS)
-        val stop = PendingIntent.getService(this, 1, Intent(this, TransferService::class.java).setAction(STOP), FLAGS)
+        // PendingIntent identity excludes extras. Scope Stop by action so an old
+        // notification can never be retargeted by FLAG_UPDATE_CURRENT.
+        val stop = PendingIntent.getService(this, 1, Intent(this, TransferService::class.java).setAction("$STOP.$owner"), FLAGS)
         return Notification.Builder(this, CHANNEL)
             .apply {
                 if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
@@ -100,7 +110,7 @@ class TransferService : Service() {
 
     override fun onDestroy() {
         scope.cancel()
-        if (started && (desk.state.value.running || desk.state.value.busy || !desk.state.value.ready)) desk.stop()
+        owner?.let { desk.stop(it, release = true) }
         super.onDestroy()
     }
 }
@@ -123,6 +133,7 @@ class TransferTile : TileService() {
                         else -> Tile.STATE_INACTIVE
                     }
                     if (Build.VERSION.SDK_INT >= 29) subtitle = when {
+                        snapshot.starting -> "正在启动"
                         snapshot.stopping -> "正在停止"
                         !snapshot.ready -> "状态未知"
                         snapshot.running -> "轻触停止"
@@ -141,16 +152,17 @@ class TransferTile : TileService() {
 
     override fun onClick() {
         super.onClick()
-        if (isLocked) unlockAndRun { toggle() } else toggle()
+        val owner = desk.state.value.serviceId
+        if (isLocked) unlockAndRun { toggle(owner) } else toggle(owner)
     }
 
     @Suppress("DEPRECATION")
-    private fun toggle() {
+    private fun toggle(owner: String?) {
         val state = desk.state.value
-        if (!state.ready || state.stopping || state.busy) return
+        if (!state.ready || state.stopping || state.busy || owner != state.serviceId) return
         if (state.running) {
-            desk.stop()
-        } else {
+            desk.stop(owner)
+        } else if (state.canStart) {
             val launch = Intent(this, TileStartActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (Build.VERSION.SDK_INT >= 34) startActivityAndCollapse(PendingIntent.getActivity(this, 2, launch, FLAGS))
             else startActivityAndCollapse(launch)

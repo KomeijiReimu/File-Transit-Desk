@@ -1,9 +1,14 @@
 package desk.transit
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.net.Uri
+import android.os.Build
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,9 +29,11 @@ data class Transfer(
 
 data class DeskState(
     val ready: Boolean = false,
-    val busy: Boolean = false,
+    val changing: Boolean = false,
+    val serviceId: String? = null,
+    val starting: Boolean = false,
     val running: Boolean = false,
-    val stopping: Boolean = false,
+    val draining: Boolean = false,
     val active: Int = 0,
     val transfers: List<Transfer> = emptyList(),
     val host: String = "127.0.0.1",
@@ -39,11 +46,16 @@ data class DeskState(
     val message: String? = null,
     val link: String? = null,
     val pending: Int = 0,
-)
+) {
+    // A stopped Go listener does not mean Android has destroyed its service yet.
+    val busy get() = changing || starting
+    val stopping get() = draining || (serviceId != null && !starting && !running)
+    val canStart get() = ready && !busy && !running && !stopping && serviceId == null
+}
 
 interface DeskActions {
     fun start(host: String, port: Int)
-    fun stop()
+    fun stop(owner: String?)
     fun cancel(id: String)
     fun refresh()
     fun pick()
@@ -68,12 +80,16 @@ class DeskApplication : Application() {
 private fun JSONArray?.strings() = if (this == null) emptyList() else List(length()) { getString(it) }
 
 // On Android, netlink access may be restricted even with INTERNET permission.
-private fun interfaces(): List<String> = runCatching {
+private fun interfaces(): List<String>? = runCatching {
     NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
         .flatMap { it.inetAddresses.toList() }
         .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress || it.isMulticastAddress }
         .mapNotNull { it.hostAddress?.substringBefore('%') }
-}.getOrDefault(emptyList())
+}.getOrNull()
+
+// Go compresses IPv6 addresses; Android's NetworkInterface generally does not.
+private fun sameIP(a: String, b: String) = a == b || (':' in a && ':' in b &&
+    runCatching { InetAddress.getByName(a) == InetAddress.getByName(b) }.getOrDefault(false))
 
 class Desk(private val app: Application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -86,6 +102,32 @@ class Desk(private val app: Application) {
     fun message(text: String?) = current.update { it.copy(message = text) }
     fun dismissLink() = current.update { it.copy(link = null) }
 
+    fun reserveService(): String? {
+        val id = UUID.randomUUID().toString()
+        while (true) {
+            val state = current.value
+            if (!state.canStart) return null
+            if (current.compareAndSet(state, state.copy(serviceId = id, starting = true))) return id
+        }
+    }
+
+    fun lanPermission(host: String): String? = when {
+        host == "127.0.0.1" -> null
+        Build.VERSION.SDK_INT >= 37 && app.applicationInfo.targetSdkVersion >= 37 -> "android.permission.ACCESS_LOCAL_NETWORK"
+        Build.VERSION.SDK_INT == 36 -> Manifest.permission.NEARBY_WIFI_DEVICES
+        else -> null
+    }
+
+    private fun networkIssue(host: String, available: List<String>): String? {
+        val permission = lanPermission(host)
+        return when {
+            permission != null && app.checkSelfPermission(permission) != PERMISSION_GRANTED ->
+                "没有局域网访问权限。请在系统设置中授权，或改用仅本机。"
+            available.none { sameIP(host, it) } -> "所选 IP 地址已不可用，请重新选择网络。"
+            else -> null
+        }
+    }
+
     private fun snapshot() {
         val root = JSONObject(client.snapshot())
         val settings = root.getJSONObject("settings")
@@ -93,23 +135,29 @@ class Desk(private val app: Application) {
         val files = List(resources.length()) { resources.getJSONObject(it) }
             .filter { it.getString("type") == "file" }
             .map { SharedFile(it.getString("id"), it.getString("name")) }
-        val running = root.getBoolean("running")
-        val stopping = root.optBoolean("stopping")
+        val host = settings.getString("host")
+        val available = (listOf("127.0.0.1") + (interfaces() ?: root.optJSONArray("interfaces").strings()))
+            .filterNot { it == "::1" || it.startsWith("127.") && it != "127.0.0.1" }
+            .map { if (sameIP(host, it)) host else it }.distinct()
+        val issue = if (root.getBoolean("running")) networkIssue(host, available) else null
+        if (issue != null) client.stop() // Serialized with Start and Stop by operations.
+        val running = root.getBoolean("running") && issue == null
+        val stopping = root.optBoolean("stopping") || issue != null
         val entries = root.getJSONArray("transfers")
         val transfers = List(entries.length()) { index ->
             val item = entries.getJSONObject(index)
             Transfer(item.getString("id"), item.getString("fileName"), item.getString("direction"),
                 item.getLong("bytes"), item.getLong("total"), item.getBoolean("cancellable"))
         }
-        val available = (listOf("127.0.0.1") + interfaces() + root.optJSONArray("interfaces").strings())
-            .filterNot { it == "::1" || it.startsWith("127.") && it != "127.0.0.1" }.distinct()
         val incoming = storage.listInbox()
         current.update {
             it.copy(
-                ready = true, running = running, stopping = stopping, active = root.optInt("active"),
+                ready = true, running = running, draining = stopping, active = root.optInt("active"),
+                starting = it.starting && !running && !stopping,
+                message = if (issue != null) "传输服务已停止。$issue" else it.message,
                 transfers = transfers,
-                host = settings.getString("host"), port = settings.getInt("port"),
-                interfaces = available, addresses = root.optJSONArray("addresses").strings(),
+                host = host, port = settings.getInt("port"),
+                interfaces = available, addresses = if (running) root.optJSONArray("addresses").strings() else emptyList(),
                 incoming = incoming, files = files,
                 error = root.optString("error").takeUnless { text -> text.isBlank() || text == "null" },
                 link = it.link?.takeIf { running && !stopping },
@@ -127,9 +175,10 @@ class Desk(private val app: Application) {
 
     fun refresh() { scope.launch { poll() } }
 
-    private suspend fun change(action: () -> Unit) = withContext(Dispatchers.IO) {
+    private suspend fun change(owner: String? = null, action: () -> Unit) = withContext(Dispatchers.IO) {
         operations.withLock {
-            current.update { it.copy(busy = true) }
+            if (owner != null && current.value.serviceId != owner) return@withLock
+            current.update { it.copy(changing = true) }
             try {
                 action()
             } catch (e: Exception) {
@@ -140,23 +189,29 @@ class Desk(private val app: Application) {
                 } catch (e: Exception) {
                     current.update { it.copy(ready = false, error = e.message ?: "无法读取服务状态。") }
                 }
-                current.update { it.copy(busy = false) }
+                current.update { it.copy(changing = false) }
             }
         }
     }
 
-    suspend fun start(host: String, port: Int) = change {
-        check(host in current.value.interfaces) { "所选网络已断开，请刷新后重新选择。" }
+    suspend fun start(owner: String, host: String, port: Int) = change(owner) {
+        networkIssue(host, current.value.interfaces)?.let { error(it) }
         client.configure(host, port)
         client.start()
     }
 
-    // This job survives service teardown, including a dataSync timeout.
-    fun stop() = scope.launch {
-        dismissLink()
-        change { client.stop() }
+    // Capture ownership before dispatch. A delayed command must not stop the next host.
+    fun stop(owner: String?, release: Boolean = false) = scope.launch {
+        if (owner == null) return@launch
+        change(owner) {
+            dismissLink()
+            client.stop()
+        }
+        if (release) current.update {
+            if (it.serviceId == owner) it.copy(serviceId = null, starting = false) else it
+        }
         // A system timeout can destroy the foreground service before drain finishes.
-        while (current.value.stopping && current.value.ready) {
+        while (current.value.draining && current.value.ready) {
             delay(500)
             poll()
         }

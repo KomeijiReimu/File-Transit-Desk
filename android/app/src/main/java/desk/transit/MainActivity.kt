@@ -15,7 +15,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.IntentCompat
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
@@ -44,7 +43,7 @@ open class MainActivity : ComponentActivity(), DeskActions {
     private val permissionRequest = registerForActivityResult(RequestMultiplePermissions()) {
         val host = requestedHost ?: return@registerForActivityResult
         requestedHost = null
-        val lan = lanPermission(host)
+        val lan = desk.lanPermission(host)
         if (lan != null && checkSelfPermission(lan) != PERMISSION_GRANTED) {
             desk.message("未获局域网访问权限。请在系统设置中授权，或改用仅本机。")
         } else {
@@ -65,9 +64,11 @@ open class MainActivity : ComponentActivity(), DeskActions {
             pending = savedInstanceState.getStringArrayList("pending").orEmpty().map(Uri::parse)
         } else if (this is TileStartActivity) {
             lifecycleScope.launch {
-                val state = desk.state.first { it.ready || it.error != null }
+                desk.state.first { it.ready || it.error != null }
                 lifecycle.withResumed {
-                    if (state.ready && !state.running && !state.stopping && !state.busy) start(state.host, state.port)
+                    val state = desk.state.value
+                    if (state.canStart) start(state.host, state.port)
+                    else if (state.stopping) desk.message("服务正在停止，请稍后再启动。")
                 }
             }
         } else if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
@@ -119,16 +120,9 @@ open class MainActivity : ComponentActivity(), DeskActions {
         }
     }
 
-    private fun lanPermission(host: String): String? = when {
-        host == "127.0.0.1" -> null
-        Build.VERSION.SDK_INT >= 37 && applicationInfo.targetSdkVersion >= 37 -> "android.permission.ACCESS_LOCAL_NETWORK"
-        Build.VERSION.SDK_INT == 36 -> Manifest.permission.NEARBY_WIFI_DEVICES
-        else -> null
-    }
-
     override fun start(host: String, port: Int) {
         val missing = buildList {
-            lanPermission(host)?.let { add(it) }
+            desk.lanPermission(host)?.let { add(it) }
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
         }.filter { checkSelfPermission(it) != PERMISSION_GRANTED }
         if (missing.isEmpty()) launchService(host, port) else {
@@ -141,17 +135,23 @@ open class MainActivity : ComponentActivity(), DeskActions {
     private fun launchService(host: String, port: Int) {
         lifecycleScope.launch {
             lifecycle.withResumed {
+                val owner = desk.reserveService()
+                if (owner == null) {
+                    desk.message("暂时无法启动，请查看当前服务状态。")
+                    return@withResumed
+                }
                 try {
-                    startForegroundService(Intent(this@MainActivity, TransferService::class.java)
-                        .putExtra("host", host).putExtra("port", port))
+                    checkNotNull(startForegroundService(Intent(this@MainActivity, TransferService::class.java)
+                        .putExtra("serviceId", owner).putExtra("host", host).putExtra("port", port)))
                 } catch (_: RuntimeException) {
+                    desk.stop(owner, release = true)
                     desk.message("系统未允许启动传输服务，请在应用前台重试。")
                 }
             }
         }
     }
 
-    override fun stop() { desk.stop() }
+    override fun stop(owner: String?) { desk.stop(owner) }
     override fun cancel(id: String) = desk.cancel(id)
     override fun refresh() = desk.refresh()
     override fun pick() {

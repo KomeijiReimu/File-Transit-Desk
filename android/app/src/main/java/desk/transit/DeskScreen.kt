@@ -257,7 +257,7 @@ private fun DeskContent(state: DeskState, actions: DeskActions) {
         item(key = "service") {
             ServiceCard(
                 state, currentHost, if (serving) state.port else port, local, host in hosts,
-                edit = { editing = true }, start = { actions.start(host, port) }, stop = actions::stop,
+                edit = { editing = true }, start = { actions.start(host, port) }, stop = { actions.stop(state.serviceId) },
                 pick = { inbox = false; actions.pick() },
                 receive = { inbox = true; actions.link("inbox") },
             )
@@ -326,6 +326,7 @@ private fun ServiceCard(
     val enabled = state.ready && !state.busy && !state.stopping
     val valid = available && port in 1..65535
     val status = when {
+        state.starting -> "正在启动"
         state.stopping -> "正在停止"
         state.running -> "服务运行中"
         !state.ready -> if (state.error == null) "正在准备" else "服务未就绪"
@@ -590,7 +591,7 @@ private fun SharePrompt(state: DeskState, actions: DeskActions, accept: () -> Un
         },
         confirmButton = {
             Button(
-                onClick = if (serving) actions::stop else accept,
+                onClick = if (serving) ({ actions.stop(state.serviceId) }) else accept,
                 enabled = !state.busy && !state.stopping && (serving || state.ready),
             ) { Text(if (serving) "停止服务" else "确认导入") }
         },
