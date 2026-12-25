@@ -1,13 +1,18 @@
 package desk.transit
 
 import android.Manifest
+import android.app.Activity
 import android.app.ActivityManager
+import android.app.Instrumentation
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.StatFs
 import android.provider.MediaStore
 import android.system.ErrnoException
@@ -26,6 +31,8 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
 import java.nio.file.Files
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import mobile.Mobile
 import org.json.JSONObject
 import org.junit.Rule
@@ -54,6 +61,8 @@ class QuickTransferTest {
         RAW_LEASE, RAW_UPLOAD, RAW_VALIDATE, RAW_RECEIPT, RAW_FAILURE_RECEIPT, MULTIPART, INBOX, DOWNLOAD_TOKEN, DOWNLOAD_LEASE,
         DOWNLOAD, INBOX_UI, STOP_UI, STOP_NOTIFICATION, STOPPED, GOROUTINES,
         PAUSE_OPEN, PAUSE_LEASE, PAUSE_SEND, PAUSE_REGISTER, DRAIN, CONFIRM_CANCEL,
+        SHARE_SEND, SHARE_PENDING, SHARE_CONFIRM, SHARE_COPY, SHARE_CLEANUP,
+        EXPORT_PICK, EXPORT_BYTES, EXPORT_CLEANUP,
     }
 
     private enum class Failure {
@@ -371,6 +380,114 @@ class QuickTransferTest {
         check(scanInbox { emptyList() } == emptyList<String>())
     }
 
+    private fun createDownload(name: String): Uri = checkNotNull(
+        app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+        }),
+    )
+
+    private fun checkSharedCopy() {
+        val name = "share-${UUID.randomUUID()}.txt"
+        val bytes = "Synthetic ACTION_SEND fixture\n".toByteArray()
+        val before = state.files
+        val outbox = File(app.filesDir.canonicalFile, "transit/outbox")
+        fun copies() = checkNotNull(outbox.listFiles()).map { File(it, name) }.filter { it.isFile }
+        val source = step(Phase.SHARE_SEND) {
+            check(state.canStart && before.size == 1 && copies().isEmpty())
+            createDownload(name)
+        }
+        var deleted = false
+        try {
+            step(Phase.SHARE_PENDING) {
+                checkNotNull(app.contentResolver.openOutputStream(source)).use { it.write(bytes) }
+                val activity = ui.activity
+                ui.runOnUiThread {
+                    activity.startActivity(Intent(activity, MainActivity::class.java).apply {
+                        action = Intent.ACTION_SEND
+                        type = "text/plain"
+                        clipData = ClipData.newUri(activity.contentResolver, "fixture", source)
+                        putExtra(Intent.EXTRA_STREAM, source)
+                        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    })
+                }
+                ui.waitUntil(timeoutMillis = 10_000) {
+                    ui.onAllNodesWithText("确认导入").fetchSemanticsNodes().isNotEmpty()
+                }
+                check(ui.activity === activity)
+                ui.onNodeWithText("导入其他应用分享的 1 个文件？").assertIsDisplayed()
+                ui.onNodeWithText("确认导入").assertIsEnabled()
+                check(state.canStart && state.files == before && copies().isEmpty())
+            }
+            step(Phase.SHARE_CONFIRM) {
+                ui.onNodeWithText("确认导入").performClick()
+                await { !state.busy && state.files.size == before.size + 1 }
+                ui.onNodeWithText("确认导入").assertDoesNotExist()
+                check(state.canStart && state.files.containsAll(before))
+                check((state.files - before.toSet()).single().name == name)
+            }
+            step(Phase.SHARE_COPY) {
+                check(app.contentResolver.delete(source, null, null) == 1)
+                deleted = true
+                val copy = copies().single()
+                check(copy.canonicalFile == copy && copy.readBytes().contentEquals(bytes))
+            }
+        } finally {
+            step(Phase.SHARE_CLEANUP) {
+                if (!deleted) check(app.contentResolver.delete(source, null, null) == 1)
+                state.files.singleOrNull { it.name == name && it !in before }?.let { added ->
+                    desk.remove(added.id)
+                    await { !state.busy && added !in state.files }
+                }
+                check(state.files == before && copies().isEmpty())
+            }
+        }
+    }
+
+    private fun checkInboxExport() {
+        val name = "inbound-4.txt" // Only the fifth cycle's successfully verified synthetic upload.
+        val destination = step(Phase.EXPORT_PICK) {
+            check(state.canStart && name in state.incoming)
+            createDownload("export-${UUID.randomUUID()}.txt")
+        }
+        try {
+            step(Phase.EXPORT_BYTES) {
+                val instrumentation = InstrumentationRegistry.getInstrumentation()
+                val picked = AtomicBoolean(false)
+                // Intercept only the platform picker. Compose, CreateDocument, its result
+                // callback and the actual output stream all run in the application.
+                val monitor = object : Instrumentation.ActivityMonitor() {
+                    override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                        if (intent.action != Intent.ACTION_CREATE_DOCUMENT) return null
+                        picked.set(intent.type == "application/octet-stream" && intent.getStringExtra(Intent.EXTRA_TITLE) == name)
+                        return Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().setData(destination))
+                    }
+                }
+                instrumentation.addMonitor(monitor)
+                try {
+                    val list = ui.onNode(hasScrollToIndexAction())
+                    list.performScrollToNode(hasText("收件箱"))
+                    ui.onNodeWithText("收件箱").performClick()
+                    list.performScrollToNode(hasContentDescription("导出：$name"))
+                    ui.onNodeWithContentDescription("导出：$name").assertIsEnabled().performClick()
+                    await {
+                        picked.get() && app.contentResolver.query(destination, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use {
+                            it.moveToFirst() && it.getLong(0) == payload.size.toLong()
+                        } == true
+                    }
+                    checkNotNull(app.contentResolver.openInputStream(destination)).use {
+                        check(it.readBytes().contentEquals(payload))
+                    }
+                } finally {
+                    instrumentation.removeMonitor(monitor)
+                }
+                check(File(app.filesDir, "transit/inbox/$name").readBytes().contentEquals(payload))
+            }
+        } finally {
+            step(Phase.EXPORT_CLEANUP) { check(app.contentResolver.delete(destination, null, null) == 1) }
+        }
+    }
+
     @Test fun quickTransfer() {
         report.writeText("")
         step(Phase.READY) {
@@ -472,5 +589,7 @@ class QuickTransferTest {
             }
         }
         report.appendText("completed=5\n")
+        checkSharedCopy()
+        checkInboxExport()
     }
 }
