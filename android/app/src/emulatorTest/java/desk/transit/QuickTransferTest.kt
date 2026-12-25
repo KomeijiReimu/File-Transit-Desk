@@ -233,6 +233,7 @@ class QuickTransferTest {
 
     private enum class CaptureStep {
         WAIT_CARD, CARD, OBSERVE, WAIT_IDLE, WAIT_WINDOW, FIXTURE, FRAME, PIXELS, ENCODE, RECEIPT,
+        EXPORT_NOTICE, INBOX_BOUNDS, DISMISS_NOTICE,
     }
 
     private fun captureStep(part: CaptureStep) {
@@ -794,6 +795,35 @@ class QuickTransferTest {
         secondary.getOrThrow()
     }
 
+    private fun checkInboxNotice(name: String) {
+        // Exercise the actual export acknowledgement while the last row is in view.
+        captureStep(CaptureStep.EXPORT_NOTICE)
+        val text = "已导出 $name。"
+        ui.waitUntil(timeoutMillis = 10_000) {
+            ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+        }
+        captureStep(CaptureStep.INBOX_BOUNDS)
+        ui.onNodeWithContentDescription("导出：$name").performScrollTo()
+        ui.onNodeWithText(text).assertIsDisplayed()
+        ui.onNodeWithText("关闭").assertIsDisplayed().assertHasClickAction()
+        val viewport = ui.onNodeWithTag("desk-viewport")
+        val bounds = viewport.fetchSemanticsNode().boundsInRoot
+        val notice = ui.onNodeWithTag("desk-snackbar").fetchSemanticsNode().boundsInRoot
+        check(notice.height > 0 && bounds.bottom <= notice.top)
+        for (label in listOf("导出：$name", "更多操作：$name")) {
+            val action = ui.onNodeWithContentDescription(label).assertIsDisplayed().assertIsEnabled().fetchSemanticsNode()
+            val box = action.boundsInRoot
+            check(box.top >= bounds.top && box.bottom <= bounds.bottom && box.height >= action.size.height - 1)
+        }
+        screenshot("inbox")
+        captureStep(CaptureStep.DISMISS_NOTICE)
+        // Encoding a screenshot may outlast a short snackbar. Check its natural dismissal.
+        ui.waitUntil(timeoutMillis = 10_000) {
+            ui.onAllNodesWithText(text).fetchSemanticsNodes().isEmpty() &&
+                viewport.fetchSemanticsNode().boundsInRoot.bottom > bounds.bottom
+        }
+    }
+
     private fun checkInboxExport() {
         val name = "inbound-4.txt" // Only the fifth cycle's successfully verified synthetic upload.
         val destination = step(Phase.EXPORT_PICK) {
@@ -822,11 +852,7 @@ class QuickTransferTest {
                     if (ui.onAllNodes(export).fetchSemanticsNodes().isEmpty()) {
                         cabinetList().performScrollToNode(export)
                     }
-                    step(Phase.INBOX_SCREEN) {
-                        ui.onNode(export).performScrollTo().assertIsDisplayed()
-                        screenshot("inbox")
-                    }
-                    ui.onNodeWithContentDescription("导出：$name").assertIsEnabled().performClick()
+                    ui.onNode(export).performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
                     await {
                         picked.get() && app.contentResolver.query(destination, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use {
                             it.moveToFirst() && it.getLong(0) == payload.size.toLong()
@@ -835,6 +861,7 @@ class QuickTransferTest {
                     checkNotNull(app.contentResolver.openInputStream(destination)).use {
                         check(it.readBytes().contentEquals(payload))
                     }
+                    step(Phase.INBOX_SCREEN) { checkInboxNotice(name) }
                 } finally {
                     instrumentation.removeMonitor(monitor)
                 }

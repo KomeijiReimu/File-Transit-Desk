@@ -20,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -98,27 +99,41 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
         }
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             Atmosphere()
-            BoxWithConstraints(
-                Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 13.dp),
-                contentAlignment = Alignment.TopCenter,
-            ) {
-                if (maxWidth > 660.dp && LocalDensity.current.fontScale <= 1.45f) {
-                    val beaconWidth = (minOf(maxWidth, 1160.dp) * .38f).coerceAtLeast(282.dp)
-                    Column(Modifier.widthIn(max = 1160.dp).fillMaxSize()) {
-                        DeskHeader(openSettings)
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            Column(Modifier.width(beaconWidth)
-                                .verticalScroll(rememberScrollState()).padding(bottom = 28.dp)) { connection() }
-                            Box(Modifier.weight(1f)) { cabinet(false) }
+            // Measure the live message first. Only the remaining safe area belongs to the scroll panes.
+            Column(Modifier.fillMaxSize().safeDrawingPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
+                BoxWithConstraints(
+                    Modifier.weight(1f).fillMaxWidth().testTag("desk-viewport").clipToBounds().padding(horizontal = 13.dp),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    if (maxWidth > 660.dp && LocalDensity.current.fontScale <= 1.45f) {
+                        val beaconWidth = (minOf(maxWidth, 1160.dp) * .38f).coerceAtLeast(282.dp)
+                        // A fixed header could consume the remaining height above a landscape keyboard.
+                        val scrollHeader = maxHeight < 160.dp
+                        Column(Modifier.widthIn(max = 1160.dp).fillMaxSize()) {
+                            if (!scrollHeader) DeskHeader(openSettings)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                Column(Modifier.width(beaconWidth)
+                                    .verticalScroll(rememberScrollState()).padding(bottom = 28.dp)) {
+                                    if (scrollHeader) DeskHeader(openSettings)
+                                    connection()
+                                }
+                                Box(Modifier.weight(1f)) { cabinet(false) }
+                            }
+                        }
+                    } else {
+                        Box(Modifier.widthIn(max = 442.dp).fillMaxSize()) {
+                            cabinet(true)
                         }
                     }
-                } else {
-                    Box(Modifier.widthIn(max = 442.dp).fillMaxSize()) {
-                        cabinet(true)
+                }
+                BoxWithConstraints {
+                    // A multi-line message can scroll without taking the entire viewport at large font scales.
+                    val messageLimit = maxHeight / 2
+                    SnackbarHost(messages, Modifier.testTag("desk-snackbar")) { data ->
+                        Snackbar(data, Modifier.heightIn(max = messageLimit).verticalScroll(rememberScrollState()))
                     }
                 }
             }
-            SnackbarHost(messages, Modifier.align(Alignment.BottomCenter).safeDrawingPadding())
         }
         LaunchedEffect(state.message) {
             val text = state.message ?: return@LaunchedEffect
