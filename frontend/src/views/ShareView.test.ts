@@ -75,6 +75,47 @@ describe('ShareView upload lifecycle', () => {
     wrapper.unmount()
   })
 
+  it('offers only the inline retry for one failed file alongside a completed file', async () => {
+    api.publicUpload.mockRejectedValueOnce(new Error('上传失败'))
+    const { wrapper } = await mountShare()
+    await selectFiles(wrapper, 'failed.txt', 'done.txt')
+    await wrapper.get('.primary-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.upload-summary .primary-btn').exists()).toBe(false)
+    const retry = wrapper.get('[data-status="error"] .q-actions button')
+    expect(retry.text()).toBe('重试')
+    expect(retry.attributes('aria-description')).toBe('failed.txt')
+    await retry.trigger('click')
+    await flushPromises()
+    expect(api.publicUpload.mock.calls.map(([, file]) => file.name)).toEqual(['failed.txt', 'done.txt', 'failed.txt'])
+    expect(wrapper.get('h1').text()).toBe('上传完成')
+    wrapper.unmount()
+  })
+
+  it('distinguishes a mixed batch from retrying failures without resending an unconfirmed file', async () => {
+    api.publicUpload.mockRejectedValueOnce(new Error('上传失败'))
+      .mockImplementationOnce(async (_token, _file, options) => {
+        options.onUnconfirmed('check-later')
+        throw new Error('连接中断')
+      })
+    const { wrapper } = await mountShare()
+    await selectFiles(wrapper, 'a.txt', 'unknown.txt', 'b.txt')
+    await wrapper.get('.primary-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.upload-summary .primary-btn').text()).toBe('上传 1 项，重试 1 项')
+    api.publicUpload.mockRejectedValueOnce(new Error('上传失败')).mockRejectedValueOnce(new Error('上传失败'))
+    await wrapper.get('.upload-summary .primary-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.upload-summary .primary-btn').text()).toBe('重试 2 项')
+    await wrapper.get('.upload-summary .primary-btn').trigger('click')
+    await flushPromises()
+    expect(api.publicUpload.mock.calls.map(([, file]) => file.name))
+      .toEqual(['a.txt', 'unknown.txt', 'a.txt', 'b.txt', 'a.txt', 'b.txt'])
+    expect(wrapper.get('[data-status="unknown"] .q-actions button').text()).toBe('查询结果')
+    expect(wrapper.find('.upload-summary .primary-btn').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('guards token changes, never moves queued files to a different share, and ignores late responses', async () => {
     const { wrapper, router } = await mountShare()
     let resolve!: (value: { ok: boolean }) => void

@@ -33,6 +33,7 @@ export async function observeUpload(page, service, shot) {
   await button(page, '开始上传').click()
   const retry = button(row, '重试')
   await retry.waitFor()
+  assert.equal(await button(page, '开始上传').count(), 0)
   assert(issued && operations.length === 1 && operations[0] && bodies === 0)
   await shot(page, 'upload-contrast-retry', { fullPage: false })
   const network = await page.context().newCDPSession(page)

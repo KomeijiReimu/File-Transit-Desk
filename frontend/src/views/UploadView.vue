@@ -33,7 +33,7 @@ const {
   uploading,
   currentUpload,
   busy: uploadBusy,
-  hasPendingUploads,
+  batchAction,
   finishedCount,
   totalBytes,
   finishedBytes,
@@ -249,7 +249,7 @@ watch(() => route.query, () => {
             <p v-if="uploading" class="upload-limit-note" role="status">上传期间请勿关闭页面。</p>
           </div>
           <div class="upload-progress wide" :class="{ 'visually-hidden': readyToSend }" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
-          <button v-if="hasPendingUploads || uploading" class="primary-btn" type="button" :disabled="uploadBusy || !canUpload" @click="uploadAll">{{ uploading ? '上传中…' : '开始上传' }}</button>
+          <button v-if="batchAction" class="primary-btn" type="button" :disabled="uploadBusy || !canUpload" @click="uploadAll">{{ batchAction }}</button>
           <button v-if="uploading" class="ghost-btn danger" type="button" :aria-description="currentUpload?.file.name" @click="cancelCurrentUpload">取消当前上传</button>
         </div>
       </div>

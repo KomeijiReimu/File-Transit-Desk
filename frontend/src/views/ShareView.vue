@@ -153,6 +153,7 @@ const {
   finishedCount,
   summary,
   unknownCount,
+  batchAction,
   overallProgress,
   currentSpeed,
   add: addUploadItem,
@@ -381,7 +382,7 @@ onUnmounted(() => {
                   <small>{{ formatBytes(finishedBytes) }} / {{ formatBytes(totalBytes) }}<template v-if="uploading"> · {{ formatSpeed(currentSpeed) }}</template></small>
                 </div>
                 <div class="upload-progress wide" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
-                <button v-if="validFlag" class="primary-btn" type="button" :disabled="!hasPendingUploads || uploadBusy" @click="uploadAll">{{ uploading ? '上传中…' : '开始上传' }}</button>
+                <button v-if="validFlag && batchAction" class="primary-btn" type="button" :disabled="uploadBusy" @click="uploadAll">{{ batchAction }}</button>
                 <button v-if="uploading" class="ghost-btn danger" type="button" :aria-description="currentUpload?.file.name" @click="cancelCurrentUpload">取消当前上传</button>
               </div>
             </div>

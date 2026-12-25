@@ -101,6 +101,15 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
   const finishedCount = computed(() => queue.value.filter((item) => item.status === 'success').length)
   const failedCount = computed(() => queue.value.filter(item => item.status === 'error' || item.status === 'blocked').length)
   const unknownCount = computed(() => queue.value.filter(item => item.status === 'unknown').length)
+  const batchAction = computed(() => {
+    if (uploading.value) return '上传中…'
+    // 与 uploadAll 保持一致：已失效的目标和待确认的结果都不能重传。
+    const queued = queue.value.filter(item => item.status === 'queued').length
+    const retryable = queue.value.filter(item => item.status === 'error').length
+    if (queued && retryable) return `上传 ${queued} 项，重试 ${retryable} 项`
+    if (queued) return unknownCount.value ? `上传 ${queued} 项` : '开始上传'
+    return retryable > 1 ? `重试 ${retryable} 项` : ''
+  })
   const overallProgress = computed(() => {
     if (!queue.value.length) return 0
     if (finishedCount.value === queue.value.length) return 100
@@ -409,6 +418,7 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
     finishedCount,
     failedCount,
     unknownCount,
+    batchAction,
     summary,
     overallProgress,
     currentSpeed,
