@@ -142,7 +142,7 @@ func (s *Server) commitUploadCandidate(ctx context.Context, permitID, dirID, exp
 	}
 	done, err := publish()
 	if done {
-		s.transfers.update(uploadLeaseTransferID(leaseID), func(rec *transferRecord) { rec.Cancelable = false })
+		s.transfers.markLeasePublished(permitID, leaseID)
 	} else if resetErr := s.store.UploadNotPublished(leaseID); resetErr != nil {
 		return false, resetErr
 	}

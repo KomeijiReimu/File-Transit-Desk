@@ -323,15 +323,20 @@ func (s *Server) publicUpload(c *fiber.Ctx) error {
 		return fiber.ErrForbidden
 	}
 	resp, err := s.saveStreamingMultipart(c, streamUploadOptions{dir: dir, rel: t.Path, source: "public_token", ownerType: "token", ownerID: strconv.FormatInt(t.ID, 10), permitID: permitID, expectedSize: -1, expectedFingerprint: t.ResourceFingerprint})
-	if err != nil {
-		s.releaseTokenUse(t.ID, contentLength, "public upload failure")
-		s.criticalAudit("token_upload_failed", s.clientIP(c), fmt.Sprint(t.ID))
+	if err == nil {
+		err = s.store.AdjustTokenUploadedBytes(t.ID, uploadResponseBytes(resp)-contentLength, s.tokenUploadMaxBytes())
+		if err != nil && !resp.rollback.removePublished() {
+			err = errUploadRollbackUncertain
+		}
+	}
+	if errors.Is(err, errUploadRollbackUncertain) {
+		// Release only the transient reservation pin (deferred above). A
+		// possibly delivered upload must still consume the use and byte budget.
+		s.criticalAudit("token_upload_failed", s.clientIP(c), fmt.Sprintf("令牌 #%d：无法确认所有文件均已清除，保留本次用量。", t.ID))
 		return err
 	}
-	actualBytes := uploadResponseBytes(resp)
-	if err := s.store.AdjustTokenUploadedBytes(t.ID, actualBytes-contentLength, s.tokenUploadMaxBytes()); err != nil {
-		cleanupUploadedResponse(dir, resp)
-		s.releaseTokenUse(t.ID, contentLength, "public upload byte adjustment")
+	if err != nil {
+		s.releaseTokenUse(t.ID, contentLength, "public multipart upload")
 		s.criticalAudit("token_upload_failed", s.clientIP(c), fmt.Sprint(t.ID))
 		if errors.Is(err, store.ErrTokenUploadLimitExceeded) {
 			s.criticalAudit("token_upload_denied", s.clientIP(c), fmt.Sprintf("公开令牌 #%d 容量不足", t.ID))
@@ -349,15 +354,6 @@ func uploadResponseBytes(resp uploadResponse) int64 {
 		total += file.Size
 	}
 	return total
-}
-
-func cleanupUploadedResponse(dir config.Dir, resp uploadResponse) {
-	for _, file := range resp.Files {
-		full, _, err := fsutil.Resolve(dir.Path, file.Path)
-		if err == nil {
-			_ = os.Remove(full)
-		}
-	}
 }
 
 func (s *Server) releaseTokenUse(id int64, uploadBytes int64, context string) {

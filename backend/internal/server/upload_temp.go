@@ -28,10 +28,22 @@ func sameUploadFile(path string, expected os.FileInfo) bool {
 
 func (tmp *uploadTemp) discard() {
 	_ = tmp.Close()
-	if sameUploadFile(tmp.path, tmp.info) {
-		_ = os.Remove(tmp.path)
-	}
+	tmp.unlinkStage()
 	_ = tmp.guard.Close()
+}
+
+func (tmp *uploadTemp) unlinkStage() bool {
+	path := tmp.path
+	tmp.path = ""
+	if path == "" {
+		return true
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		// A no-replace move consumed the staging name.
+		return true
+	}
+	return err == nil && info.Mode().IsRegular() && os.SameFile(info, tmp.info) && os.Remove(path) == nil
 }
 
 const uploadTempPrefix = ".upload-v1-"
@@ -96,7 +108,7 @@ func (s *Server) createUploadTemp(dir string) (*uploadTemp, error) {
 		}
 		return nil, err
 	}
-	// Unix promotion creates a hard link; Windows moves the file.
+	// A hard link leaves the old name behind; a no-replace move does not.
 	if sameUploadFile(path, info) {
 		if err := os.Remove(path); err != nil {
 			tmp.path = signed

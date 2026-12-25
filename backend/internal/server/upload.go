@@ -27,6 +27,7 @@ type uploadResponse struct {
 	OK       bool           `json:"ok"`
 	Uploaded int            `json:"uploaded"`
 	Files    []uploadedFile `json:"files"`
+	rollback uploadRollback
 }
 
 type uploadLeaseRequest struct {

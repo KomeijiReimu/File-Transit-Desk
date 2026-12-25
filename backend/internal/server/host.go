@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"filetrans-backend/internal/config"
 	"filetrans-backend/internal/fsutil"
@@ -120,9 +122,11 @@ func (r *Runtime) HostActive() int {
 	transfers := r.server.transfers
 	transfers.mu.RLock()
 	defer transfers.mu.RUnlock()
-	active := 0
+	// A permit spans the whole request, including multipart headers, gaps
+	// between parts and cleanup. A lease alone never acquires a permit.
+	active := len(transfers.permits)
 	for _, record := range transfers.records {
-		if record.Status == transferActive || record.Status == transferCanceling {
+		if (record.Status == transferActive || record.Status == transferCanceling) && transfers.permits[record.PermitID] == nil {
 			active++
 		}
 	}
@@ -141,14 +145,51 @@ type HostTransfer struct {
 	Cancellable bool   `json:"cancellable"`
 }
 
+// A display handle identifies one waiting interval, not a permission or an
+// upload credential. Allocate it lazily only when a host requests the list.
+var hostUploadWaitSequence atomic.Uint64
+
 func (r *Runtime) HostTransfers() []HostTransfer {
-	items := []HostTransfer{}
-	for _, t := range r.server.transfers.list() {
-		if t.Status == transferActive || t.Status == transferCanceling {
-			items = append(items, HostTransfer{ID: t.ID, FileName: t.FileName, Direction: t.Type, Bytes: t.TransferredBytes, Total: t.TotalBytes, Cancellable: t.Cancelable && t.Status == transferActive})
-		}
-	}
+	items := r.server.transfers.hostSnapshot()
 	slices.SortFunc(items, func(a, b HostTransfer) int { return strings.Compare(a.ID, b.ID) })
+	return items
+}
+
+func (r *transferRegistry) hostSnapshot() []HostTransfer {
+	r.purgeExpiredRecords()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	items := make([]HostTransfer, 0, len(r.permits))
+	seen := make(map[string]bool, len(r.permits))
+	for _, rec := range r.records {
+		if rec.Status != transferActive && rec.Status != transferCanceling {
+			continue
+		}
+		cancellable := rec.Cancelable && rec.Status == transferActive
+		if p := r.permits[rec.PermitID]; p != nil {
+			if seen[p.ID] {
+				continue
+			}
+			seen[p.ID] = true
+			cancellable = cancellable && !p.canceling && !p.published
+		}
+		items = append(items, HostTransfer{ID: rec.ID, FileName: rec.FileName, Direction: rec.Type, Bytes: rec.TransferredBytes, Total: rec.TotalBytes, Cancellable: cancellable})
+	}
+	for _, p := range r.permits {
+		if seen[p.ID] {
+			continue
+		}
+		if p.waitID == "" {
+			p.waitID = "upload-wait-" + strconv.FormatUint(hostUploadWaitSequence.Add(1), 10)
+		}
+		name := "等待上传数据"
+		if p.published {
+			name = "正在确认上传结果"
+		} else if p.canceling {
+			name = "正在取消上传"
+		}
+		items = append(items, HostTransfer{ID: p.waitID, FileName: name, Direction: "upload", Total: -1, Cancellable: p.cancel != nil && !p.canceling && !p.published})
+	}
 	return items
 }
 

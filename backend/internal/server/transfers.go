@@ -64,6 +64,9 @@ type transferRegistry struct {
 type uploadPermit struct {
 	ID                  string
 	leaseID             int64
+	waitID              string
+	published           bool
+	interruptDone       chan struct{}
 	DirID               string
 	ResourceFingerprint string
 	OwnerType           string
@@ -83,6 +86,10 @@ func (r *transferRegistry) add(rec *transferRecord) {
 }
 
 func (r *transferRegistry) addLocked(rec *transferRecord) {
+	if p := r.permits[rec.PermitID]; p != nil {
+		// A delayed click from a previous wait must not cancel a new part.
+		p.waitID = ""
+	}
 	rec.TempPath = canonicalTempPath(rec.TempPath)
 	now := time.Now()
 	if existing := r.records[rec.ID]; existing != nil && rec.StartedAt.IsZero() {
@@ -165,8 +172,14 @@ func (r *transferRegistry) releaseUploadPermit(id string) {
 		return
 	}
 	r.mu.Lock()
+	p := r.permits[id]
 	delete(r.permits, id)
 	r.mu.Unlock()
+	if p != nil && p.interruptDone != nil {
+		// The handler must not return a keepalive connection to the server
+		// before a concurrent permit interrupt has finished closing it.
+		<-p.interruptDone
+	}
 }
 
 func (r *transferRegistry) uploadPermitCount() int {
@@ -198,13 +211,49 @@ func (r *transferRegistry) attachUploadLease(permitID string, leaseID int64) {
 	}
 }
 
+func (r *transferRegistry) markLeasePublished(permitID string, leaseID int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p := r.permits[permitID]; p != nil && p.leaseID == leaseID {
+		p.published = true
+	}
+	if rec := r.records[uploadLeaseTransferID(leaseID)]; rec != nil {
+		rec.Cancelable = false
+	}
+}
+
+func (r *transferRegistry) waitingPermitLocked(id string) *uploadPermit {
+	if id != "" {
+		for _, p := range r.permits {
+			if p.waitID == id && !p.canceling && !p.published && p.cancel != nil {
+				return p
+			}
+		}
+	}
+	return nil
+}
+
+// Claim the interrupt under the registry lock; perform socket I/O outside it.
+func (p *uploadPermit) interruptLocked() context.CancelFunc {
+	p.canceling = true
+	done := make(chan struct{})
+	p.interruptDone = done
+	return func() {
+		defer close(done)
+		p.cancel()
+	}
+}
+
 func (r *transferRegistry) cancelableUploadLease(id string) int64 {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if rec := r.records[id]; rec != nil && rec.Cancelable && rec.Status == transferActive {
-		if permit := r.permits[rec.PermitID]; permit != nil {
+		if permit := r.permits[rec.PermitID]; permit != nil && !permit.published {
 			return permit.leaseID
 		}
+	}
+	if p := r.waitingPermitLocked(id); p != nil {
+		return p.leaseID
 	}
 	return 0
 }
@@ -218,9 +267,8 @@ func (r *transferRegistry) cancelUploadLease(leaseID int64) {
 	var cancel context.CancelFunc
 	r.mu.Lock()
 	for _, permit := range r.permits {
-		if permit.leaseID == leaseID && !permit.canceling {
-			permit.canceling = true
-			cancel = permit.cancel
+		if permit.leaseID == leaseID && !permit.canceling && !permit.published && permit.cancel != nil {
+			cancel = permit.interruptLocked()
 			break
 		}
 	}
@@ -275,7 +323,19 @@ func (r *transferRegistry) list() []transferRecord {
 func (r *transferRegistry) cancel(id string) bool {
 	r.mu.Lock()
 	rec := r.records[id]
-	if rec == nil || rec.cancel == nil || !rec.Cancelable || rec.Status == transferCanceling || rec.Status == transferCompleted {
+	if rec == nil {
+		// cancelActiveTransfer must win the durable CAS for a leased request.
+		// Its generic fallback may only interrupt an unleased wait directly.
+		if p := r.waitingPermitLocked(id); p != nil && p.leaseID == 0 {
+			cancel := p.interruptLocked()
+			r.mu.Unlock()
+			cancel()
+			return true
+		}
+		r.mu.Unlock()
+		return false
+	}
+	if rec.cancel == nil || !rec.Cancelable || rec.Status == transferCanceling || rec.Status == transferCompleted {
 		r.mu.Unlock()
 		return false
 	}

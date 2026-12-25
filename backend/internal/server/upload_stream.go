@@ -86,7 +86,15 @@ type streamUploadOptions struct {
 // a request body stream, so package tests install a test-only reader without changing production routes.
 var testMultipartBodyFallback func(*fiber.Ctx) io.Reader
 
-func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) (uploadResponse, error) {
+func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) (_ uploadResponse, resultErr error) {
+	var leaseBody *leaseMultipartStream
+	defer func() {
+		// Do not drain a rejected part: the sender may have stopped writing.
+		// Never reuse a connection with unconsumed request framing or epilogue.
+		if resultErr != nil || leaseBody != nil && leaseBody.remaining != 0 {
+			c.Context().SetConnectionClose()
+		}
+	}()
 	if opts.permitID == "" {
 		return uploadResponse{}, s.uploadAdmissionError(c, errUploadScopedCapacity)
 	}
@@ -103,6 +111,10 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 	}
 	if body == nil {
 		return uploadResponse{}, fiber.NewError(fiber.StatusBadRequest, "上传请求流不可用，请使用直连后端上传。")
+	}
+	if opts.lease != nil {
+		leaseBody = &leaseMultipartStream{Reader: body, remaining: int64(c.Request().Header.ContentLength()), closing: []byte("--" + params["boundary"] + "--")}
+		body = leaseBody
 	}
 	reader := multipart.NewReader(body, params["boundary"])
 	targetReady := false
@@ -140,33 +152,30 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 		}
 	}
 	resp := uploadResponse{OK: true}
-	saved := []string{}
+	complete := false
+	defer func() {
+		if !complete && !resp.rollback.removePublished() {
+			resultErr = errUploadRollbackUncertain
+		}
+	}()
 	var total int64
 	fileCount := 0
 	for {
 		part, err := reader.NextPart()
-		if errors.Is(err, io.EOF) {
+		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			cleanupPaths(saved)
 			return uploadResponse{}, fiber.NewError(fiber.StatusBadRequest, "上传请求读取失败，请重试。")
 		}
 		fieldName := part.FormName()
 		fileName := part.FileName()
 		if fileName == "" {
-			value, _ := io.ReadAll(io.LimitReader(part, 4097))
-			if len(value) > 4096 {
-				cleanupPaths(saved)
-				return uploadResponse{}, fiber.NewError(fiber.StatusRequestEntityTooLarge, "上传表单字段过大。")
-			}
-			total += int64(len(value))
-			if total > mbToBytes(s.cfg().Storage.UploadMaxMB) {
-				cleanupPaths(saved)
-				return uploadResponse{}, fiber.NewError(fiber.StatusRequestEntityTooLarge, fmt.Sprintf("单次上传总量不能超过 %d MB", s.cfg().Storage.UploadMaxMB))
+			value, err := s.readUploadField(part, &total)
+			if err != nil {
+				return uploadResponse{}, err
 			}
 			if fileCount > 0 && opts.requireTargetBeforeFile && (fieldName == "dirId" || fieldName == "path") {
-				cleanupPaths(saved)
 				return uploadResponse{}, fiber.NewError(fiber.StatusBadRequest, "请把上传目录和路径放在请求参数中，不能放在文件内容之后。")
 			}
 			// Only a direct authenticated upload may choose its destination.
@@ -202,16 +211,13 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 					}
 				}
 			}
-			_ = part.Close()
 			continue
 		}
 		if !targetReady {
-			cleanupPaths(saved)
 			return uploadResponse{}, fiber.NewError(fiber.StatusBadRequest, "请把上传目录和路径放在查询参数中，或放在文件字段之前。")
 		}
 		fileCount++
-		if fileCount > s.cfg().Storage.UploadMaxFiles || opts.lease != nil && fileCount > 1 {
-			cleanupPaths(saved)
+		if fileCount > s.cfg().Storage.UploadMaxFiles {
 			return uploadResponse{}, fiber.NewError(fiber.StatusRequestEntityTooLarge, fmt.Sprintf("一次最多上传 %d 个文件", s.cfg().Storage.UploadMaxFiles))
 		}
 		if opts.fixedFileName != "" {
@@ -219,7 +225,6 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 		}
 		safeName := fsutil.SafeName(fileName)
 		if safeName == "" || !s.extensionAllowed(safeName) {
-			cleanupPaths(saved)
 			return uploadResponse{}, fiber.NewError(fiber.StatusForbidden, "该文件扩展名不允许上传")
 		}
 		diskSize := opts.expectedSize
@@ -230,30 +235,34 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 			}
 		}
 		if err := s.checkUploadDiskReserve(c, targetDir, diskSize); err != nil {
-			cleanupPaths(saved)
 			return uploadResponse{}, err
 		}
-		dst, size, err := s.savePartUniqueAtomic(c, targetDir, safeRel, safeName, part, opts.source, opts.ownerType, opts.ownerID, opts.permitID, opts.transferID, opts.dir.ID, opts.expectedSize, diskSize, opts.expectedFingerprint)
-		_ = part.Close()
+		validateTail := func(size int64) error {
+			if opts.lease != nil {
+				return s.validateLeaseMultipartTail(reader, total+size)
+			}
+			return nil
+		}
+		dst, size, err := s.savePartUniqueAtomic(c, targetDir, safeRel, safeName, part, opts, diskSize, &resp.rollback, validateTail)
 		if err != nil {
-			cleanupPaths(saved)
 			return uploadResponse{}, err
+		}
+		finalName := filepath.Base(dst)
+		resp.Files = append(resp.Files, uploadedFile{Name: finalName, Path: filepath.ToSlash(filepath.Join(safeRel, finalName)), Size: size})
+		if opts.lease != nil {
+			break // Tail and aggregate size already validated before publication.
 		}
 		total += size
 		if total > mbToBytes(s.cfg().Storage.UploadMaxMB) {
-			_ = os.Remove(dst)
-			cleanupPaths(saved)
 			return uploadResponse{}, fiber.NewError(fiber.StatusRequestEntityTooLarge, fmt.Sprintf("单次上传总量不能超过 %d MB", s.cfg().Storage.UploadMaxMB))
 		}
-		saved = append(saved, dst)
-		finalName := filepath.Base(dst)
-		resp.Files = append(resp.Files, uploadedFile{Name: finalName, Path: filepath.ToSlash(filepath.Join(safeRel, finalName)), Size: size})
 	}
 	if fileCount == 0 {
 		return uploadResponse{}, fiber.ErrBadRequest
 	}
 	resp.Uploaded = len(resp.Files)
 	_ = s.store.Audit("upload", s.clientIP(c), fmt.Sprintf("目录 %s，路径 %s，上传 %d 个文件", opts.dir.ID, displayPath(safeRel), resp.Uploaded))
+	complete = true
 	return resp, nil
 }
 
@@ -267,7 +276,8 @@ func uploadCandidateName(name string, attempt int) string {
 	return fsutil.SafeName(name)
 }
 
-func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part *multipart.Part, source, ownerType, ownerID, permitID, transferID, dirID string, expectedSize, diskSize int64, expectedFingerprint string) (string, int64, error) {
+func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part *multipart.Part, opts streamUploadOptions, diskSize int64, rollback *uploadRollback, validateTail func(int64) error) (string, int64, error) {
+	expectedSize := opts.expectedSize
 	maxBytes := mbToBytes(s.cfg().Storage.UploadMaxFileMB)
 	if expectedSize >= 0 && expectedSize < maxBytes {
 		maxBytes = expectedSize
@@ -282,12 +292,12 @@ func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part 
 	defer tmp.discard()
 	tmpName := tmp.path
 	ctx, cancel := context.WithCancel(context.Background())
-	id := transferID
+	id := opts.transferID
 	if id == "" {
 		id, _, _ = security.NewToken()
 	}
 	conn := c.Context().Conn()
-	rec := &transferRecord{ID: id, Type: "upload", Status: transferActive, Source: source, OwnerType: ownerType, OwnerID: ownerID, PermitID: permitID, DirID: dirID, Path: rel, FileName: name, TotalBytes: expectedSize, ClientIP: s.clientIP(c), Cancelable: true, TempPath: tmpName, cancel: func() {
+	rec := &transferRecord{ID: id, Type: "upload", Status: transferActive, Source: opts.source, OwnerType: opts.ownerType, OwnerID: opts.ownerID, PermitID: opts.permitID, DirID: opts.dir.ID, Path: rel, FileName: name, TotalBytes: expectedSize, ClientIP: s.clientIP(c), Cancelable: true, TempPath: tmpName, cancel: func() {
 		cancel()
 		// 管理员取消必须能打断正在阻塞的 multipart 读取；仅取消自建 context 不足以唤醒 part.Read。
 		_ = tmp.Close()
@@ -296,7 +306,7 @@ func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part 
 			_ = conn.Close()
 		}
 	}}
-	if err := s.registerUploadTransfer(c, rec, expectedFingerprint); err != nil {
+	if err := s.registerUploadTransfer(c, rec, opts.expectedFingerprint); err != nil {
 		cancel()
 		return "", 0, err
 	}
@@ -347,12 +357,12 @@ func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part 
 				r.lastSpeedAt = now
 			})
 		}
-		if errors.Is(readErr, io.EOF) {
+		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
 			_ = tmp.Close()
-			return "", written, readErr
+			return "", written, fiber.NewError(fiber.StatusBadRequest, "上传请求读取失败，请重试。")
 		}
 	}
 	if expectedSize >= 0 && written != expectedSize {
@@ -366,13 +376,19 @@ func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part 
 	if err := tmp.Close(); err != nil {
 		return "", written, err
 	}
+	if err := validateTail(written); err != nil {
+		return "", written, err
+	}
+	parent := uploadParentInfo(dir)
+	before, _ := tmp.guard.Stat()
 	for i := 0; i < maxUploadNameAttempts; i++ {
 		dst := filepath.Join(dir, uploadCandidateName(name, i))
-		done, err := s.commitUploadCandidate(ctx, permitID, dirID, expectedFingerprint, tmp, dst)
+		done, err := s.commitUploadCandidate(ctx, opts.permitID, opts.dir.ID, opts.expectedFingerprint, tmp, dst)
 		if err != nil {
 			return "", written, err
 		}
 		if done {
+			rollback.record(tmp, dst, written, parent, before)
 			return dst, written, nil
 		}
 	}
@@ -488,12 +504,6 @@ func (s *Server) saveRawUniqueAtomic(c *fiber.Ctx, dir, rel, name string, reader
 		}
 	}
 	return "", written, fiber.NewError(fiber.StatusConflict, "同名文件过多，请更换文件名后重试。")
-}
-
-func cleanupPaths(paths []string) {
-	for _, p := range paths {
-		_ = os.Remove(p)
-	}
 }
 
 func (s *Server) extensionAllowed(name string) bool {
