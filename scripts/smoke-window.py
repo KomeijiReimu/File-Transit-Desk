@@ -569,6 +569,147 @@ def exercise(proc, launch, profile, output, playwright):
     return evidence
 
 
+# Observe the application's own trusted input and rendered status. The first rAF with a
+# visible changed status is a rendering opportunity, not proof of physical presentation.
+WATCH_CLICK = '''(button, starting) => {
+    const region = button.closest('.hd-access');
+    const initial = starting ? '未开启' : '已开启';
+    const pending = starting ? '正在开启' : '正在停止';
+    const final = starting ? '已开启' : '未开启';
+    const status = region.querySelector('.hd-status[role=status]');
+    if (status.textContent.trim() !== initial) throw Error('Unexpected initial status');
+    return {result: new Promise(resolve => {
+        let down, click, feedback, pendingObserved = false;
+        const timeout = setTimeout(() => resolve(null), 12000);
+        const deadline = performance.now() + 12000;
+        button.addEventListener('pointerdown', e => { if (e.isTrusted) down = e.timeStamp }, {once: true});
+        button.addEventListener('click', e => {
+            if (!e.isTrusted || down === undefined) return resolve(null);
+            click = e.timeStamp;
+            requestAnimationFrame(sample);
+        }, {once: true});
+        function sample() {
+            if (performance.now() > deadline) return resolve(null);
+            const text = status.textContent.trim();
+            const rect = status.getBoundingClientRect();
+            if (document.visibilityState === 'visible' && (text === pending || text === final) &&
+                status.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
+                rect.top >= 0 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth) {
+                const now = performance.now();
+                feedback ??= now;
+                pendingObserved ||= text === pending;
+                if (text === final && region.querySelector('.hd-main-action[aria-disabled="false"]')) {
+                    clearTimeout(timeout);
+                    const caption = region.querySelector('.hd-caption');
+                    return resolve({downToFeedbackMs: feedback - down, clickToFeedbackMs: feedback - click,
+                        downToCompleteMs: now - down, clickToCompleteMs: now - click,
+                        pendingObserved, captionAnimationMs: parseFloat(getComputedStyle(caption).animationDuration) * 1000});
+                }
+            }
+            requestAnimationFrame(sample);
+        }
+    })};
+}'''
+
+
+WATCH_SAVE = '''button => {
+    const dialog = button.closest('dialog[open]');
+    const probe = {ms: null};
+    button.addEventListener('click', event => {
+        if (!event.isTrusted) return;
+        requestAnimationFrame(function sample() {
+            const status = document.querySelector('.hd-access .hd-status[role=status]');
+            const title = document.querySelector('.hd-access .hd-caption h3');
+            const rect = title?.getBoundingClientRect();
+            if (!dialog.open && document.visibilityState === 'visible' && status?.textContent.trim() === '未开启' &&
+                title?.textContent.trim() === '开启后仅本机可访问' &&
+                title.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
+                rect.top >= 0 && rect.bottom <= innerHeight && rect.left >= 0 && rect.right <= innerWidth) {
+                probe.ms = performance.now() - event.timeStamp;
+            } else if (performance.now() - event.timeStamp < 10000) requestAnimationFrame(sample);
+        });
+    }, {once: true});
+    return probe;
+}'''
+
+
+def measure_loopback(exe, data, output, playwright, evidence):
+    # New, empty smoke profile only. No captures here, and no direct API calls or credentials.
+    data.mkdir()
+    proc = subprocess.Popen([exe, '-data', data], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        pair = wait_for(proc, lambda: windows(proc), 'interaction HWNDs', 45)
+        origin = control_origin(proc)
+        page, _ = connect_renderer(proc, data / 'private' / 'WebView2', playwright, origin, evidence)
+        page.get_by_role('button', name='设置', exact=True).click(timeout=15000)
+        dialog = page.get_by_role('dialog', name='设置', exact=True)
+        auto = dialog.get_by_role('switch', name='自动选择网络', exact=True)
+        auto.uncheck(timeout=5000)
+        local = dialog.get_by_role('group', name='本机网络地址').get_by_role('button', name=re.compile(r'^127\.0\.0\.1\s*仅本机$'))
+        local.click(timeout=5000)
+        require(not auto.is_checked() and local.get_attribute('aria-pressed') == 'true'
+                and dialog.get_by_role('textbox', name='本机 IP 地址').input_value() == '127.0.0.1',
+                'Loopback selection not confirmed.')
+        save = dialog.get_by_role('button', name='保存设置', exact=True).element_handle(timeout=5000)
+        probe = save.evaluate_handle(WATCH_SAVE)
+        save.click(timeout=5000)
+        dialog.wait_for(state='hidden', timeout=5000)
+        page.wait_for_function('probe => probe.ms !== null', arg=probe, timeout=5000)
+        evidence['loopbackSave'] = {
+            'measurement': 'Single trusted save click to first rAF with dialog closed, stopped status and visible local-only heading; not animation end or display paint.',
+            'sampleMs': probe.evaluate('probe => probe.ms'),
+        }
+        probe.dispose()
+        save.dispose()
+        (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+        region = page.get_by_role('region', name='局域网共享', exact=True)
+        stopped = region.get_by_role('heading', name='开启后仅本机可访问', exact=True)
+        timing = evidence['loopbackClicks'] = {
+            'measurement': 'Trusted input event timestamps to first visible changed status / final status with enabled action at rAF, not display paint or animation end. State and socket checks outside timing.',
+            'reducedMotion': page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches"),
+            'start': [], 'stop': [],
+        }
+        for _ in range(3):
+            stopped.wait_for(state='visible', timeout=5000)
+            # Observe a fresh regular poll *after* the saved UI appeared. startLocked
+            # binds this exact IPv4 address only when the visitor profile has autoHost off.
+            with page.expect_response(origin + '/control/api/state', timeout=15000) as poll:
+                pass
+            state = poll.value.json() if poll.value.ok else {}
+            settings = state.get('settings', {})
+            port = settings.get('port')
+            require(state.get('running') is False and state.get('stopping') is False and not state.get('error')
+                    and settings.get('mode') == 'quick' and settings.get('access') == 'open'
+                    and settings.get('autoHost') is False and settings.get('host') == '127.0.0.1'
+                    and type(port) is int and 0 < port <= 65535 and stopped.is_visible()
+                    and control_origin(proc) == origin, 'Refusing to start without saved loopback-only state.')
+            for action, name in (('start', '开启共享'), ('stop', '停止共享')):
+                starting = action == 'start'
+                button = region.get_by_role('button', name=name, exact=True).element_handle(timeout=5000)
+                probe = button.evaluate_handle(WATCH_CLICK, starting)
+                button.click(timeout=5000)
+                sample = probe.evaluate('probe => probe.result')
+                probe.dispose()
+                button.dispose()
+                require(sample, 'Missing real click or visible completion.')
+                if starting:
+                    addresses = listeners(psutil.Process(proc.pid))
+                    require(len(addresses) == 2 and {f'http://{a.ip}:{a.port}' for a in addresses}
+                            == {origin, f'http://127.0.0.1:{port}'} and region.get_by_role(
+                                'heading', name='仅本机可访问', exact=True).is_visible(), 'Unexpected sharing listener.')
+                else:
+                    require(control_origin(proc) == origin and stopped.is_visible(), 'Sharing did not stop.')
+                timing[action].append(sample)
+            (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+        quit_from_tray(proc, pair)
+        print('Loopback button timing:', json.dumps(timing), flush=True)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
@@ -602,6 +743,7 @@ def main():
                 proc.wait()
         if args.render:
             exercise_first_run(exe, Path(root).resolve() / 'portable', output, pw, evidence)
+            measure_loopback(exe, Path(root) / 'interaction', output, pw, evidence)
     print(f'{variant}: native HWND reuse and tray quit passed.')
 
 
