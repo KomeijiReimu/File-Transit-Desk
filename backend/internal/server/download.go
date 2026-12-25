@@ -44,7 +44,7 @@ func (s *Server) downloadFile(c *fiber.Ctx) error {
 		return err
 	}
 	s.bestEffortAudit("download", s.clientIP(c), fmt.Sprintf("目录 %s，文件 %s", dir.ID, displayPath(safePath)))
-	if err := c.Download(full); err != nil {
+	if err := sendDownload(c, full, info); err != nil {
 		return err
 	}
 	s.registerDownloadTransfer(c, "session", dir.ID, safePath)
@@ -155,7 +155,7 @@ func (s *Server) downloadByLease(c *fiber.Ctx) error {
 		}
 		_ = s.store.Audit("download_lease_use", s.clientIP(c), fmt.Sprintf("%s，目录 %s，文件 %s", source, lease.DirID, displayPath(lease.Path)))
 	}
-	if err := c.Download(full); err != nil {
+	if err := sendDownload(c, full, info); err != nil {
 		return err
 	}
 	s.registerDownloadTransfer(c, "download_lease", lease.DirID, lease.Path)
@@ -168,7 +168,7 @@ func (s *Server) registerDownloadTransfer(c *fiber.Ctx, source, dirID, path stri
 		(response.StatusCode() != fiber.StatusOK && response.StatusCode() != fiber.StatusPartialContent) {
 		return
 	}
-	// SendFile has already resolved Range; Content-Length describes this response,
+	// sendDownload has resolved Range; Content-Length describes this response,
 	// not the whole file. -1 explicitly denotes an unknown response size.
 	size := int64(response.Header.ContentLength())
 	if size == 0 {

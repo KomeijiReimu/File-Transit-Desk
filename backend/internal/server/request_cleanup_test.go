@@ -17,6 +17,10 @@ func TestDownloadResponseCleanupLifecycle(t *testing.T) {
 	if err := os.WriteFile(path, []byte("0123456789"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name, method, byteRange string
 		status                  int
@@ -44,7 +48,7 @@ func TestDownloadResponseCleanupLifecycle(t *testing.T) {
 				}
 				if test.streamWriter {
 					c.Context().SetBodyStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("stream") })
-				} else if err := c.Download(path); err != nil {
+				} else if err := sendDownload(c, path, info); err != nil {
 					return err
 				}
 				original = c.Response().BodyStream()
@@ -97,6 +101,13 @@ func TestDownloadResponseCleanupLifecycle(t *testing.T) {
 			_, err := ctx.Response.WriteTo(writer)
 			if (err != nil) != test.sendError {
 				t.Fatalf("write response: %v", err)
+			}
+			if original != nil && !test.streamWriter {
+				// Fd reports the invalid descriptor on every supported platform;
+				// Stat on a closed Windows handle need not return os.ErrClosed.
+				if original.(*downloadBody).R.(*os.File).Fd() != ^uintptr(0) {
+					t.Fatal("response kept file open until user-value cleanup")
+				}
 			}
 			// fasthttp runs this after response processing, also on write failures.
 			ctx.ResetUserValues()
