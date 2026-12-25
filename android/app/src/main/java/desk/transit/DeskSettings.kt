@@ -56,21 +56,28 @@ internal fun SettingsSheet(
                         HorizontalDivider()
                         Preference("允许访客发送消息", state.visitorChat, enabled = state.canEdit,
                             icon = Symbol.Message, change = actions::setVisitorChat)
+                        if (state.visitorChat || state.running) {
+                            Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (state.visitorChat) Hint(ChatNotice)
+                                if (state.running) Text("更改此设置会重启共享。${state.restartNotice}",
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                         if (state.running && state.visitorChat && !state.stopping) {
                             HorizontalDivider()
                             SheetRow(Symbol.Message, "查看消息") { navigate(SettingsPage.Messages) }
                         }
                         HorizontalDivider()
-                        SheetRow(Symbol.Upload, "上传限制", "单个 ${state.uploadMaxFileMB} MB") { navigate(SettingsPage.Limits) }
+                        val mb = state.uploadMaxFileMB
+                        val limit = if (mb >= 1024 && mb % 1024 == 0) "${mb / 1024} GB" else "$mb MB"
+                        SheetRow(Symbol.Upload, "上传限制", "每个文件最多 $limit") { navigate(SettingsPage.Limits) }
                         HorizontalDivider()
                         SheetRow(Symbol.Folder, "导出文件夹", when {
                             state.exportFolderIssue != null -> "文件夹不可用"
                             else -> state.exportFolder ?: "未选择"
                         }) { navigate(SettingsPage.Storage) }
                     }
-                    if (state.visitorChat) Hint(ChatNotice)
-                    if (state.running) Text("更改访客消息设置会重启共享。${state.restartNotice}",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Group {
                         SheetRow(Symbol.Wifi, "局域网", when {
                             state.networkHint != null -> "未连接"
