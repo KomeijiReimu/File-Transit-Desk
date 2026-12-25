@@ -25,7 +25,9 @@ data class SharedFile(val id: String, val name: String)
 data class Transfer(
     val id: String, val fileName: String, val direction: String,
     val bytes: Long, val total: Long, val cancellable: Boolean,
-)
+) {
+    val canCancel get() = direction == "upload" && cancellable
+}
 
 data class DeskState(
     val ready: Boolean = false,
@@ -51,12 +53,13 @@ data class DeskState(
     val busy get() = changing || starting
     val stopping get() = draining || (serviceId != null && !starting && !running)
     val canStart get() = ready && !busy && !running && !stopping && serviceId == null
+    val canCancelUploads get() = ready && !busy && serviceId != null && (running || draining)
 }
 
 interface DeskActions {
     fun start(host: String, port: Int)
     fun stop(owner: String?)
-    fun cancel(id: String)
+    fun cancel(owner: String, id: String)
     fun refresh()
     fun pick()
     fun remove(id: String)
@@ -207,17 +210,27 @@ class Desk(private val app: Application) {
             dismissLink()
             client.stop()
         }
-        if (release) current.update {
-            if (it.serviceId == owner) it.copy(serviceId = null, starting = false) else it
-        }
-        // A system timeout can destroy the foreground service before drain finishes.
+        // Keep the owner for cancellation even if Android destroys the service
+        // before the last admitted upload has finished draining.
         while (current.value.draining && current.value.ready) {
             delay(500)
             poll()
         }
+        if (release) current.update {
+            if (it.serviceId == owner) it.copy(serviceId = null, starting = false) else it
+        }
     }
 
-    fun cancel(id: String) { scope.launch { change { client.cancel(id) } } }
+    fun cancel(owner: String, id: String) {
+        scope.launch {
+            change(owner) {
+                val state = current.value
+                if ((state.running || state.draining) && state.transfers.any { it.id == id && it.canCancel }) {
+                    client.cancel(id)
+                }
+            }
+        }
+    }
 
     fun include(uris: List<Uri>) {
         scope.launch {

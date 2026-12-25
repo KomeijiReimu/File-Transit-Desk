@@ -152,7 +152,7 @@ open class MainActivity : ComponentActivity(), DeskActions {
     }
 
     override fun stop(owner: String?) { desk.stop(owner) }
-    override fun cancel(id: String) = desk.cancel(id)
+    override fun cancel(owner: String, id: String) = desk.cancel(owner, id)
     override fun refresh() = desk.refresh()
     override fun pick() {
         runCatching { picker.launch(arrayOf("*/*")) }.onFailure { desk.message("无法打开文件选择器。") }

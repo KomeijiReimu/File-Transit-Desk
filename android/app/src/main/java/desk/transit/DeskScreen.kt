@@ -244,6 +244,8 @@ private fun DeskContent(state: DeskState, actions: DeskActions) {
     var inbox by rememberSaveable { mutableStateOf(false) }
     var editing by rememberSaveable(state.running, state.pending) { mutableStateOf(false) }
     var removeId by rememberSaveable(state.running, state.pending) { mutableStateOf<String?>(null) }
+    val owner = state.serviceId
+    var cancelId by remember(owner) { mutableStateOf<String?>(null) }
     val idle = state.ready && !state.busy && !state.stopping
     val serving = state.running || state.stopping
     val canEdit = idle && !serving
@@ -267,8 +269,8 @@ private fun DeskContent(state: DeskState, actions: DeskActions) {
                 Text("当前传输", Modifier.padding(start = 6.dp, top = 4.dp).semantics { heading() },
                     color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
             }
-            items(state.transfers, key = { "transfer:${it.id}" }) { transfer ->
-                TransferRow(transfer, enabled = idle && state.running) { actions.cancel(transfer.id) }
+            items(state.transfers, key = { "transfer:$owner:${it.id}" }) { transfer ->
+                TransferRow(transfer, enabled = state.canCancelUploads) { cancelId = transfer.id }
             }
         }
         item(key = "folders") { FolderTabs(inbox, state.files.size, state.incoming.size) { inbox = it } }
@@ -293,7 +295,19 @@ private fun DeskContent(state: DeskState, actions: DeskActions) {
 
     val link = state.link
     val removal = removeId?.let { id -> state.files.firstOrNull { it.id == id } }
+    val upload = state.transfers.firstOrNull { it.id == cancelId && it.canCancel }
     when {
+        owner != null && upload != null && serving -> AlertDialog(
+            onDismissRequest = { cancelId = null },
+            title = { Text("取消上传？") },
+            text = { Text("取消后，发送方需要重新上传“${upload.fileName.ifBlank { "未命名文件" }}”。", Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = {
+                TextButton(onClick = { cancelId = null; actions.cancel(owner, upload.id) }, enabled = state.canCancelUploads) {
+                    Text("取消上传", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { cancelId = null }) { Text("继续上传") } },
+        )
         state.pending > 0 -> SharePrompt(state, actions) { inbox = false; actions.acceptShare() }
         link != null && state.running && !state.stopping -> key(link) {
             LinkDialog(link, local, actions::dismissLink)
@@ -406,7 +420,7 @@ private fun TransferRow(transfer: Transfer, enabled: Boolean, cancel: () -> Unit
     val context = LocalContext.current
     val name = transfer.fileName.ifBlank { "未命名文件" }
     val upload = transfer.direction == "upload"
-    val canCancel = upload && transfer.cancellable
+    val canCancel = transfer.canCancel
     val tint = if (upload) colors.primary else colors.secondary
     val bytes = transfer.bytes.coerceAtLeast(0L)
     val transferred = Formatter.formatShortFileSize(context, bytes)
