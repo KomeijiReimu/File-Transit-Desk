@@ -110,6 +110,62 @@ async function quickInbox(browser, control) {
   await sendPublicFile(visitor, initial.inbox, file('inbox.txt', 'Quick inbox\n'))
   await visitor.close()
   await cancelInboxTransfer(page, origin, path, initial.inbox)
+  return { page, origin, inbox: initial.inbox }
+}
+
+async function checkQuickTarget(browser, root, { page, origin, inbox }) {
+  await button(page.getByRole('dialog', { name: '正在传输' }), '关闭').click()
+  await page.getByRole('button', { name: /正在传输\s*0$/ }).waitFor()
+  await button(page, '停止共享').click()
+  await button(page, '开始共享').waitFor()
+
+  const sample = file('sample-A.txt', 'Synthetic download fixture\n')
+  const source = join(root, 'source')
+  const destination = join(root, 'inbox-D')
+  await mkdir(source)
+  await mkdir(destination)
+  await writeFile(join(source, sample.name), sample.buffer)
+  const before = await readdir(inbox)
+  const selected = page.locator('.hd-items [aria-pressed=true] strong')
+
+  // Both new resources lack IDs until saved. The backend may regroup directories
+  // ahead of files; the selected target must follow D, not its former row index.
+  for (const [kind, label, path, name] of [
+    ['单文件', '文件路径', join(source, sample.name), sample.name],
+    ['目录', '目录路径', destination, 'inbox-D'],
+  ]) {
+    await button(page, '添加共享内容').click()
+    const dialog = page.getByRole('dialog', { name: '添加共享内容' })
+    await button(dialog, kind).click()
+    await dialog.getByLabel(label).fill(path)
+    await button(dialog, '添加').click()
+    await dialog.waitFor({ state: 'hidden' })
+    assert.equal(await selected.textContent(), name)
+  }
+  assert.deepEqual(await page.locator('.hd-items strong').allTextContents(), ['收件箱', sample.name, 'inbox-D'])
+  await button(page, '保存并启动').click()
+  await text(page, origin).waitFor()
+  assert.equal(await selected.textContent(), 'inbox-D')
+  const [response] = await Promise.all([
+    page.waitForResponse(new URL('/control/api/link', page.url()).href),
+    button(page, '生成收件链接').click(),
+  ])
+  assert(response.ok())
+  const { path } = await response.json()
+  assert(/^\/share\/[\w.~-]+$/.test(path))
+  const visitor = await newPage(browser, phone)
+  const info = await visitor.request.get(`${origin}/t/${path.split('/').at(-1)}/info`)
+  assert(info.ok())
+  const target = await info.json()
+  assert(target.valid && target.type === 'upload' && target.dirName === 'inbox-D')
+  await visitor.goto(origin + path)
+  const item = file('delivery.txt', 'For inbox D only\n')
+  await sendPublicFile(visitor, destination, item)
+  assert.deepEqual(await readdir(destination), [item.name])
+  assert.deepEqual(await readdir(inbox), before)
+  assert.deepEqual(await readdir(source), [sample.name])
+  assert.deepEqual(await readFile(join(source, sample.name)), sample.buffer)
+  await visitor.close()
   await page.close()
 }
 
@@ -196,7 +252,7 @@ async function exerciseQr(page) {
   const ip = '192.0.2.10'
   const settings = {
     mode: 'quick', host: '192.0.2.9', port: 17878,
-    resources: [{ id: 'inbox', name: '收件箱', path: '/demo/inbox', type: 'directory', allowUpload: true }],
+    resources: [{ id: 'inbox', name: '收件箱', path: '/demo/inbox', type: 'directory', allowUpload: true, allowDownload: false }],
   }
   let running = false
   let links = 0
@@ -221,6 +277,7 @@ async function exerciseQr(page) {
       case 'start': running = settings.host === ip; break
       case 'link':
         if (!running || request.postDataJSON().kind !== 'upload') return route.abort()
+        assert.deepEqual(request.postDataJSON(), { id: 'inbox', kind: 'upload', expected: settings.resources[0] })
         links++
         json = { path: '/share/preview-only' }
         break
@@ -468,8 +525,9 @@ async function run() {
   const browser = await step('Launch Chromium', () => chromium.launch())
   try {
     await step('Offline QR fixture: keyboard, motion and theme', () => qrPreview(browser))
-    await withDesktop(async control => {
-      await step('Quick mode: loopback inbox, upload and cancel from desktop', () => quickInbox(browser, control))
+    await withDesktop(async (control, root) => {
+      const quick = await step('Quick mode: loopback inbox, upload and cancel from desktop', () => quickInbox(browser, control))
+      await step('Quick mode: keep the selected inbox after saving mixed resources', () => checkQuickTarget(browser, root, quick))
     })
     await withDesktop(async (control, root) => {
       const service = await step('Save settings and start the embedded service', () => startService(control, root))

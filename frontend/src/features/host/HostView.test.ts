@@ -2,7 +2,8 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toDataURL } from 'qrcode'
 import HostView from '@/views/HostView.vue'
-import type { HostState, SaveRequest, Settings, SystemInfo } from './control'
+import type { HostState, Resource, SaveRequest, Settings, SystemInfo } from './control'
+import ResourceEditor from './ResourceEditor.vue'
 import { isAbsolutePath, readOnlyFile, shareKind, validAdminPassword } from './sharing'
 
 vi.mock('qrcode', () => ({ toDataURL: vi.fn(async () => 'data:image/png;base64,qr') }))
@@ -14,6 +15,9 @@ let server: Settings
 let system: SystemInfo
 let calls: { endpoint: string; request: RequestInit }[]
 let saveError = ''
+let afterSave: (() => void) | undefined
+let afterStart: (() => void) | undefined
+let afterLink: (() => void) | undefined
 const requests = (name: string) => calls.filter(call => call.endpoint === name)
 const payload = (name: string) => JSON.parse(requests(name)[0].request.body as string)
 
@@ -25,16 +29,20 @@ function fixture(endpoint: string, request: RequestInit) {
     case 'system': return Response.json(system)
     case 'profile?mode=server': return Response.json(server)
     case 'profile?mode=quick': return Response.json(state.settings)
-    case 'start': state.running = true; break
+    case 'start': state.running = true; afterStart?.(); break
     case 'stop': state.running = false; break
     case 'save': {
       if (saveError) return Response.json({ error: saveError }, { status: 409 })
       const { mode, host, port, username, resources } = JSON.parse(request.body as string) as SaveRequest
-      state.settings = { mode, host, port, username, resources: resources.map((r, i) => ({ ...r, id: r.id || `new${i}` })) }
+      // Match Go SetResources + Resources: allocate IDs first, read directories before files.
+      const assigned = resources.map((r, i) => ({ ...r, id: r.id || `new${i}` }))
+      const ordered = [...assigned.filter(r => r.type === 'directory'), ...assigned.filter(r => r.type === 'file')]
+      state.settings = { mode, host, port, username, resources: ordered }
+      afterSave?.()
       break
     }
     case 'pick': return Response.json({ path: '/home/slides.pdf' })
-    case 'link': return Response.json({ path: '/share/share-token' })
+    case 'link': afterLink?.(); return Response.json({ path: '/share/share-token' })
     case 'transfers': return Response.json({ items: [{ id: 't', direction: 'upload', fileName: 'a.txt', bytes: 10, total: 20, cancellable: true }] })
     case 'update': return Response.json({ version: 'v2', url: 'https://example.org/v2', current: false })
     case 'import?name=A%20%26%20B.pdf': return Response.json({ path: '/data/copies/123.pdf' })
@@ -61,6 +69,7 @@ beforeEach(() => {
   system = { autostart: false, autostartSupported: true, contextMenu: false, contextMenuSupported: true, platform: 'windows', version: 'v1' }
   calls = []
   saveError = ''
+  afterSave = afterStart = afterLink = undefined
   vi.stubGlobal('fetch', vi.fn(async (url: string, request: RequestInit) => fixture(url.replace('/control/api/', ''), request)))
 })
 
@@ -83,6 +92,16 @@ async function click(text: string) {
   if (!button) throw new Error(`找不到按钮：${text}`)
   await button.trigger('click')
   await flushPromises()
+}
+
+async function addDirectory(path: string) {
+  await click('添加')
+  await wrapper.get('#hd-path').setValue(path)
+  await wrapper.get('dialog form').trigger('submit')
+}
+
+function selectedPath() {
+  return wrapper.find('.hd-resource[aria-pressed="true"]').attributes('title')
 }
 
 describe('本机控制中心', () => {
@@ -122,7 +141,7 @@ describe('本机控制中心', () => {
     await wrapper.get('select[aria-label="选择局域网 IP"]').setValue('192.168.1.9')
     await click('保存并启动')
     expect(payload('save').host).toBe('192.168.1.9')
-    expect(payload('link')).toEqual({ id: 'inbox', kind: 'upload' })
+    expect(payload('link')).toEqual({ id: 'inbox', kind: 'upload', expected: state.settings.resources[0] })
     expect(toDataURL).toHaveBeenCalledWith(`${origin}/share/share-token`, expect.objectContaining({ margin: 4 }))
     expect(wrapper.get('button[aria-label="服务设置"]').attributes('disabled')).toBeDefined()
     await vi.advanceTimersByTimeAsync(6100)
@@ -130,9 +149,136 @@ describe('本机控制中心', () => {
     await wrapper.findAll('.hd-resource')[1].trigger('click')
     expect(wrapper.find('.hd-code').exists()).toBe(false)
     await click('生成下载链接')
-    expect(JSON.parse(requests('link')[1].request.body as string)).toEqual({ id: 'notes', kind: 'download' })
+    expect(JSON.parse(requests('link')[1].request.body as string)).toEqual({ id: 'notes', kind: 'download', expected: state.settings.resources[1] })
     await click('停止共享')
     expect(wrapper.find('.hd-code').exists()).toBe(false)
+  })
+
+  it('新建收件目录后立即启动，按服务端分配的 ID 发收件链接，绝不误发重排后的私人文件', async () => {
+    await openDesk()
+    await addDirectory('/home/drop')
+    expect(selectedPath()).toBe('/home/drop')
+    await click('保存并启动')
+    const directory = { ...state.settings.resources[0], name: 'drop', path: '/home/drop', id: 'new2' }
+    expect(state.settings.resources.map(r => r.id)).toEqual(['inbox', 'new2', 'notes'])
+    expect(selectedPath()).toBe('/home/drop')
+    expect(requests('link')).toHaveLength(1)
+    expect(payload('link')).toEqual({ id: 'new2', kind: 'upload', expected: directory })
+    expect(wrapper.get('.hd-code img').attributes('alt')).toBe('临时收件二维码')
+  })
+
+  it('单独保存后，轮询、移除前一行与再次启动都跟随选择，不跟随行号', async () => {
+    await openDesk()
+    await addDirectory('/home/drop')
+    await click('保存更改')
+    state.settings.resources.reverse()
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(selectedPath()).toBe('/home/drop')
+    await wrapper.get('[aria-label="移除notes.txt"]').trigger('click')
+    state.settings.resources.reverse()
+    await vi.advanceTimersByTimeAsync(3100)
+    await click('移除')
+    expect(selectedPath()).toBe('/home/drop')
+    expect(wrapper.get('.hd-items').text()).not.toContain('notes.txt')
+    afterStart = () => state.settings.resources.reverse()
+    await click('保存并启动')
+    expect(payload('link')).toEqual({ id: 'new2', kind: 'upload', expected: state.settings.resources[0] })
+    state.settings.resources.reverse()
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(selectedPath()).toBe('/home/drop')
+    expect(wrapper.find('.hd-code').exists()).toBe(true)
+    expect(requests('link')).toHaveLength(1)
+  })
+
+  it('编辑时列表重排仍修改原目标，选择跟随明确提交的新类型与权限', async () => {
+    await openDesk()
+    await wrapper.get('[aria-label="编辑收件箱"]').trigger('click')
+    state.settings.resources.reverse()
+    await vi.advanceTimersByTimeAsync(3100)
+    const replacement = { ...readOnlyFile('/home/new.txt'), id: 'inbox' }
+    wrapper.getComponent(ResourceEditor).vm.$emit('apply', replacement)
+    await flushPromises()
+    expect(selectedPath()).toBe('/home/new.txt')
+    await click('保存并启动')
+    expect(state.settings.resources.map(r => r.id)).toEqual(['notes', 'inbox'])
+    expect(payload('link')).toEqual({ id: 'inbox', kind: 'download', expected: replacement })
+  })
+
+  it('删除所选项后不默认改选其他文件，直到用户重新选择', async () => {
+    await openDesk()
+    await wrapper.get('[aria-label="移除收件箱"]').trigger('click')
+    await click('移除')
+    await click('保存并启动')
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(wrapper.find('.hd-item.is-selected').exists()).toBe(false)
+    expect(requests('link')).toHaveLength(0)
+    await wrapper.get('.hd-resource').trigger('click')
+    await click('开始共享')
+    expect(payload('link').id).toBe('notes')
+  })
+
+  it('多个相同草稿无法唯一匹配服务端分配的 ID 时不签发', async () => {
+    await openDesk()
+    await addDirectory('/home/duplicate')
+    await addDirectory('/home/duplicate')
+    await click('保存并启动')
+    expect(requests('link')).toHaveLength(0)
+    expect(wrapper.find('.hd-item.is-selected').exists()).toBe(false)
+  })
+
+  it('服务端未返回新增目标时，不能认领原来同路径、同名的资源', async () => {
+    state.settings.resources[0].name = 'inbox'
+    await openDesk()
+    await addDirectory('/home/inbox')
+    afterSave = () => { state.settings.resources = state.settings.resources.filter(r => r.id !== 'new2') }
+    await click('保存并启动')
+    expect(requests('link')).toHaveLength(0)
+    expect(wrapper.find('.hd-item.is-selected').exists()).toBe(false)
+  })
+
+  it.each([
+    ['删除目标', (rows: Resource[]) => rows.shift()],
+    ['相同内容换了 ID', (rows: Resource[]) => { rows[0].id = 'replacement' }],
+    ['同 ID 更换路径', (rows: Resource[]) => { rows[0].path = '/home/private' }],
+    ['同 ID 更换名称', (rows: Resource[]) => { rows[0].name = '新收件箱' }],
+    ['同 ID 更换权限', (rows: Resource[]) => { rows[0].allowDownload = true }],
+    ['同 ID 改为文件', (rows: Resource[]) => { rows[0] = { ...rows[1], id: 'inbox' } }],
+  ] as const)('启动过程中其他窗口%s，不再自动签发', async (_, mutate) => {
+    await openDesk()
+    afterStart = () => { mutate(state.settings.resources) }
+    await click('开始共享')
+    expect(requests('link')).toHaveLength(0)
+    expect(toDataURL).not.toHaveBeenCalled()
+    expect(wrapper.find('.hd-item.is-selected').exists()).toBe(false)
+  })
+
+  it('手动生成前后重新核对目标，期间同 ID 内容变化不显示返回的二维码', async () => {
+    state.running = true
+    await openDesk()
+    state.settings.resources[0].path = '/home/replaced'
+    await click('生成收件链接')
+    expect(requests('link')).toHaveLength(0)
+    await wrapper.findAll('.hd-resource')[1].trigger('click')
+    const expected = { ...state.settings.resources[1] }
+    afterLink = () => { state.settings.resources[1].path = '/home/private.pdf' }
+    await click('生成下载链接')
+    expect(payload('link')).toEqual({ id: 'notes', kind: 'download', expected })
+    expect(toDataURL).not.toHaveBeenCalled()
+    expect(wrapper.find('.hd-url-actions').exists()).toBe(false)
+  })
+
+  it('轮询发现同 ID 内容变化时丢弃旧链接，即使内容恢复也不再显示', async () => {
+    await openDesk()
+    await click('开始共享')
+    expect(wrapper.find('.hd-code').exists()).toBe(true)
+    state.settings.resources[0].path = '/home/replaced'
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    expect(wrapper.find('.hd-url-actions').exists()).toBe(false)
+    state.settings.resources[0].path = '/home/inbox'
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    expect(requests('link')).toHaveLength(1)
   })
 
   it('绑定所有网卡时不预选地址，也不暴露空白分享链接', async () => {
@@ -272,10 +418,14 @@ describe('本机控制中心', () => {
     expect(new Headers(requests(endpoint)[0].request.headers).get('Content-Type')).toBe('application/octet-stream')
     expect(wrapper.get('.hd-items').text()).not.toContain(file.name)
     saveError = ''
+    afterSave = () => state.settings.resources.reverse()
     await click('重试添加')
     expect(requests(endpoint)).toHaveLength(1)
     expect(wrapper.get('.hd-items').text()).toContain(file.name)
     expect(wrapper.text()).toContain('/data/copies/123.pdf')
+    expect(selectedPath()).toBe('/data/copies/123.pdf')
+    await click('开始共享')
+    expect(payload('link')).toEqual({ id: 'new2', kind: 'download', expected: state.settings.resources[0] })
   })
 
   it('右键菜单传来的文件必须先手动添加，不能自动保存或启动', async () => {

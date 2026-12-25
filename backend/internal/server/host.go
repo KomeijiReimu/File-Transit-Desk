@@ -156,13 +156,16 @@ func (r *Runtime) HostCancel(id string) bool { return r.server.cancelActiveTrans
 
 // HostLink issues an ordinary short-lived public token. This entry point never
 // accepts a relative path, a directory listing, or an account session.
-func (r *Runtime) HostLink(id, kind string) (string, error) {
+func (r *Runtime) HostLink(expected config.Dir, kind string) (string, error) {
 	s := r.server
 	s.configWriteMu.Lock()
 	defer s.configWriteMu.Unlock()
 	cfg := s.cfg()
-	dir, ok := cfg.Dir(id)
-	if !ok || !(kind == "download" && dir.Type == config.ResourceFile && dir.AllowDownload ||
+	dir, ok := cfg.Dir(expected.ID)
+	if !ok || dir != expected {
+		return "", errors.New("共享内容已更改，请重新选择。")
+	}
+	if !(kind == "download" && dir.Type == config.ResourceFile && dir.AllowDownload ||
 		kind == "upload" && dir.Type == config.ResourceDirectory && dir.AllowUpload) {
 		return "", errors.New("只能为可下载的单文件或可上传的目录创建链接。")
 	}
@@ -179,7 +182,7 @@ func (r *Runtime) HostLink(id, kind string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	token := &store.Token{Hash: hash, Type: kind, DirID: id, ResourceFingerprint: resourceAuthorizationFingerprint(dir), ExpiresAt: tokenExpiry(cfg, tokenRequest{})}
+	token := &store.Token{Hash: hash, Type: kind, DirID: dir.ID, ResourceFingerprint: resourceAuthorizationFingerprint(dir), ExpiresAt: tokenExpiry(cfg, tokenRequest{})}
 	if err := s.store.CreateTokenLimited(token, cfg.Abuse.Creation.MaxActiveTokens); err != nil {
 		return "", err
 	}

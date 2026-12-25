@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"filetrans-backend/internal/config"
 	"filetrans-backend/internal/host"
 	"filetrans-backend/internal/security"
 	"filetrans-backend/web"
@@ -240,14 +241,19 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 		err = errors.New("无法打开选择窗口，请直接输入完整路径。")
 	case "link":
 		var input struct {
-			ID   string `json:"id"`
-			Kind string `json:"kind"`
+			ID       string     `json:"id"`
+			Kind     string     `json:"kind"`
+			Expected config.Dir `json:"expected"`
 		}
 		if !parseBody(w, r, &input) {
 			return
 		}
+		if input.ID == "" || input.ID != input.Expected.ID {
+			reject(w, 409, "请重新选择要共享的内容。")
+			return
+		}
 		var link string
-		link, err = c.engine.Link(input.ID, input.Kind)
+		link, err = c.engine.LinkSelected(input.Expected, input.Kind)
 		if err == nil {
 			respond(w, 200, map[string]string{"path": link})
 			return

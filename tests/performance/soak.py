@@ -69,7 +69,9 @@ def exercise(desk, root, duration):
     require(state['settings']['mode'] == 'quick' and Path(state['inbox']) == inbox)
     desk.call('/control/api/save', {**state['settings'], 'host': '127.0.0.1', 'port': port})
     desk.call('/control/api/start', {})
-    link = desk.call('/control/api/link', {'id': 'inbox', 'kind': 'upload'})['path']
+    target = state['settings']['resources'][0]
+    require(target['id'] == 'inbox' and Path(target['path']) == inbox)
+    link = desk.call('/control/api/link', {'id': 'inbox', 'kind': 'upload', 'expected': target})['path']
     share = '/t/' + link.split('/')[-1]
     count = duration // INTERVAL
     size = len(PREFIX) + count * SLICE
@@ -192,7 +194,8 @@ def main():
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=10)
-            proc.stdout.close()
+            if proc.stdout is not None:
+                proc.stdout.close()
 
 
 if __name__ == '__main__':

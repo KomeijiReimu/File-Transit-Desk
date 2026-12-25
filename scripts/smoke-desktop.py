@@ -85,7 +85,11 @@ def check(executable, root, port, password, guest, restart):
             desk.call('/control/api/start', {})
             api.call('/api/auth/options', expected=404)
             api.call('/control', expected=404)
-            share = desk.call('/control/api/link', {'id': 'inbox', 'kind': 'upload'})['path']
+            link = {'id': 'inbox', 'kind': 'upload'}
+            desk.call('/control/api/link', link, expected=409)
+            selected = state['settings']['resources'][0]
+            desk.call('/control/api/link', {**link, 'expected': {**selected, 'path': str(folder)}}, expected=409)
+            share = desk.call('/control/api/link', {**link, 'expected': selected})['path']
             info = api.call('/t/' + share.split('/')[-1] + '/info')
             assert info['type'] == 'upload'
             desk.call('/control/api/stop', {})

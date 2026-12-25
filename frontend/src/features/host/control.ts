@@ -138,5 +138,5 @@ export const control = {
   update: (signal: AbortSignal) => request<Release>('update', undefined, signal),
   importFile: (file: File) => request<{ path: string }>(`import?name=${encodeURIComponent(file.name)}`, file),
   pick: (type: Resource['type']) => request<{ path: string }>('pick', { type }),
-  link: (id: string, kind: 'upload' | 'download') => request<{ path: string }>('link', { id, kind }),
+  link: (expected: Resource, kind: 'upload' | 'download') => request<{ path: string }>('link', { id: expected.id, kind, expected }),
 }

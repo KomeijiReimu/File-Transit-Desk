@@ -1,4 +1,4 @@
-import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowReactive, shallowRef } from 'vue'
 import {
   clearSession, control, ControlError, messageFor, SessionError,
   type HostState, type Mode, type Resource, type SaveRequest, type Settings, type SystemInfo,
@@ -7,6 +7,35 @@ import { boundOrigin, isAbsolutePath, isLoopback, readOnlyFile, shareKind } from
 
 type Panel = 'settings' | 'add' | 'edit' | 'remove' | 'quit' | 'stop' | 'transfers' | 'update' | 'import'
 type Action = 'profile' | 'save' | 'start' | 'stop' | 'quit' | 'link' | 'integration' | 'import'
+
+type ShareIntent = { resource: Resource; host: string; port: number }
+
+function sameContent(a: Resource, b: Resource) {
+  return a.type === b.type && a.path === b.path && a.name === b.name
+    && a.allowDownload === b.allowDownload && a.allowUpload === b.allowUpload
+}
+
+// Draft objects are immutable and have no ID yet. Persisted items require both
+// a unique ID and unchanged content: an ID alone can be reused in another tab.
+function resourceIndex(resources: Resource[], target: Resource) {
+  if (!target.id) return resources.indexOf(target)
+  const index = resources.findIndex(entry => entry.id === target.id)
+  if (index < 0 || !sameContent(resources[index], target)) return -1
+  return resources.some((entry, i) => i !== index && entry.id === target.id) ? -1 : index
+}
+
+function snapshot(resource: Resource) {
+  return resource.id ? { ...resource } : resource
+}
+
+// Go groups directories before files and assigns IDs during save. Never guess
+// by array position, or adopt an existing resource that happens to look alike.
+function savedTarget(draft: Resource, submitted: Resource[], previous: Resource[], actual: Resource[]) {
+  if (!submitted.includes(draft) || submitted.filter(r => !r.id && sameContent(r, draft)).length !== 1) return
+  const existing = new Set([...previous, ...submitted].map(r => r.id))
+  const candidates = actual.filter(r => r.id && !existing.has(r.id) && sameContent(r, draft))
+  if (candidates.length === 1) return candidates[0]
+}
 
 export function useHost(launchKey: string | null) {
   const state = shallowRef<HostState>()
@@ -17,7 +46,7 @@ export function useHost(launchKey: string | null) {
   const expired = ref(false)
   const exited = ref(false)
   const panel = ref<Panel>()
-  const editing = ref(-1)
+  const editTarget = shallowRef<{ mode: Mode; resource: Resource }>()
   const startAfterSave = ref(false)
   const importFile = shallowRef<File>()
   const importedPath = ref('')
@@ -27,24 +56,60 @@ export function useHost(launchKey: string | null) {
 
   // Each profile owns its edits. Polling updates the live service, not the working copies.
   const preview = shallowRef<Settings>()
-  const drafts = ref<Partial<Record<Mode, Settings>>>({})
+  const drafts = shallowReactive<Partial<Record<Mode, Settings>>>({})
   const settings = computed(() => {
     const current = state.value?.settings
     if (!current || locked.value) return current
     const profile = preview.value ?? current
-    return drafts.value[profile.mode] ?? profile
+    return drafts[profile.mode] ?? profile
   })
   const dirty = computed(() => !locked.value && settings.value && (
-    settings.value.mode !== state.value?.settings.mode || Boolean(drafts.value[settings.value.mode])
+    settings.value.mode !== state.value?.settings.mode || Boolean(drafts[settings.value.mode])
   ))
-  const hasDrafts = computed(() => Object.keys(drafts.value).length > 0)
-  const selected = ref(0)
-  const item = computed(() => settings.value?.resources[selected.value])
-  const link = shallowRef<{ id: string; path: string }>()
-  const sharePath = computed(() => {
-    if (!state.value?.running || state.value.stopping || connectionError.value || settings.value?.mode !== 'quick') return ''
-    return link.value && item.value?.id === link.value.id && shareKind(item.value) ? link.value.path : ''
+  const hasDrafts = computed(() => Object.keys(drafts).length > 0)
+  const editing = computed(() => {
+    const target = editTarget.value
+    return target && settings.value?.mode === target.mode ? resourceIndex(settings.value.resources, target.resource) : -1
   })
+  // undefined: first visit to quick mode. null: the choice was cleared and
+  // must not silently fall back to another file, even on the next poll.
+  const choice = shallowRef<Resource | null>()
+  const selected = computed(() => settings.value?.mode === 'quick' && choice.value
+    ? resourceIndex(settings.value.resources, choice.value) : -1)
+  const item = computed(() => settings.value?.resources[selected.value])
+  const link = shallowRef<ShareIntent & { path: string }>()
+  const sharePath = computed(() => {
+    if (!link.value || connectionError.value) return ''
+    return confirmedTarget(link.value, state.value) ? link.value.path : ''
+  })
+
+  function choose(resource?: Resource) {
+    choice.value = resource ? snapshot(resource) : null
+    link.value = undefined
+  }
+
+  function reconcile(previous: Resource[] = [], submitted?: Resource[]) {
+    const profile = settings.value
+    if (!profile || profile.mode !== 'quick') return
+    if (choice.value === undefined) choose(profile.resources[0])
+    const target = choice.value
+    if (!target) return
+    if (!target.id && submitted) {
+      choose(savedTarget(target, submitted, previous, profile.resources))
+    }
+    if (selected.value < 0) {
+      choose()
+      notice.value = '所选内容已更改，请重新选择要分享的文件或目录。'
+    }
+  }
+
+  function confirmedTarget(intent: ShareIntent, current?: HostState) {
+    if (current !== state.value || !current?.running || current.stopping || current.settings.mode !== 'quick') return
+    const { resources, host, port } = current.settings
+    if (intent.host !== host || intent.port !== port || !intent.resource.id) return
+    const index = resourceIndex(resources, intent.resource)
+    if (index >= 0 && selected.value === index) return resources[index]
+  }
 
   const lifetime = new AbortController()
   let refreshRequest: AbortController | undefined
@@ -73,7 +138,9 @@ export function useHost(launchKey: string | null) {
     else error.value = messageFor(reason)
   }
 
-  async function refresh() {
+  const refresh = () => readState()
+
+  async function readState(submitted?: Resource[]) {
     pause()
     if (lifetime.signal.aborted || expired.value || exited.value) return
     const request = refreshRequest = new AbortController()
@@ -83,12 +150,22 @@ export function useHost(launchKey: string | null) {
       next.settings.resources ??= []
       next.interfaces ??= []
       next.addresses ??= []
-      if (!next.running || next.stopping || next.settings.mode !== 'quick') link.value = undefined
+      const previous = state.value?.settings
       state.value = next
-      if (!item.value) selected.value = 0
+      if (preview.value?.mode === next.settings.mode) preview.value = undefined
+      reconcile(previous?.mode === 'quick' ? previous.resources : [], submitted)
+      if (link.value && !confirmedTarget(link.value, next)) link.value = undefined
+      if (editTarget.value && editing.value < 0) {
+        open()
+        error.value = '这项内容已更改，请重新选择。'
+      }
       connectionError.value = ''
+      return next
     } catch (reason) {
-      if (!request.signal.aborted) fail(reason, true)
+      if (!request.signal.aborted) {
+        link.value = undefined
+        fail(reason, true)
+      }
     } finally {
       if (!request.signal.aborted) schedule()
     }
@@ -119,7 +196,7 @@ export function useHost(launchKey: string | null) {
       await operation()
     } catch (reason) {
       fail(reason)
-      if (!expired.value && (action === 'start' || action === 'stop')) await refresh()
+      if (!expired.value && (action === 'start' || action === 'stop' || action === 'link')) await refresh()
     } finally {
       pending.value = undefined
       schedule()
@@ -129,7 +206,9 @@ export function useHost(launchKey: string | null) {
   function open(next?: Panel, index = -1) {
     if (pending.value) return
     if (locked.value && next && !['stop', 'quit', 'transfers', 'update'].includes(next)) return
-    editing.value = index
+    const profile = settings.value
+    const resource = profile?.resources[index]
+    editTarget.value = profile && resource ? { mode: profile.mode, resource: snapshot(resource) } : undefined
     panel.value = next
     if (next !== 'import') {
       importFile.value = undefined
@@ -146,7 +225,7 @@ export function useHost(launchKey: string | null) {
       const profile = await control.profile(mode)
       profile.resources ??= []
       preview.value = profile
-      selected.value = 0
+      reconcile()
       link.value = undefined
     })
   }
@@ -155,15 +234,17 @@ export function useHost(launchKey: string | null) {
     const current = settings.value
     if (!current || locked.value || busy.value) return
     const resources = [...current.resources]
-    const index = editing.value < 0 ? resources.length : editing.value
+    const index = editing.value
+    if (index < 0 && (editTarget.value || !resource)) return
+    const updateChoice = current.mode === 'quick' && (index < 0 || index === selected.value)
     if (resource) {
-      resources[index] = resource
-      selected.value = index
+      if (index < 0) resources.push(resource)
+      else resources[index] = resource
     } else {
       resources.splice(index, 1)
-      if (selected.value > index || selected.value >= resources.length) selected.value = Math.max(0, selected.value - 1)
     }
-    drafts.value[current.mode] = { ...current, resources }
+    drafts[current.mode] = { ...current, resources }
+    if (updateChoice) choose(resource)
     notice.value = ''
     open()
   }
@@ -171,7 +252,7 @@ export function useHost(launchKey: string | null) {
   function setHost(host: string) {
     const profile = settings.value
     if (!profile || busy.value || locked.value) return
-    drafts.value[profile.mode] = { ...profile, host }
+    drafts[profile.mode] = { ...profile, host }
     error.value = ''
   }
 
@@ -217,17 +298,21 @@ export function useHost(launchKey: string | null) {
         if (!isAbsolutePath(path)) throw new ControlError('无法确认副本路径，请重新导入。')
         importedPath.value = path
       }
-      const resources = [...profile.resources, readOnlyFile(importedPath.value, file.name)]
-      await control.save({ ...profile, resources })
-      delete drafts.value.quick
-      preview.value = undefined
-      selected.value = resources.length - 1
-      notice.value = `已添加文件副本：${importedPath.value}`
-      panel.value = undefined
+      const copy = readOnlyFile(importedPath.value, file.name)
+      await persist({ ...profile, resources: [...profile.resources, copy] }, copy)
+      if (item.value) notice.value = `已添加文件副本：${importedPath.value}`
       importFile.value = undefined
       importedPath.value = ''
-      await refresh()
     })
+  }
+
+  async function persist(input: SaveRequest, target?: Resource) {
+    await control.save(input)
+    delete drafts[input.mode]
+    preview.value = undefined
+    panel.value = undefined
+    if (input.mode === 'quick') choose(target)
+    return readState(input.mode === 'quick' ? input.resources : undefined)
   }
 
   function save(start: boolean, payload?: SaveRequest) {
@@ -238,41 +323,54 @@ export function useHost(launchKey: string | null) {
       startAfterSave.value = start
       return
     }
+    const input = payload ?? profile
+    const requested = item.value
     return run(start ? 'start' : 'save', async () => {
       if (payload || dirty.value) {
-        await control.save(payload ?? profile)
-        delete drafts.value[profile.mode]
-        preview.value = undefined
-        panel.value = undefined
+        const saved = await persist(input, requested)
+        if (!saved || saved.settings.mode !== input.mode || saved.running || saved.stopping) return
       }
-      if (start) await control.command('start')
-      await refresh()
-      const current = state.value
-      if (start && current?.running && !connectionError.value && current.settings.mode === 'quick') {
-        const address = boundOrigin(current.settings, current.addresses)
-        if (address && !isLoopback(address)) await issueLink()
+      if (!start) return
+      // Freeze the selected resource before starting. A later refresh may
+      // reorder it, but must never substitute another item for auto-sharing.
+      const target = item.value
+      const intent = input.mode === 'quick' && requested && target && sameContent(requested, target)
+        && (!requested.id || requested.id === target.id)
+        ? { resource: snapshot(target), host: input.host, port: input.port } : undefined
+      if (input.mode === 'quick' && !intent) {
+        error.value = '请重新选择要分享的文件或目录。'
+        return
       }
+      await control.command('start')
+      const current = await refresh()
+      if (!current || !intent) return
+      const address = boundOrigin(current.settings, current.addresses)
+      if (address && !isLoopback(address)) await issueLink(intent, current)
     })
   }
 
-  async function issueLink() {
-    const target = item.value
-    const kind = shareKind(target)
-    if (!kind || !target?.id || settings.value?.mode !== 'quick' || !state.value?.running || state.value.stopping) return
+  async function issueLink(intent: ShareIntent, current?: HostState) {
     link.value = undefined
-    const { path } = await control.link(target.id, kind)
+    const target = confirmedTarget(intent, current ?? await refresh())
+    const kind = shareKind(target)
+    if (!target || !kind) return
+    const { path } = await control.link(target, kind)
     if (!/^\/share\/[\w.~-]+$/.test(path)) throw new ControlError('临时链接无效，请重新生成。')
-    link.value = { id: target.id, path }
+    const verified = await refresh()
+    if (confirmedTarget(intent, verified)) link.value = { ...intent, path }
   }
 
   function generateLink() {
-    return run('link', issueLink)
+    const profile = settings.value
+    if (!profile || !item.value) return
+    const intent = { resource: snapshot(item.value), host: profile.host, port: profile.port }
+    return run('link', () => issueLink(intent))
   }
 
   function selectResource(index: number) {
-    if (pending.value || selected.value === index) return
-    selected.value = index
-    link.value = undefined
+    if (pending.value || settings.value?.mode !== 'quick' || selected.value === index) return
+    choose(settings.value.resources[index])
+    notice.value = ''
     error.value = ''
   }
 

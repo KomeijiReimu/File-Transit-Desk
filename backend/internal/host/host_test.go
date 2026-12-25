@@ -116,6 +116,15 @@ func TestQuickHost(t *testing.T) {
 	if _, err := c.Link("inbox", "download"); err == nil {
 		t.Fatal("directory download allowed")
 	}
+	stale := c.State().Settings.Resources[0]
+	stale.Path = t.TempDir()
+	if _, err := c.LinkSelected(stale, "upload"); err == nil {
+		t.Fatal("issued link for changed location with same ID")
+	}
+	var issued int
+	if err := c.run.store.DB.QueryRow("SELECT count(*) FROM tokens").Scan(&issued); err != nil || issued != 0 {
+		t.Fatalf("tokens after stale selection: %d, err=%v", issued, err)
+	}
 	link, err := c.Link("inbox", "upload")
 	if err != nil || !strings.HasPrefix(link, "/share/") {
 		t.Fatalf("upload link: %s %v", link, err)
@@ -247,6 +256,9 @@ func TestHostHeadlessProfile(t *testing.T) {
 		t.Fatal("headless server selected the wrong profile")
 	}
 	request(t, c, "GET", "/api/health/ready", "", 200)
+	if _, err := c.LinkSelected(c.State().Settings.Resources[0], "upload"); err == nil {
+		t.Fatal("quick link issued for a long-running service")
+	}
 	stop(t, c)
 	if err := c.Close(); err != nil {
 		t.Fatal(err)

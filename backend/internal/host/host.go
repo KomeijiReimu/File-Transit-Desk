@@ -248,10 +248,30 @@ func (c *Controller) startLocked(mode string) (err error) {
 func (c *Controller) Link(id, kind string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// The mobile host only exposes its fixed inbox and immutable import IDs.
+	target, ok := c.profiles[quick].Dir(id)
+	if !ok {
+		return "", errors.New("请选择要共享的内容。")
+	}
+	return c.linkLocked(target, kind)
+}
+
+// LinkSelected preserves the desktop's selected resource across concurrent
+// control requests. A stale view cannot grant access to a replacement.
+func (c *Controller) LinkSelected(expected config.Dir, kind string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.linkLocked(expected, kind)
+}
+
+func (c *Controller) linkLocked(expected config.Dir, kind string) (string, error) {
 	if c.run == nil || c.run.stopping {
 		return "", errors.New("请先启动服务。")
 	}
-	return c.run.runtime.HostLink(id, kind)
+	if c.mode != quick {
+		return "", errors.New("请在快速共享中生成链接。")
+	}
+	return c.run.runtime.HostLink(expected, kind)
 }
 
 func (c *Controller) Transfers() []server.HostTransfer {
