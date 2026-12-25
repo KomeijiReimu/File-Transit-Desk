@@ -1,0 +1,226 @@
+name: Android
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      emulator:
+        description: Run API 35 x86_64 instrumentation instead of packaging arm64
+        type: boolean
+        default: false
+  workflow_call:
+    outputs:
+      signed_release:
+        description: A protected version tag was signed and verified using the Android release key
+        value: ${{ jobs.sign.outputs.signed_release || 'false' }}
+
+permissions:
+  contents: read
+
+env:
+  BUILD_TOOLS: '36.0.0'
+  MOBILE_VERSION: v0.0.0-20261210021432-8278c22f72ca
+  NDK_VERSION: 28.2.13676358
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      APK_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dev' }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - &bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - &web
+        name: Embed web client
+        working-directory: frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          mkdir -p ../backend/web/dist
+          cp -a dist/. ../backend/web/dist/
+      - &go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: backend/go.sum
+      - &java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - &gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - &sdk
+        name: Install Android SDK and NDK
+        run: |
+          sdkmanager "platforms;android-36" "platforms;android-26" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - &mobile
+        name: Install gomobile and its binding dependencies
+        working-directory: backend
+        run: |
+          go install "golang.org/x/mobile/cmd/gomobile@$MOBILE_VERSION"
+          go install "golang.org/x/mobile/cmd/gobind@$MOBILE_VERSION"
+          go get "golang.org/x/mobile/bind@$MOBILE_VERSION"
+          mkdir -p ../android/app/libs
+      - name: Bind embedded Go host for arm64
+        working-directory: backend
+        env:
+          CGO_LDFLAGS: -Wl,-z,max-page-size=16384
+        run: gomobile bind -target=android/arm64 -tags=embedweb -androidapi 26 -o ../android/app/libs/transit.aar ./mobile
+      - &version
+        name: Allocate a time-based version code across calling workflows
+        env:
+          LANE: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' && '3' || inputs.emulator && '1' || github.event_name == 'workflow_dispatch' && '2' || '0' }}
+        run: |
+          # UTC seconds since 2025, with distinct codes for simultaneous build lanes.
+          code=$(( ($(date -u +%s) - 1735689600) * 4 + LANE ))
+          (( code > 0 && code <= 2100000000 ))
+          echo "APK_VERSION_CODE=$code" >> "$GITHUB_ENV"
+      - name: Assemble APKs
+        working-directory: android
+        run: gradle --no-daemon :app:assembleDebug :app:assembleRelease
+      - name: Verify ABI, ELF segments and 16 KB APK alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p packages
+          cp android/app/build/outputs/apk/debug/app-debug.apk packages/FileTransitDesk-Android-arm64-debug.apk
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk packages/unsigned.apk
+          for apk in packages/*.apk; do
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
+            libs=$(unzip -Z1 "$apk" 'lib/*/*.so')
+            grep -qx 'lib/arm64-v8a/libgojni.so' <<< "$libs"
+            while IFS= read -r lib; do
+              [[ "$lib" == lib/arm64-v8a/*.so ]]
+              unzip -p "$apk" "$lib" > "$RUNNER_TEMP/native.so"
+              readelf -lW "$RUNNER_TEMP/native.so" | awk '$1 == "LOAD" {print $NF}' > "$RUNNER_TEMP/alignment"
+              test -s "$RUNNER_TEMP/alignment"
+              while read -r alignment; do
+                (( alignment >= 16384 )) || { echo "Misaligned: $lib ($alignment)"; exit 1; }
+              done < "$RUNNER_TEMP/alignment"
+            done <<< "$libs"
+          done
+      - uses: actions/upload-artifact@v4
+        if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected) }}
+        with:
+          name: android-apk
+          path: packages/*-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected
+        with:
+          name: android-signing-input
+          path: packages/*.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  emulator:
+    if: (github.event_name == 'workflow_dispatch' && inputs.emulator) || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/candidate/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *node
+      - *bun
+      - *web
+      - *go
+      - *java
+      - uses: android-actions/setup-android@v3
+      - *gradle
+      - *sdk
+      - *mobile
+      - *version
+      - name: Bind x86_64 test host and assemble instrumentation
+        working-directory: backend
+        run: |
+          gomobile bind -target=android/amd64 -tags=embedweb,mobiletest -androidapi 26 -o ../android/app/libs/emulator.aar ./mobile
+          gradle -p ../android -PemulatorTest=true :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Enable KVM for the hosted runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run quick-transfer acceptance on Android 15
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disk-size: 6G
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect -camera-back none
+          script: bash android/acceptance.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-emulator
+          path: |
+            acceptance/compose.png
+            acceptance/checks.txt
+          if-no-files-found: warn
+
+  sign:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: android-signing
+    outputs:
+      signed_release: ${{ steps.release.outputs.signed_release }}
+    steps:
+      # Do not check out or execute project code in the signing environment.
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-signing-input
+          path: packages
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "build-tools;$BUILD_TOOLS"
+      - id: release
+        name: Sign and verify release (debug only without credentials)
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE" || -z "$STORE_PASS" || -z "$KEY_ALIAS" || -z "$KEY_PASS" ]]; then
+            echo 'signed_release=false' >> "$GITHUB_OUTPUT"
+            echo '::warning::Release credentials missing. Only a debug APK will be available.'
+            exit 0
+          fi
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/android-signing.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$key"
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          apk=packages/FileTransitDesk-Android-arm64.apk
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS \
+            --key-pass env:KEY_PASS --out "$apk" packages/unsigned.apk
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          echo 'signed_release=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: packages/FileTransitDesk-Android-arm64*.apk
+          if-no-files-found: error

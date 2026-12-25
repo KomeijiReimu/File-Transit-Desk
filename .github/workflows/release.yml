@@ -1,0 +1,140 @@
+name: Draft release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  packages:
+    if: github.ref_protected && github.event.deleted == false
+    uses: ./.github/workflows/packages.yml
+
+  android:
+    if: github.ref_protected && github.event.deleted == false
+    uses: ./.github/workflows/android.yml
+
+  registry:
+    needs: [packages, android]
+    if: github.ref_protected && vars.PUBLISH_GHCR == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    environment: container-release
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - name: Require a protected tag valid for OCI
+        env:
+          PROTECTED: ${{ github.ref_protected }}
+        run: |
+          [[ "$PROTECTED" == true && "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9_.-]{0,127}$ ]] || {
+            echo 'GHCR requires a protected v* tag with a valid OCI name' >&2
+            exit 1
+          }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: server-*
+          merge-multiple: true
+      - name: Verify native image archives before registry login
+        run: |
+          for arch in amd64 arm64; do
+            sha256sum --strict -c "server-$arch.tar.gz.sha256"
+            docker image load -i "server-$arch.tar.gz"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "file-transit-desk:$arch")" = "linux/$arch"
+          done
+      - name: Publish the verified images under one versioned manifest
+        id: publish
+        if: github.ref_protected && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          sources=()
+          for arch in amd64 arm64; do
+            ref="$repo:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
+            docker tag "file-transit-desk:$arch" "$ref"
+            docker push "$ref"
+            sources+=("$ref")
+          done
+          docker buildx imagetools create -t "$repo:$GITHUB_REF_NAME" "${sources[@]}"
+          docker buildx imagetools inspect "$repo:$GITHUB_REF_NAME" --raw |
+            jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]'
+          echo "image=$repo:$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+
+  draft:
+    needs: [packages, android, registry]
+    if: >-
+      github.ref_protected && !cancelled() && needs.packages.result == 'success' && needs.android.result == 'success' &&
+      (needs.registry.result == 'success' || (vars.PUBLISH_GHCR != 'true' && needs.registry.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: assets
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: needs.android.outputs.signed_release == 'true' && github.ref_protected
+        with:
+          name: android-apk
+          path: android
+      - name: Verify all expected downloads and create a draft only
+        working-directory: assets
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_SIGNED: ${{ needs.android.outputs.signed_release == 'true' && github.ref_protected }}
+          WINDOWS_ARM64: ${{ vars.ENABLE_WINDOWS_ARM64 == 'true' }}
+          WINDOWS_SIGNED: ${{ vars.WINDOWS_SIGN == 'true' }}
+          MACOS_SIGNED: ${{ vars.MACOS_SIGN == 'true' }}
+          IMAGE: ${{ needs.registry.outputs.image }}
+        run: |
+          set -euo pipefail
+          files=(FileTransitDesk-Windows-x64.zip FileTransitDesk-Linux-{x64,arm64}.tar.gz FileTransitDesk-macOS-{x64,arm64}.dmg)
+          if [[ "$WINDOWS_ARM64" == true ]]; then files+=(FileTransitDesk-Windows-arm64.zip); fi
+          for file in "${files[@]}"; do
+            test -s "$file"
+            checksum=$(sha256sum "$file")
+            test "$checksum" = "$(<"$file.sha256")"
+            # Each native runner ran the executable from this exact final archive.
+            signed=false
+            case "$file" in
+              *-Windows-*) signed=$WINDOWS_SIGNED ;;
+              *-macOS-*) signed=$MACOS_SIGNED ;;
+            esac
+            if [[ "$(<"$file.version")" != "$GITHUB_REF_NAME $signed $checksum" ]]; then
+              echo "Version, signing policy or archive digest mismatch: $file" >&2
+              exit 1
+            fi
+          done
+          if [[ "$ANDROID_SIGNED" == true ]]; then
+            apk=FileTransitDesk-Android-arm64.apk
+            test -s "../android/$apk"
+            cp "../android/$apk" "$apk"
+            files+=("$apk")
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          {
+            echo "Source: $GITHUB_SHA"
+            echo
+            echo "- Windows Authenticode: $WINDOWS_SIGNED"
+            echo "- macOS Developer ID and notarization: $MACOS_SIGNED (otherwise ad hoc only)"
+            echo "- Signed Android release APK included: $ANDROID_SIGNED"
+            if [[ -n "$IMAGE" ]]; then echo "- Linux amd64/arm64: $IMAGE"; fi
+          } > ../notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file ../notes.md SHA256SUMS "${files[@]}"
