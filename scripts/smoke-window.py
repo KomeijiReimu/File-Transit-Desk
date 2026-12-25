@@ -175,10 +175,12 @@ MEASURE = r'''async button => {
         .filter(a => a.playState === 'running' && a.effect?.getComputedTiming().endTime <= 1000)
         .map(a => a.finished));
     const root = document.documentElement, boxes = [];
-    // LiquidRing.vue's single, decorative lens is the only unmasked canvas.
-    const ring = document.querySelector('.hd-access > .hd-showcase > .ft-optics[aria-hidden="true"] > .lens > canvas:only-child');
+    // Only the two decorative layers of LiquidRing.vue can remain unmasked.
+    const lens = document.querySelector('.hd-access > .hd-showcase > .ft-optics[aria-hidden="true"] > .lens');
+    const ring = lens?.querySelector(':scope > canvas.surface');
+    const spill = lens?.querySelector(':scope > canvas.spill[width="20"][height="20"]');
     const hide = node => {
-        if (node === ring) return;
+        if (node === ring || node === spill) return;
         const {left, top, right, bottom} = node.getBoundingClientRect();
         boxes.push([left, top, right, bottom]);
     };
