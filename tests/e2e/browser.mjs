@@ -3,12 +3,13 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { join, resolve } from 'node:path'
 import { chromium } from 'playwright'
-import { freePort, password, startService, withDesktop } from './desktop.mjs'
+import { freePort, password, withDesktop } from './desktop.mjs'
 
 const output = 'artifacts'
 const report = []
 const phone = { width: 390, height: 844 }
 const desktop = { width: 1440, height: 900 }
+const adminUsername = 'e2e-admin'
 const button = (page, name) => page.getByRole('button', { name, exact: true })
 const link = (page, name) => page.getByRole('link', { name, exact: true })
 const text = (page, value) => page.getByText(value, { exact: true })
@@ -137,6 +138,10 @@ async function checkQuickTarget(browser, root, { page, origin, inbox }) {
     await button(page, '添加共享内容').click()
     const dialog = page.getByRole('dialog', { name: '添加共享内容' })
     await button(dialog, kind).click()
+    // Do not reinterpret the whitespace suffix as the existing file or folder.
+    await dialog.getByLabel(label).fill(`${path} `)
+    await dialog.getByRole('alert').waitFor()
+    assert(await button(dialog, '添加').isDisabled())
     await dialog.getByLabel(label).fill(path)
     await button(dialog, '添加').click()
     await dialog.waitFor({ state: 'hidden' })
@@ -350,8 +355,62 @@ async function exerciseQr(page) {
   await page.waitForTimeout(550)
 }
 
+async function startService(browser, control, root) {
+  const shared = join(root, 'shared')
+  const empty = join(shared, 'empty')
+  await mkdir(empty, { recursive: true })
+  // The quick-mode process has exited. Only this fresh, unrecorded context
+  // redeems the new launch key and sees the service settings form.
+  const page = await newPage(browser)
+  try {
+    await page.goto(control.href)
+    await button(page, '长期服务').click()
+    await text(page, '首次启动需设置管理员密码').waitFor()
+    assert(!new URL(page.url()).hash)
+
+    await button(page, '编辑收件箱').click()
+    const editor = page.getByRole('dialog', { name: '编辑共享内容' })
+    await editor.getByLabel('目录路径').fill(shared)
+    await editor.getByLabel('允许浏览和下载').check()
+    await editor.getByLabel('允许上传').check()
+    await button(editor, '应用更改').click()
+    await editor.waitFor({ state: 'hidden' })
+
+    await button(page, '保存并启动').click()
+    const form = page.getByRole('dialog', { name: '长期服务设置' })
+    const host = '127.0.0.1'
+    const port = await freePort()
+    const origin = `http://${host}:${port}`
+    const admin = password()
+    const guest = password()
+    await form.getByLabel('监听 IP').fill(host)
+    await form.getByRole('spinbutton', { name: '端口' }).fill(String(port))
+    await form.getByLabel('管理员账号').fill(adminUsername)
+    await form.getByLabel('管理员密码').fill(admin)
+    await form.getByRole('switch', { name: '允许普通账号 guest 登录' }).check()
+    await form.getByLabel('guest 密码').fill(guest)
+
+    // Saving refreshes state once before start. Observe the subsequent running
+    // state from the UI's own GET, without reading the credential-bearing POST.
+    const [response] = await Promise.all([
+      page.waitForResponse(async res => res.url() === `${control.origin}/control/api/state` && res.ok() && (await res.json()).running),
+      button(form, '保存并启动').click(),
+    ])
+    const { settings, adminConfigured, guestEnabled } = await response.json()
+    assert(adminConfigured && guestEnabled && settings.username === adminUsername)
+    assert(settings.mode === 'server' && settings.host === host && settings.port === port)
+    const directory = settings.resources.find(resource => resource.path === shared)
+    assert(directory?.id && directory.type === 'directory' && directory.allowDownload && directory.allowUpload)
+    await text(page, origin).waitFor()
+    assert.equal(await link(page, '打开管理').getAttribute('href'), origin)
+    return { origin, shared, empty, dirId: directory.id, admin, guest }
+  } finally {
+    await page.close()
+  }
+}
+
 async function login(page, username, secret, target) {
-  if (username === 'admin') await page.getByRole('tab', { name: '管理员' }).click()
+  if (username === adminUsername) await page.getByRole('tab', { name: '管理员' }).click()
   await page.locator('[autocomplete=username]').fill(username)
   await page.locator('[autocomplete=current-password]').fill(secret)
   await button(page, '登录').click()
@@ -359,7 +418,7 @@ async function login(page, username, secret, target) {
 }
 
 async function loginAfterRefresh(page, service) {
-  const target = '/upload?dirId=desk'
+  const target = `/upload?dirId=${encodeURIComponent(service.dirId)}`
   await page.goto(service.origin + target)
   // Vue Router encodes the nested query; read redirect once via URLSearchParams.
   for (const refresh of [false, true]) {
@@ -379,7 +438,7 @@ async function loginAfterRefresh(page, service) {
 
 async function pickEmpty(page, service) {
   await page.goto(`${service.origin}/config`)
-  await login(page, 'admin', service.admin, '/config')
+  await login(page, adminUsername, service.admin, '/config')
   await button(page, '添加共享位置').click()
   await button(page, '浏览').click()
   const dialog = page.getByRole('dialog', { name: '选择服务器上的文件夹' })
@@ -421,7 +480,7 @@ async function uploadAcrossNavigation(page, service) {
     await page.getByRole('heading', { name: '文件', exact: true }).waitFor()
     const destination = new URL(page.url())
     assert.equal(destination.pathname, '/files')
-    assert.equal(destination.searchParams.get('dirId'), 'desk')
+    assert.equal(destination.searchParams.get('dirId'), service.dirId)
     const dock = page.getByRole('complementary', { name: '上传任务' })
     await button(dock, '取消当前上传').waitFor()
     await text(dock, '已上传 0 / 2').waitFor()
@@ -510,7 +569,7 @@ async function sendPublicFile(page, directory, item) {
 }
 
 async function oneTimeShare(browser, admin, service, kind) {
-  await admin.goto(`${service.origin}/files?dirId=desk`)
+  await admin.goto(`${service.origin}/files?dirId=${encodeURIComponent(service.dirId)}`)
   const note = admin.locator('tr').filter({ hasText: 'note.txt' })
   await note.waitFor()
   if (kind === 'download') {
@@ -566,7 +625,7 @@ async function run() {
       await quick.page.close()
     })
     await withDesktop(async (control, root) => {
-      const service = await step('Save settings and start the embedded service', () => startService(control, root))
+      const service = await step('Desktop: configure and start the long-term service through the UI', () => startService(browser, control, root))
       const admin = await newPage(browser)
       await step('Administrator: browse and select an empty directory', () => pickEmpty(admin, service))
       const guest = await newPage(browser, phone, 'dark')

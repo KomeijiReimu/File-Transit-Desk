@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline'
 const host = '127.0.0.1'
 export const password = () => `Ab9!${randomBytes(18).toString('hex')}`
 
-// The browser and the API each redeem their own single-use bootstrap key.
+// Each desktop launch gets a fresh data directory and single-use control URL.
 export async function withDesktop(run) {
   const binary = resolve(process.env.DESKTOP_BIN || '../../backend/bin/desktop')
   const root = await mkdtemp(join(tmpdir(), 'transit-e2e-'))
@@ -50,36 +50,4 @@ export async function freePort() {
   socket.close()
   await once(socket, 'close')
   return port
-}
-
-export async function startService(control, root) {
-  const headers = { Origin: control.origin, 'Content-Type': 'application/json' }
-  async function api(action, payload) {
-    const response = await fetch(`${control.origin}/control/api/${action}`, {
-      method: payload ? 'POST' : 'GET', headers, body: JSON.stringify(payload),
-      redirect: 'error', signal: AbortSignal.timeout(20_000),
-    })
-    assert(response.ok, `${action}: HTTP ${response.status}`)
-    if (action === 'exchange' || action === 'state') return response.json()
-    await response.body?.cancel()
-  }
-
-  const key = new URLSearchParams(control.hash.slice(1)).get('key')
-  const { session } = await api('exchange', { key })
-  assert(session)
-  headers.Authorization = `Bearer ${session}`
-  const { settings } = await api('state')
-  const shared = join(root, 'shared')
-  const empty = join(shared, 'empty')
-  await mkdir(empty, { recursive: true })
-  const port = await freePort()
-  const admin = password()
-  const guest = password()
-  await api('save', {
-    ...settings, mode: 'server', host, port, username: 'admin', password: admin, guestPassword: guest,
-    resources: [{ id: 'desk', name: '收件箱', path: shared, type: 'directory', allowDownload: true, allowUpload: true }],
-  })
-  await api('start', {})
-  assert((await api('state')).running)
-  return { origin: `http://${host}:${port}`, shared, empty, admin, guest }
 }
