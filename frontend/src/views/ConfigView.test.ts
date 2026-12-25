@@ -5,10 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { authState } from '@/auth'
 import { ApiError } from '@/api'
 import type { SafeConfig } from '@/types'
+import { isResourcePathText } from '@/utils/resourcePath'
 import ConfigView from '@/views/ConfigView.vue'
 
 const api = vi.hoisted(() => ({
-  safeConfig: vi.fn(), updateAccountPolicy: vi.fn(), updateUploadPolicy: vi.fn(), updateResource: vi.fn(),
+  safeConfig: vi.fn(), updateAccountPolicy: vi.fn(), updateUploadPolicy: vi.fn(), updateResource: vi.fn(), createResource: vi.fn(),
 }))
 vi.mock('@/api', () => ({ api, ApiError: class extends Error {} }))
 vi.mock('@/auth', async () => {
@@ -29,7 +30,7 @@ function config(): SafeConfig {
   }
 }
 
-async function openSettings() {
+async function openSettings(attachTo?: HTMLElement) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -40,6 +41,7 @@ async function openSettings() {
   })
   await router.push('/config')
   const wrapper = mount(RouterView, {
+    attachTo,
     global: { plugins: [router], stubs: { ServiceAddressesCard: true, ServerFilePicker: true } },
   })
   await flushPromises()
@@ -70,6 +72,63 @@ beforeEach(() => {
 })
 
 describe('ConfigView', () => {
+  it('checks path text without requiring a value or rejecting Unicode pairs', () => {
+    expect(isResourcePathText('')).toBe(true)
+    expect(isResourcePathText('/文件 夹/🗂️')).toBe(true)
+    for (const [start, end] of [[0, 31], [127, 159]]) {
+      for (let code = start; code <= end; code++) {
+        expect(isResourcePathText(`/a${String.fromCharCode(code)}b`)).toBe(false)
+      }
+    }
+    for (const char of ['\u2028', '\u2029', '\ufffd', '\ud800', '\udfff']) {
+      expect(isResourcePathText(`/a${char}b`)).toBe(false)
+    }
+  })
+
+  it('rejects invalid paths before creation and submits internal spaces and Unicode unchanged', async () => {
+    const { wrapper, button } = await openSettings(document.body)
+    await button('添加共享位置').trigger('click')
+    await wrapper.get('input[aria-describedby="resource-id-help resource-id-error"]').setValue('other')
+    await wrapper.get('input[aria-describedby="resource-name-error"]').setValue('资料')
+    const path = wrapper.get<HTMLInputElement>('.path-picker-line input')
+    for (const raw of [' /photos', '/photos ', '\u3000/photos', '/photos\u00a0', '/a\0b', '/a\tb', '/a\ufffdb', '/a\ud800b', '/a\udfffb']) {
+      await path.setValue(raw)
+      await wrapper.get('.resource-form').trigger('submit')
+      await flushPromises()
+      expect(api.createResource).not.toHaveBeenCalled()
+      expect(path.element.value).toBe(raw)
+      expect(path.attributes('aria-invalid')).toBe('true')
+      expect(document.activeElement).toBe(path.element)
+    }
+    const valid = '/资料  归档/🗂️'
+    api.createResource.mockResolvedValueOnce({ id: 'other', name: '资料', root: valid })
+    await path.setValue(valid)
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(api.createResource).toHaveBeenCalledWith(expect.objectContaining({ path: valid }))
+  })
+
+  it('blocks multiline paste before the browser can join lines or resubmit the old path', async () => {
+    const { wrapper, button } = await openSettings()
+    await button('编辑').trigger('click')
+    await wrapper.get('input[aria-describedby="resource-name-error"]').setValue('新名称')
+    const path = wrapper.get<HTMLInputElement>('.path-picker-line input')
+    const event = new Event('paste', { cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: { getData: () => '/pho\r\ntos' } })
+    path.element.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(true)
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(api.updateResource).not.toHaveBeenCalled()
+    expect(dialog()).toBeNull()
+    expect(wrapper.get('#resource-path-error').text()).toContain('换行')
+    await path.setValue('/照片 🗂️')
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(dialog().textContent).toContain('/photos → /照片 🗂️')
+    await answer('继续编辑')
+  })
+
   it('saves only the submitted section and keeps other drafts after a rename and reload', async () => {
     const { wrapper, button, router } = await openSettings()
     expect(warnsOnUnload()).toBe(false)

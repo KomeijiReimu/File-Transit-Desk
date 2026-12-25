@@ -9,11 +9,15 @@ import { locationChangedMessage, useSessionTransfers } from '@/services/transfer
 import { takeStagedFiles } from '@/services/transferIntake'
 import type { DirectoryInfo, UploadLimits } from '@/types'
 import { formatBytes, formatDuration, formatSpeed } from '@/utils'
+import { hasInvalidPathCharacters, resourcePathPasteError } from '@/utils/resourcePath'
 
 const route = useRoute()
 const dirs = ref<DirectoryInfo[]>([])
 const selectedDirId = ref('')
 const targetPath = ref('')
+const pathPasteRejected = ref(false)
+const pathError = computed(() => pathPasteRejected.value ? resourcePathPasteError
+  : hasInvalidPathCharacters(targetPath.value) ? '子文件夹路径中不能有换行或无效字符。' : '')
 const fileInput = ref<HTMLInputElement | null>(null)
 const loading = ref(true)
 const dragOver = ref(false)
@@ -52,6 +56,7 @@ const hasBlockedTarget = computed(() => uploadQueue.value.some(item => item.stat
 const filesRoute = computed(() => ({ name: 'files', query: { dirId: selectedDirId.value, path: targetPath.value } }))
 
 function applyRouteTarget() {
+  pathPasteRejected.value = false
   const dir = String(route.query.dir || route.query.dirId || '')
   const path = String(route.query.path || '')
   const last = uploadQueue.value[uploadQueue.value.length - 1]
@@ -107,7 +112,14 @@ function validateFiles(files: File[]) {
   return ''
 }
 
+function onPathPaste(event: ClipboardEvent) {
+  if (!hasInvalidPathCharacters(event.clipboardData?.getData('text/plain') ?? '')) return
+  event.preventDefault()
+  pathPasteRejected.value = true
+}
+
 function addUploadFiles(files: FileList | File[]) {
+  if (pathError.value) return
   if (!canUpload.value) {
     error.value = '当前目录不允许上传。'
     return
@@ -127,6 +139,7 @@ function requestDirectoryChange(value: string | number) {
   if (!nextDirId || nextDirId === selectedDirId.value || uploadBusy.value) return
   selectedDirId.value = nextDirId
   targetPath.value = ''
+  pathPasteRejected.value = false
   error.value = ''
 }
 
@@ -187,7 +200,9 @@ watch(() => route.query, () => {
         </label>
         <div class="upload-path-field">
           <label for="upload-target-path"><span>子文件夹（选填）</span></label>
-          <input id="upload-target-path" v-model="targetPath" placeholder="留空则保存到当前共享位置" :disabled="uploadBusy" />
+          <input id="upload-target-path" v-model="targetPath" placeholder="留空则保存到当前共享位置" :disabled="uploadBusy"
+            :aria-invalid="!!pathError" :aria-describedby="pathError ? 'upload-path-error' : undefined" @paste="onPathPaste" @input="pathPasteRejected = false" />
+          <small v-if="pathError" id="upload-path-error" role="alert" class="field-error">{{ pathError }}</small>
           <small v-if="uploadQueue.length">更改位置只影响新添加的文件。</small>
         </div>
         <dl v-if="limits" class="upload-limits">
@@ -204,14 +219,14 @@ watch(() => route.query, () => {
           class="dropzone compact"
           :class="{ over: dragOver, 'has-files': uploadQueue.length > 0 }"
           aria-label="文件拖放区域"
-          @dragover.prevent="dragOver = !uploadBusy"
+          @dragover.prevent="dragOver = !uploadBusy && !pathError"
           @dragleave="dragOver = false"
           @drop="onDrop"
         >
           <div class="dropzone-symbol" aria-hidden="true"><span /></div>
           <strong>将文件拖到这里</strong>
-          <button class="upload-btn" type="button" :disabled="uploadBusy || !canUpload" @click="chooseFiles">选择文件</button>
-          <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="uploadBusy || !canUpload" @change="onFileChange" />
+          <button class="upload-btn" type="button" :disabled="uploadBusy || !canUpload || !!pathError" @click="chooseFiles">选择文件</button>
+          <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="uploadBusy || !canUpload || !!pathError" @change="onFileChange" />
         </section>
 
         <div v-if="uploadQueue.length" class="upload-summary">

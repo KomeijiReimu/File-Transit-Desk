@@ -8,6 +8,7 @@ import GlassSelect from '@/components/GlassSelect.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import type { CreateTokenResponse, DirectoryInfo, ShareOriginCandidate, TokenInfo } from '@/types'
 import { buildSharePath, buildShareUrl, configuredPublicShareOrigin, copyToClipboard, extractShareToken, formatDate } from '@/utils'
+import { hasInvalidPathCharacters, isResourcePathText, resourcePathError, resourcePathPasteError } from '@/utils/resourcePath'
 
 const tokens = ref<TokenInfo[]>([])
 const dirs = ref<DirectoryInfo[]>([])
@@ -33,6 +34,7 @@ const revokeError = ref('')
 const revoking = ref(false)
 const dirSelectRef = ref<InstanceType<typeof GlassSelect> | null>(null)
 const pathInputRef = ref<HTMLInputElement | null>(null)
+let pathPasteRejected = false
 const ttlInputRef = ref<HTMLInputElement | null>(null)
 const maxUsesInputRef = ref<HTMLInputElement | null>(null)
 let appliedInitialQuery = false
@@ -145,7 +147,10 @@ function applyRouteQuery(force = false) {
   const queryDir = String(route.query.dirId || '')
   if (queryDir && usableDirs.value.some((dir) => dir.id === queryDir)) form.dirId = queryDir
   else if (!form.dirId || !usableDirs.value.some((dir) => dir.id === form.dirId)) form.dirId = usableDirs.value[0]?.id || ''
-  if ('path' in route.query) form.path = String(route.query.path || '')
+  if ('path' in route.query) {
+    form.path = String(route.query.path || '')
+    resetPathError()
+  }
   if (selectedDirIsFile.value) form.path = ''
   appliedInitialQuery = true
 }
@@ -173,9 +178,26 @@ async function load() {
   }
 }
 
+function resetPathError() {
+  pathPasteRejected = false
+  fieldErrors.path = ''
+}
+
+function onPathPaste(event: ClipboardEvent) {
+  if (!hasInvalidPathCharacters(event.clipboardData?.getData('text/plain') ?? '')) return
+  event.preventDefault()
+  pathPasteRejected = true
+  fieldErrors.path = resourcePathPasteError
+}
+
 async function validateForm() {
   fieldErrors.dirId = usableDirs.value.some((dir) => dir.id === form.dirId) ? '' : '请选择一个可用的共享位置。'
-  fieldErrors.path = form.type === 'download' && !selectedDirIsFile.value && !form.path.trim() ? '下载链接必须填写具体文件路径。' : ''
+  fieldErrors.path = ''
+  if (!selectedDirIsFile.value) {
+    if (pathPasteRejected) fieldErrors.path = resourcePathPasteError
+    else if (!isResourcePathText(form.path)) fieldErrors.path = resourcePathError
+    else if (form.type === 'download' && !form.path) fieldErrors.path = '下载链接必须填写具体文件路径。'
+  }
   fieldErrors.ttlMinutes = Number.isFinite(form.ttlMinutes) && form.ttlMinutes > 0 ? '' : '有效期必须大于 0 分钟。'
   fieldErrors.maxUses = Number.isFinite(form.maxUses) && form.maxUses > 0 ? '' : '最大次数必须大于 0。'
   await nextTick()
@@ -225,7 +247,12 @@ watch(() => form.type, () => {
   if (selectedDirIsFile.value) form.path = ''
 })
 watch(() => form.dirId, () => { fieldErrors.dirId = '' })
-watch(() => form.path, () => { fieldErrors.path = '' })
+watch(selectedDirIsFile, (file) => {
+  if (file) {
+    form.path = ''
+    resetPathError()
+  }
+})
 watch(() => form.ttlMinutes, () => { fieldErrors.ttlMinutes = '' })
 watch(() => form.maxUses, () => { fieldErrors.maxUses = '' })
 watch(() => route.fullPath, () => applyRouteQuery(true))
@@ -322,7 +349,7 @@ onMounted(load)
           <small v-if="fieldErrors.dirId" id="token-dir-error" class="field-error">{{ fieldErrors.dirId }}</small>
         </label>
         <label>路径
-          <input ref="pathInputRef" v-model.trim="form.path" :disabled="selectedDirIsFile" :placeholder="pathPlaceholder" :aria-invalid="Boolean(fieldErrors.path)" aria-describedby="token-path-help token-path-error" />
+          <input ref="pathInputRef" v-model="form.path" :disabled="selectedDirIsFile" :placeholder="pathPlaceholder" :aria-invalid="Boolean(fieldErrors.path)" aria-describedby="token-path-help token-path-error" @input="resetPathError" @paste="onPathPaste" />
           <small v-if="pathHelp" id="token-path-help">{{ pathHelp }}</small>
           <small v-if="fieldErrors.path" id="token-path-error" class="field-error">{{ fieldErrors.path }}</small>
         </label>

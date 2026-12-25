@@ -4,6 +4,7 @@ import { onBeforeRouteLeave } from 'vue-router'
 import { ApiError, api } from '@/api'
 import { authState } from '@/auth'
 import { authorizationChanges, resourceDraft, resourceTypeLabel } from '@/features/settings/resource'
+import { hasInvalidPathCharacters, isResourcePathText, resourcePathError, resourcePathPasteError } from '@/utils/resourcePath'
 import AppIcon from '@/components/AppIcon.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -47,6 +48,7 @@ const resourceFormRef = ref<HTMLFormElement | null>(null)
 const idInputRef = ref<HTMLInputElement | null>(null)
 const nameInputRef = ref<HTMLInputElement | null>(null)
 const pathInputRef = ref<HTMLInputElement | null>(null)
+let pathPasteRejected = false
 const permissionGroupRef = ref<HTMLFieldSetElement | null>(null)
 const pendingEdit = ref<DirectoryInfo | null>(null)
 const pendingDiscardAction = ref<'leave' | 'reset' | 'reload' | ''>('')
@@ -94,6 +96,7 @@ function resourceType(resource: DirectoryInfo) {
 }
 
 function resetForm() {
+  pathPasteRejected = false
   error.value = ''
   resourceFormOpen.value = false
   editingId.value = null
@@ -109,6 +112,7 @@ function syncUploadPolicy() {
 }
 
 function applyEditResource(resource: DirectoryInfo) {
+  pathPasteRejected = false
   resourceFormOpen.value = true
   editingId.value = resource.id
   Object.assign(form, resourceDraft(resource))
@@ -185,7 +189,8 @@ async function validateResourceForm() {
     ? '请输入资源 ID。'
     : /^[a-zA-Z0-9_-]+$/.test(form.id.trim()) ? '' : '资源 ID 只能包含字母、数字、短横线和下划线。'
   fieldErrors.name = form.name.trim() ? '' : '请输入显示名称。'
-  fieldErrors.path = form.path.trim() ? '' : '请输入或选择服务端路径。'
+  fieldErrors.path = pathPasteRejected ? resourcePathPasteError
+    : !form.path ? '请输入或选择服务器路径。' : isResourcePathText(form.path) ? '' : resourcePathError
   fieldErrors.permissions = form.type === 'file' || form.allowDownload || form.allowUpload ? '' : '目录资源至少需要允许下载或上传其中一项。'
   await nextTick()
   if (fieldErrors.id) idInputRef.value?.focus()
@@ -258,7 +263,22 @@ function submitUploadPolicy() {
   void saveUploadPolicy(payload)
 }
 
+function onPathInput() {
+  pathPasteRejected = false
+  fieldErrors.path = ''
+}
+
+function onPathPaste(event: ClipboardEvent) {
+  // 单行输入框会在 input 事件前删除换行。拒绝粘贴后也不能提交原来的路径。
+  if (!hasInvalidPathCharacters(event.clipboardData?.getData('text/plain') ?? '')) return
+  event.preventDefault()
+  pathPasteRejected = true
+  fieldErrors.path = resourcePathPasteError
+  pathInputRef.value?.focus()
+}
+
 function handlePick(selection: FilePickerSelection) {
+  onPathInput()
   form.type = selection.type
   form.path = selection.absolutePath
   const leaf = selection.absolutePath.split(/[\\/]/).filter(Boolean).pop() || selection.rootId
@@ -384,7 +404,6 @@ watch(() => form.type, (type) => {
 })
 watch(() => form.id, () => { fieldErrors.id = '' })
 watch(() => form.name, () => { fieldErrors.name = '' })
-watch(() => form.path, () => { fieldErrors.path = '' })
 watch(() => [form.allowDownload, form.allowUpload], () => { fieldErrors.permissions = '' })
 
 watch(policyDirty, (dirty) => { if (dirty) policySuccess.value = '' })
@@ -453,7 +472,7 @@ onBeforeUnmount(() => {
         </div>
         <label>服务器路径
           <div class="path-picker-line">
-            <input ref="pathInputRef" v-model.trim="form.path" placeholder="粘贴完整路径" :aria-invalid="Boolean(fieldErrors.path)" aria-describedby="resource-path-error" />
+            <input ref="pathInputRef" v-model="form.path" placeholder="粘贴完整路径" :aria-invalid="Boolean(fieldErrors.path)" aria-describedby="resource-path-error" @input="onPathInput" @paste="onPathPaste" />
             <button class="ghost-btn" type="button" @click="pickerOpen = true">浏览</button>
           </div>
           <small v-if="fieldErrors.path" id="resource-path-error" class="field-error">{{ fieldErrors.path }}</small>

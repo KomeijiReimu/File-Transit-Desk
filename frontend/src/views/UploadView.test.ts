@@ -140,6 +140,19 @@ describe('UploadView upload identity lifecycle', () => {
     apiMocks.uploadByLease.mockReset().mockResolvedValue({ ok: true })
   })
 
+  it('rejects a multiline paste without adding files to the previous target', async () => {
+    const wrapper = await mountView()
+    const input = wrapper.get('#upload-target-path')
+    await input.setValue('previous')
+    await input.trigger('paste', { clipboardData: { getData: () => 'a\nb' } })
+    await addFiles(wrapper, ['wrong.txt'])
+    expect(wrapper.get('#upload-path-error').text()).toContain('换行')
+    expect(wrapper.text()).not.toContain('wrong.txt')
+    await input.setValue('资料 1')
+    expect(wrapper.find('#upload-path-error').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('keeps the batch across page changes, pins the staged target and isolates a new subject', async () => {
     const visible = ref(true)
     const finish = deferred<{ ok: boolean }>()

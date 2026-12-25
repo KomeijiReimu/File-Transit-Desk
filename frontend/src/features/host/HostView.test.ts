@@ -426,6 +426,93 @@ describe('本机控制中心', () => {
     expect(wrapper.find('.hd-url-actions').exists()).toBe(false)
   })
 
+  describe('路径原样校验', () => {
+    async function expectBlocked() {
+      const editor = wrapper.getComponent(ResourceEditor)
+      await wrapper.get('dialog form').trigger('submit')
+      expect(editor.emitted('apply')).toBeUndefined()
+      expect(wrapper.get('dialog [role="alert"]').text()).not.toBe('')
+      expect(wrapper.get('#hd-path').attributes('aria-invalid')).toBe('true')
+      expect(requests('save')).toHaveLength(0)
+      expect(requests('start')).toHaveLength(0)
+      expect(requests('link')).toHaveLength(0)
+    }
+
+    it('原生选择异常、空结果和非法文件名不能沿用之前的文件，重新选择后只分享新文件', async () => {
+      await openDesk()
+      await wrapper.get('[aria-label="编辑notes.txt"]').trigger('click')
+      const field = wrapper.get<HTMLTextAreaElement>('#hd-path')
+      for (const response of [
+        Response.json({ error: '文件路径不受支持。' }, { status: 400 }),
+        Response.json({ path: '' }),
+        Response.json({ path: '/home/notes.txt ' }),
+        Response.json({ path: '/home/no\r\ntes.txt' }),
+        Response.json({ path: '/home/no\0tes.txt' }),
+        Response.json({ path: '/home/\ud800.txt' }),
+      ]) {
+        await field.setValue('/home/notes.txt')
+        delayed.pick = Promise.resolve(response)
+        await click('浏览…')
+        expect(field.element.value).toBe('')
+        await wrapper.get('dialog input[placeholder="默认使用文件名"]').setValue('文件')
+        await expectBlocked()
+      }
+      const valid = '/home/简报 🗂️ 01.txt'
+      delayed.pick = Promise.resolve(Response.json({ path: valid }))
+      await click('浏览…')
+      expect(field.element.value).toBe(valid)
+      await wrapper.get('dialog form').trigger('submit')
+      await wrapper.get('[title="/home/简报 🗂️ 01.txt"]').trigger('click')
+      await click('保存并启动')
+      expect(payload('save').resources[1].path).toBe(valid)
+      expect(payload('link')).toMatchObject({ id: 'notes', kind: 'download', expected: { path: valid } })
+    })
+
+    it('手输目录拒绝首尾空白、控制符和无效字符，纠正后原样保留内部空格、Unicode 和尾斜杠', async () => {
+      await openDesk()
+      await click('添加')
+      const field = wrapper.get('#hd-path')
+      for (const invalid of [
+        '/home/inbox ', ' /home/inbox', '/home/inbox\u3000', '/home/in\rbox', '/home/in\nbox',
+        '/home/in\0box', '/home/in\tbox', '/home/in\ufffdbox', '/home/in\ud800box', '/home/in\udcffbox',
+      ]) {
+        await field.setValue(invalid)
+        await expectBlocked()
+      }
+      const valid = '/home/收件 📥 订单/'
+      await field.setValue(valid)
+      await wrapper.get('dialog form').trigger('submit')
+      expect(selectedPath()).toBe(valid)
+      await click('保存并启动')
+      expect(payload('save').resources[2].path).toBe(valid)
+      expect(payload('link')).toMatchObject({ kind: 'upload', expected: { path: valid } })
+    })
+
+    it('粘贴多行路径时阻止浏览器拼接或回退到旧目录，随后可原样选择 Windows 目录', async () => {
+      await openDesk()
+      await click('添加')
+      const field = wrapper.get<HTMLTextAreaElement>('#hd-path')
+      for (const separator of ['\r', '\n', '\r\n']) {
+        await field.setValue('/home/inbox')
+        field.element.select()
+        const paste = new Event('paste', { bubbles: true, cancelable: true })
+        Object.defineProperty(paste, 'clipboardData', { value: { getData: () => `/home/in${separator}box` } })
+        field.element.dispatchEvent(paste)
+        expect(paste.defaultPrevented).toBe(true)
+        await expectBlocked()
+        expect(field.element.value).toBe('')
+      }
+      const valid = 'C:\\项目 文件\\收件箱\\'
+      delayed.pick = Promise.resolve(Response.json({ path: valid }))
+      await click('浏览…')
+      expect(field.element.value).toBe(valid)
+      await wrapper.get('dialog form').trigger('submit')
+      await click('保存更改')
+      expect(payload('save').resources[2]).toMatchObject({ path: valid, name: '收件箱' })
+      expect(requests('link')).toHaveLength(0)
+    })
+  })
+
   it('原生选文件后轮询和切换模式不覆盖草稿，保存失败也可重试', async () => {
     await openDesk()
     await click('添加')

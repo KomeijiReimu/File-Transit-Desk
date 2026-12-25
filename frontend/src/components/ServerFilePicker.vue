@@ -5,6 +5,7 @@ import AppIcon from '@/components/AppIcon.vue'
 import GlassSelect from '@/components/GlassSelect.vue'
 import type { FilePickerItem, FilePickerRoot, FilePickerSelection } from '@/types'
 import { acquireModalIsolation } from '@/useModalIsolation'
+import { hasInvalidPathCharacters, isResourcePathText, resourcePathError, resourcePathPasteError } from '@/utils/resourcePath'
 
 const props = defineProps<{
   open: boolean
@@ -23,6 +24,7 @@ const closeRef = ref<HTMLButtonElement | null>(null)
 const rootId = ref('')
 const currentPath = ref('/')
 const addressInput = ref('/')
+let addressPasteRejected = false
 const addressPending = ref(false)
 const addressError = ref('')
 const addressErrorRef = ref<HTMLElement | null>(null)
@@ -228,6 +230,7 @@ async function loadPath(path: string, nextPage = 1, append = false, retryRequest
     if (requestId !== pathRequestId || targetRootId !== rootId.value || targetSortValue !== sortValue.value) return
     currentPath.value = result.path || '/'
     addressInput.value = displayAddress(currentRoot.value, currentPath.value)
+    addressPasteRejected = false
     addressPending.value = false
     addressError.value = ''
     parentPath.value = result.parentPath || ''
@@ -308,16 +311,39 @@ async function loadPathInRoot(nextRootId: string, path: string) {
   await loadPath(path, 1, false, undefined, true)
 }
 
+function onAddressInput() {
+  addressPasteRejected = false
+  addressPending.value = true
+  addressError.value = ''
+  selectedFilePath.value = ''
+}
+
+function onAddressPaste(event: ClipboardEvent) {
+  if (!hasInvalidPathCharacters(event.clipboardData?.getData('text/plain') ?? '')) return
+  event.preventDefault()
+  // 阻止浏览器把多行拼成另一条路径，并让之前选中的文件或目录失效。
+  onAddressInput()
+  addressPasteRejected = true
+  addressError.value = resourcePathPasteError
+  void nextTick(() => addressErrorRef.value?.focus())
+}
+
 async function jumpToAddress() {
-  if (loading.value || validating.value || !addressInput.value.trim()) return
+  if (loading.value || validating.value || !addressInput.value) return
   const requestId = ++pathRequestId
   addressPending.value = true
   selectedFilePath.value = ''
   addressError.value = ''
   actionError.value = ''
+  if (addressPasteRejected || !isResourcePathText(addressInput.value)) {
+    addressError.value = addressPasteRejected ? resourcePathPasteError : resourcePathError
+    await nextTick()
+    addressErrorRef.value?.focus()
+    return
+  }
   loading.value = true
   try {
-    const resolved = await api.resolveFilePickerAddress(addressInput.value.trim())
+    const resolved = await api.resolveFilePickerAddress(addressInput.value)
     if (requestId !== pathRequestId || !props.open) return
     if (resolved.filePath && props.mode === 'directory') {
       addressError.value = '该路径是文件，请选择文件夹。'
@@ -424,6 +450,12 @@ async function dismissActionError() {
 
 async function selectPath(path: string) {
   if (selectionBlocked.value || !rootId.value) return
+  if (!path || !isResourcePathText(path) || !isResourcePathText(displayAddress(currentRoot.value, path))) {
+    actionError.value = resourcePathError
+    await nextTick()
+    actionErrorRef.value?.focus()
+    return
+  }
   const requestId = ++validationRequestId
   const targetRootId = rootId.value
   validating.value = true
@@ -432,6 +464,12 @@ async function selectPath(path: string) {
     // 最终选择必须由后端重新校验，不能只信任前端列表里的 selectable 标记。
     const selection = await api.validateFilePickerSelection(targetRootId, path, props.mode)
     if (requestId !== validationRequestId || targetRootId !== rootId.value) return
+    if (!selection.absolutePath || !isResourcePathText(selection.absolutePath)) {
+      actionError.value = resourcePathError
+      await nextTick()
+      actionErrorRef.value?.focus()
+      return
+    }
     emit('confirm', selection)
     close()
   } catch (err) {
@@ -545,9 +583,9 @@ onBeforeUnmount(() => {
               <div class="picker-controls">
                 <form class="picker-address" @submit.prevent="jumpToAddress">
                   <label for="picker-address-input">完整路径
-                    <input id="picker-address-input" v-model="addressInput" autocomplete="off" spellcheck="false" placeholder="粘贴完整路径" :disabled="loading || validating" :aria-invalid="Boolean(addressError)" :aria-describedby="addressError ? 'picker-address-error' : undefined" @focus="selectAddressInput" @input="addressPending = true; addressError = ''; selectedFilePath = ''" />
+                    <input id="picker-address-input" v-model="addressInput" autocomplete="off" spellcheck="false" placeholder="粘贴完整路径" :disabled="loading || validating" :aria-invalid="Boolean(addressError)" :aria-describedby="addressError ? 'picker-address-error' : undefined" @focus="selectAddressInput" @input="onAddressInput" @paste="onAddressPaste" />
                   </label>
-                  <button class="primary-btn" type="submit" :disabled="loading || validating || !addressInput.trim()">{{ loading ? '打开中…' : '打开' }}</button>
+                  <button class="primary-btn" type="submit" :disabled="loading || validating || !addressInput">{{ loading ? '打开中…' : '打开' }}</button>
                   <p v-if="addressError" id="picker-address-error" ref="addressErrorRef" class="field-error picker-address-error" role="alert" tabindex="-1">{{ addressError }}</p>
                 </form>
 
