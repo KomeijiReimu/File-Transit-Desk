@@ -72,6 +72,7 @@ def check(executable, root, port, password, guest, restart):
     proc = subprocess.Popen([str(executable), '-no-open', '-data', str(root / 'profile')],
                             stdout=subprocess.PIPE, cwd=root, stdin=subprocess.DEVNULL)
     assert proc.stdout is not None
+    desk = None
     try:
         desk = control_client(proc.stdout)
         state = desk.call('/control/api/state')
@@ -82,6 +83,8 @@ def check(executable, root, port, password, guest, restart):
         if not restart:
             assert state['settings']['mode'] == 'quick'
             desk.call('/control/api/save', {**state['settings'], 'port': port})
+            desk.call('/control/api/start', b'{', {'Content-Type': 'application/json'}, expected=400)
+            assert not desk.call('/control/api/state')['running']
             desk.call('/control/api/start', {})
             api.call('/api/auth/options', expected=404)
             api.call('/control', expected=404)
@@ -132,6 +135,18 @@ def check(executable, root, port, password, guest, restart):
         desk.call('/control/api/quit', {})
         assert proc.wait(timeout=20) == 0
         print('Restart and Range passed.' if restart else 'Local control, quick link, SQLite and file round trip passed.')
+    except (ConnectionError, TimeoutError, urllib.error.URLError):
+        # Never replay a mutation after losing its response. Capture only
+        # lifecycle flags, not the control URL, credentials or profile.
+        code = proc.poll()
+        print(f'Desktop connection lost: restart={restart}, exit={code}', file=sys.stderr)
+        if code is None and desk is not None:
+            try:
+                current = desk.call('/control/api/state')
+                print(f'Control reachable: running={current["running"]}, stopping={current["stopping"]}', file=sys.stderr)
+            except Exception as diagnostic:
+                print(f'Control state unavailable: {type(diagnostic).__name__}', file=sys.stderr)
+        raise
     finally:
         if proc.poll() is None:
             proc.kill()

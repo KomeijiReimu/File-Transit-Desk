@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"filetrans-backend/internal/host"
 )
 
 func TestControlAuthorization(t *testing.T) {
@@ -86,4 +91,72 @@ func TestControlKeyRedeemedOnce(t *testing.T) {
 	if n.Load() != 1 {
 		t.Fatalf("%d sessions", n.Load())
 	}
+}
+
+func TestControlCommandsRequireCompleteBody(t *testing.T) {
+	var quit atomic.Bool
+	d := &control{engine: &host.Controller{}, quit: func() { quit.Store(true) }}
+	// A closed engine makes an accidental start observable without binding a data port.
+	if err := d.engine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(d)
+	d.address = srv.Listener.Addr().String()
+	u, err := d.launchURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key, _ := strings.Cut(u, "#key=")
+	session, ok := d.exchange(key)
+	if !ok {
+		t.Fatal("session exchange failed")
+	}
+	srv.Start()
+	defer srv.Close()
+	for _, cmd := range []string{"start", "stop", "quit"} {
+		for _, body := range []string{"", "{", "null", `{"extra":1}`, `{} {}`} {
+			r := httptest.NewRequest(http.MethodPost, srv.URL+"/control/api/"+cmd, strings.NewReader(body))
+			r.Header.Set("Origin", srv.URL)
+			r.Header.Set("Authorization", "Bearer "+session)
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			d.ServeHTTP(w, r)
+			if exited := quit.Swap(false); w.Code != http.StatusBadRequest || exited {
+				t.Errorf("%s accepted invalid body %q: %d, quit=%t", cmd, body, w.Code, exited)
+			}
+		}
+	}
+
+	// Split headers from the payload on a real closing connection. The handler
+	// must ask for the payload before executing quit or sending a final response.
+	conn, err := net.DialTimeout("tcp", d.address, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = fmt.Fprintf(conn, "POST /control/api/quit HTTP/1.1\r\nHost: %s\r\nOrigin: %s\r\nAuthorization: Bearer %s\r\n"+
+		"Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\nExpect: 100-continue\r\n\r\n", d.address, srv.URL, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	check := func(status int, exited bool) {
+		t.Helper()
+		res, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != status || quit.Load() != exited {
+			t.Fatalf("status=%d, quit=%t; want %d, %t", res.StatusCode, quit.Load(), status, exited)
+		}
+	}
+	check(http.StatusContinue, false)
+	if _, err := conn.Write([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	check(http.StatusOK, true)
 }

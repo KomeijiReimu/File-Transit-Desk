@@ -176,6 +176,19 @@ func (c *control) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
+	// Even commands without arguments send {}. Don't change lifecycle state
+	// on a partial request: closing a connection with unread bytes can also
+	// reset it before the caller receives the response.
+	if path == "start" || path == "stop" || path == "quit" {
+		var command *struct{}
+		if !parseBody(w, r, &command) {
+			return
+		}
+		if command == nil {
+			reject(w, http.StatusBadRequest, "请求格式有误。")
+			return
+		}
+	}
 	var err error
 	switch path {
 	case "save":
