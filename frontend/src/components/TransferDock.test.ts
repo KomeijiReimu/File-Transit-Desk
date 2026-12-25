@@ -1,0 +1,101 @@
+import { mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
+import { describe, expect, it, vi } from 'vitest'
+import { createUploadItem, useUploadQueue, type UploadItem } from '@/composables/useUploadQueue'
+import TransferDock from './TransferDock.vue'
+
+const useSessionTransfers = vi.hoisted(() => vi.fn())
+vi.mock('@/services/transferSession', () => ({ useSessionTransfers }))
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ name: 'files' }),
+  RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
+}))
+
+function start(item: UploadItem) {
+  item.status = 'uploading'
+  item.controller = new AbortController()
+  return item.controller.signal
+}
+
+function mountDock(firstName: string, secondName: string) {
+  const transfers = useUploadQueue({
+    acquireHold: () => () => {},
+    uploadFile: async () => {},
+    errorMessage: () => '上传失败。',
+  })
+  transfers.add(createUploadItem('first', new File(['1234'], firstName)))
+  transfers.add(createUploadItem('second', new File(['5678'], secondName)))
+  const [first, second] = transfers.queue.value
+  start(first)
+  useSessionTransfers.mockReturnValue(transfers)
+  const wrapper = mount(TransferDock)
+  return { wrapper, transfers, first, second }
+}
+
+describe('TransferDock', () => {
+  it('shows the actual filename, one overall percentage and completed count through both uploads', async () => {
+    const longName = `报告-${'a'.repeat(180)}-ملف.txt`
+    const { wrapper, transfers, first, second } = mountDock(longName, '第二份.txt')
+    const progress = wrapper.get('[role="progressbar"][aria-label="总上传进度"]')
+    const expectProgress = (percent: number) => {
+      expect(progress.attributes('aria-valuenow')).toBe(String(percent))
+      expect(wrapper.text().match(/\d+%/g)).toEqual([`${percent}%`])
+    }
+    expect(wrapper.get('[role="status"]').text()).toBe('上传中')
+    expect(wrapper.get('bdi.dock-filename').text()).toBe(longName)
+    expect(wrapper.get('.dock-cancel').text()).toBe('取消当前上传')
+    expect(wrapper.get('.dock-cancel').attributes('aria-description')).toBe(longName)
+    expect(wrapper.get('a[href="/upload"]').text()).toBe('查看上传')
+    expect(wrapper.text()).toContain('已上传 0 / 2')
+    expect(transfers.summary.value).toBe('上传中 0%')
+    expectProgress(0)
+
+    first.status = 'success'
+    start(second)
+    second.loaded = 2
+    await nextTick()
+    expect(wrapper.text()).not.toContain(longName)
+    expect(wrapper.get('bdi.dock-filename').text()).toBe(second.file.name)
+    expect(wrapper.get('.dock-cancel').attributes('aria-description')).toBe(second.file.name)
+    expect(wrapper.text()).toContain('已上传 1 / 2')
+    expectProgress(75)
+
+    second.status = 'success'
+    await nextTick()
+    expect(wrapper.find('.dock-filename, .dock-cancel').exists()).toBe(false)
+    expect(wrapper.get('[role="status"]').text()).toContain('上传完成')
+    expect(wrapper.text()).toContain('已上传 2 / 2')
+    expectProgress(100)
+    await wrapper.get('button[aria-label="关闭上传浮窗"]').trigger('click')
+    expect(wrapper.find('aside').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('never cancels a same-named successor via the old button, even before Vue patches the DOM', async () => {
+    const { wrapper, first, second } = mountDock('同名.txt', '同名.txt')
+    const oldButton = wrapper.get<HTMLButtonElement>('.dock-cancel').element
+    first.status = 'success'
+    const signal = start(second)
+    oldButton.click()
+    expect(signal.aborted).toBe(false)
+    await nextTick()
+    const newButton = wrapper.get<HTMLButtonElement>('.dock-cancel').element
+    expect(newButton).not.toBe(oldButton)
+    oldButton.click()
+    expect(signal.aborted).toBe(false)
+    newButton.click()
+    expect(signal.aborted).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('preserves failed and unconfirmed results without a stale cancellation target', async () => {
+    const { wrapper, first, second } = mountDock('one.txt', 'two.txt')
+    first.status = 'error'
+    second.status = 'unknown'
+    await nextTick()
+    expect(wrapper.get('[role="status"]').text()).toContain('1 个失败 · 1 个结果待确认')
+    expect(wrapper.find('.dock-filename, .dock-cancel').exists()).toBe(false)
+    expect(wrapper.find('button[aria-label="关闭上传浮窗"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})

@@ -6,13 +6,26 @@ import { useSessionTransfers } from '@/services/transferSession'
 import { formatSpeed } from '@/utils'
 
 const route = useRoute()
-const { queue, busy, uploading, overallProgress, finishedCount, currentSpeed, cancelCurrent, summary } = useSessionTransfers()
+const { queue, busy, uploading, currentUpload, overallProgress, finishedCount, currentSpeed, cancel, summary } = useSessionTransfers()
 
 const dismissed = shallowRef<Set<string>>()
 const active = computed(() => busy.value || uploading.value)
 const visible = computed(() => route.name !== 'upload' && !route.meta?.public && queue.value.length > 0 && !dismissed.value)
 const complete = computed(() => finishedCount.value === queue.value.length)
 const progress = computed(() => complete.value ? 100 : overallProgress.value)
+
+// 把按钮绑定到渲染时的那次上传。队列已切换而界面还未更新时，旧点击不能取消下一个文件。
+const cancelAction = computed(() => {
+  const item = currentUpload.value
+  if (!item) return
+  const controller = item.controller
+  return {
+    'aria-description': item.file.name,
+    onClick() {
+      if (currentUpload.value === item && item.controller === controller) cancel(item)
+    },
+  }
+})
 
 function dismiss() {
   if (!active.value) dismissed.value = new Set(queue.value.map(item => item.id))
@@ -30,23 +43,24 @@ watchEffect(() => {
   <aside v-if="visible" class="transfer-dock" aria-label="上传任务">
     <div class="dock-row">
       <span class="dock-icon"><AppIcon :name="complete ? 'check' : 'upload'" :size="18" /></span>
-      <strong role="status">{{ summary }}</strong>
+      <strong role="status">{{ currentUpload ? '上传中' : summary }}</strong>
       <RouterLink to="/upload" class="dock-link">
         查看上传<AppIcon name="chevron-down" :size="16" />
       </RouterLink>
     </div>
+    <bdi v-if="currentUpload" class="dock-filename" aria-live="polite" aria-atomic="true">{{ currentUpload.file.name }}</bdi>
     <div class="dock-row">
       <div class="dock-track" role="progressbar" aria-label="总上传进度" :aria-valuenow="progress">
         <span :class="{ complete }" :style="{ width: `${progress}%` }" />
       </div>
-      <span class="dock-percent">{{ progress }}%</span>
+      <span class="dock-percent" aria-hidden="true">{{ progress }}%</span>
     </div>
     <div class="dock-row">
       <div class="dock-stats">
         <span>已上传 {{ finishedCount }} / {{ queue.length }}</span>
         <span v-if="uploading && currentSpeed >= 1">{{ formatSpeed(currentSpeed) }}</span>
       </div>
-      <button v-if="uploading" type="button" class="dock-cancel" @click="cancelCurrent()">取消当前上传</button>
+      <button v-if="currentUpload" :key="currentUpload.id" v-bind="cancelAction" type="button" class="dock-cancel">取消当前上传</button>
       <button v-else-if="!active" type="button" aria-label="关闭上传浮窗" @click="dismiss">关闭</button>
     </div>
   </aside>
@@ -74,6 +88,15 @@ watchEffect(() => {
 
 .dock-row + .dock-row { margin-top: 4px; }
 .dock-row strong { flex: 1; min-width: 0; font-size: .94rem; overflow-wrap: anywhere; }
+.dock-filename {
+  display: block;
+  margin-bottom: 10px;
+  font-size: .97rem;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .dock-icon {
   display: grid;
   place-items: center;
