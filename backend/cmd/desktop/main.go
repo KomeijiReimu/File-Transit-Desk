@@ -14,21 +14,27 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"filetrans-backend/internal/fsutil"
 	"filetrans-backend/internal/host"
-	"filetrans-backend/internal/instance"
 	"filetrans-backend/web"
 	"golang.org/x/term"
 )
 
 var version = "2.0.0-dev"
 
+// Windows GUI builds attach to a parent console only for CLI modes. Attaching
+// replaces its control handler, so it needs a separate shutdown notification.
+var reportStartupFailure = func() {}
+var watchConsoleQuit = func(quit func()) func() { return func() {} }
+
 func main() {
 	if err := run(); err != nil {
+		reportStartupFailure()
 		log.Fatal(err)
 	}
 }
@@ -36,10 +42,10 @@ func main() {
 func run() error {
 	data := flag.String("data", "", "应用数据目录")
 	noOpen := flag.Bool("no-open", false, "在终端显示一次性本机控制链接，不自动打开窗口")
-	initOnly := flag.Bool("init", false, "交互设置长期服务，保存后退出")
-	serve := flag.Bool("serve", false, "按已保存的长期服务配置启动，不运行桌面控制中心")
+	initOnly := flag.Bool("init", false, "设置管理员并允许浏览器管理，保存后退出")
+	serve := flag.Bool("serve", false, "使用已保存的账号设置启动，不打开控制中心")
 	showVersion := flag.Bool("version", false, "显示版本号")
-	send := flag.String("send", "", "在快速分享中确认添加单个文件")
+	send := flag.String("send", "", "在控制中心确认共享文件")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
@@ -54,52 +60,36 @@ func run() error {
 	if !web.Available() {
 		return errors.New("未内嵌网页资源，请使用发行包或按构建说明启用 embedweb。")
 	}
-	if *data == "" {
-		base, err := os.UserConfigDir()
-		if err != nil {
+	interactive := !*noOpen && !*serve && !*initOnly
+	plan, err := discoverStorage(*data, interactive)
+	if err != nil {
+		return err
+	}
+	desk := &control{plan: plan, fixedRoot: *data != "", picking: make(chan struct{}, 1), pendingFile: *send}
+	if plan.Root != "" {
+		if err := desk.attach(plan.Root); err != nil {
+			if interactive && errors.Is(err, errBusyProfile) {
+				return signalReopen(filepath.Join(plan.Root, "private"), *send)
+			}
 			return err
 		}
-		*data = filepath.Join(base, "FileTransitDesk")
+	} else if !interactive {
+		return errors.New("请用 -data 指定数据目录。")
 	}
-	root, err := filepath.Abs(*data)
-	if err != nil {
-		return err
-	}
-	private := filepath.Join(root, "private")
-	if err := os.MkdirAll(private, 0700); err != nil {
-		return err
-	}
-	f, err := instance.Acquire(filepath.Join(private, "server.db"))
-	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			return err
-		}
-		if !*noOpen && !*serve && !*initOnly {
-			// No credential ever leaves the original process. The owner opens
-			// a fresh window on its own desktop, not on the caller's desktop.
-			return signalReopen(private, *send)
-		}
-		return fmt.Errorf("无法独占数据目录，请关闭其他实例：%w", err)
-	}
-	defer f.Close()
-	engine, err := host.New(root)
-	if err != nil {
-		return err
-	}
-	defer engine.Close()
+	defer desk.detach()
 	if *initOnly {
-		return initialize(engine)
+		return initialize(desk.engine)
 	}
 	ctx, quit := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer quit()
+	defer watchConsoleQuit(quit)()
 	if *serve {
-		if s := engine.State(); !s.AdminConfigured && s.Error == "" {
-			return errors.New("请先用 -init 或控制中心设置长期服务。")
-		}
-		if err := engine.StartService(); err != nil {
+		// StartService checks the account profile, including its remote
+		// management policy. A local-only profile has no user-set admin password.
+		if err := desk.engine.StartService(); err != nil {
 			return err
 		}
-		log.Printf("服务已启动：%s", strings.Join(engine.State().Addresses, "  "))
+		log.Printf("服务已启动：%s", strings.Join(desk.engine.State().Addresses, "  "))
 		<-ctx.Done()
 		return nil
 	}
@@ -108,48 +98,65 @@ func run() error {
 		return err
 	}
 	defer ln.Close()
-	desk := &control{engine: engine, address: ln.Addr().String(), quit: quit, picking: make(chan struct{}, 1), dataDir: filepath.Dir(engine.State().Inbox), pendingFile: *send}
+	desk.address, desk.quit = ln.Addr().String(), quit
+	var show func(func() (string, error), bool) error
+	if interactive {
+		cacheRoot := desk.dataDir
+		if cacheRoot == "" && runtime.GOOS == "windows" {
+			// The initial picker must run before any permanent data is created.
+			cacheRoot, err = os.MkdirTemp("", "ftd-setup-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(cacheRoot)
+		}
+		var release func()
+		show, release = newControlWindow(cacheRoot)
+		defer release()
+	}
 	httpd := &http.Server{Handler: desk, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
 	done := make(chan error, 1)
 	go func() { done <- httpd.Serve(ln) }()
 	open := func() {
-		url, err := desk.launchURL()
-		if err != nil {
-			log.Print("无法生成控制链接。")
-			return
-		}
 		if *noOpen {
+			url, err := desk.launchURL()
+			if err != nil {
+				log.Print("无法生成控制链接。")
+				quit()
+				return
+			}
 			fmt.Println(url)
 			return
 		}
-		if err := openUI(url); err != nil {
+		desk.windowMu.Lock()
+		defer desk.windowMu.Unlock()
+		if err := show(desk.launchURL, desk.windowExpired()); err != nil {
 			log.Print("无法打开窗口，请使用 -no-open 在本机浏览器中打开控制中心。")
 		}
 	}
-	wait := func() error { return waitControl(ctx, engine, httpd, done) }
+	wait := func() error { return waitControl(ctx, desk, httpd, done) }
 	if !*noOpen {
-		_ = os.Remove(filepath.Join(private, "reopen"))
 		cleanup := startTray(open, quit)
 		defer cleanup()
 		// A tray or system quit can spend a long time waiting for transfers.
 		// Keep the local reopen path alive until the control listener closes.
 		watchCtx, stopWatch := context.WithCancel(context.Background())
 		defer stopWatch()
-		go watchReopen(watchCtx, private, desk, open)
+		go watchReopen(watchCtx, desk, open)
 		return runControlApp(open, quit, wait)
 	}
 	go open()
 	return wait()
 }
 
-func waitControl(ctx context.Context, engine *host.Controller, httpd *http.Server, done <-chan error) error {
+func waitControl(ctx context.Context, desk *control, httpd *http.Server, done <-chan error) error {
 	select {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
 		// Close stops admission immediately, but leaves Transfers and Cancel
 		// available until the last request finishes. Only UI shutdown is timed.
-		drainErr := engine.Close()
+		drainErr := desk.closeEngine()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return errors.Join(drainErr, httpd.Shutdown(shutdown))
@@ -171,15 +178,21 @@ func signalReopen(dir, file string) error {
 	return os.Rename(f.Name(), filepath.Join(dir, "reopen"))
 }
 
-func watchReopen(ctx context.Context, dir string, desk *control, open func()) {
-	tick := time.NewTicker(time.Second)
+func watchReopen(ctx context.Context, desk *control, open func()) {
+	tick := time.NewTicker(300 * time.Millisecond)
 	defer tick.Stop()
-	path := filepath.Join(dir, "reopen")
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+			desk.dataMu.RLock()
+			root := desk.dataDir
+			desk.dataMu.RUnlock()
+			if root == "" {
+				continue
+			}
+			path := filepath.Join(root, "private", "reopen")
 			if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Size() > 128*1024 {
 				continue
 			}
@@ -221,11 +234,13 @@ func initialize(engine *host.Controller) error {
 	if err != nil {
 		return err
 	}
+	// An explicit CLI address must never be replaced by LAN autodetection.
+	settings.AutoHost = false
 	settings.Username, err = prompt("管理员账号", settings.Username)
 	if err != nil {
 		return err
 	}
-	fmt.Print("新管理员密码（至少 12 个字符）：")
+	fmt.Print("新管理员密码：")
 	secret, err := term.ReadPassword(int(os.Stdin.Fd()))
 	fmt.Println()
 	if err != nil {
@@ -233,10 +248,12 @@ func initialize(engine *host.Controller) error {
 	}
 	settings.Password = string(secret)
 	clear(secret)
+	settings.RemoteAdmin = true
+	fmt.Println("保存后，可以通过浏览器登录管理员账号。")
 	for _, resource := range settings.Resources {
 		fmt.Printf("共享位置：%s  上传：%t  下载：%t\n", resource.Path, resource.AllowUpload, resource.AllowDownload)
 	}
-	answer, err := prompt("保存长期服务设置？输入 yes 确认", "no")
+	answer, err := prompt("保存设置？输入 yes 确认", "no")
 	if err != nil {
 		return err
 	}

@@ -14,16 +14,16 @@ import (
 )
 
 // A browser drag supplies bytes, not an OS path. Only make a new local copy;
-// attaching it to a quick profile is an independent, authenticated save.
+// making it visible to visitors requires a separate authenticated save.
 func (c *control) importFile(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	if !fsutil.ValidResourcePathText(name) || !filepath.IsLocal(name) || fsutil.SafeName(name) != name || strings.ContainsAny(name, `:\/`) || r.ContentLength < 0 {
-		reject(w, 400, "无法导入这个文件，请改用文件选择器。")
+		reject(w, 400, "无法导入这个文件。可用「添加共享内容」直接共享原文件。")
 		return
 	}
 	state := c.engine.State()
-	if state.Running || state.Stopping {
-		reject(w, 409, "请先停止共享。")
+	if state.Stopping {
+		reject(w, 409, "共享正在停止，请稍后再试。")
 		return
 	}
 	root := filepath.Join(c.dataDir, "outbox")
@@ -37,7 +37,7 @@ func (c *control) importFile(w http.ResponseWriter, r *http.Request) {
 	}
 	free, _, err := fsutil.AvailableDiskSpace(root)
 	if err != nil || uint64(r.ContentLength)+256<<20 > free {
-		reject(w, 507, "无法确认有足够的可用空间，请改用文件选择器。")
+		reject(w, 507, "无法确认有足够的空间保存副本。可用「添加共享内容」直接共享原文件。")
 		return
 	}
 	dir, err := os.MkdirTemp(root, "copy-")
@@ -61,7 +61,7 @@ func (c *control) importFile(w http.ResponseWriter, r *http.Request) {
 	if closeErr := f.Close(); err != nil || closeErr != nil {
 		_ = os.Remove(path)
 		_ = os.Remove(dir)
-		reject(w, 500, "文件复制失败，请检查可用空间或改用文件选择器。")
+		reject(w, 500, "复制失败。请检查可用空间，或用「添加共享内容」直接共享原文件。")
 		return
 	}
 	respond(w, 200, map[string]string{"path": path})

@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -23,6 +24,13 @@ import (
 // is stopped, changing ports, or draining existing transfers. It never
 // accepts LAN cookies, proxy headers or CORS origins as proof of ownership.
 type control struct {
+	// Requests hold a read lock for a single generation. Only an explicit
+	// storage change can replace the engine and its exclusive database lock.
+	dataMu                     sync.RWMutex
+	windowMu                   sync.Mutex
+	plan                       storagePlan
+	fixedRoot                  bool
+	lock                       *os.File
 	engine                     *host.Controller
 	address                    string
 	dataDir, pendingFile       string
@@ -31,6 +39,16 @@ type control struct {
 	keyHash, sessionHash       string
 	keyExpires, sessionExpires time.Time
 	picking                    chan struct{}
+}
+
+func (c *control) windowExpired() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.keyHash != "" {
+		return !now.Before(c.keyExpires)
+	}
+	return c.sessionHash != "" && !now.Before(c.sessionExpires)
 }
 
 func (c *control) launchURL() (string, error) {
@@ -113,9 +131,17 @@ func (c *control) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(asset.Bytes)
 		return
 	}
+	if path != "storage" || r.Method != http.MethodPost {
+		c.dataMu.RLock()
+		defer c.dataMu.RUnlock()
+	}
 	if r.Method == http.MethodPost {
 		media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if path == "import" && err == nil && media == "application/octet-stream" && c.authorized(r.Header.Get("Authorization")) {
+			if c.engine == nil {
+				reject(w, 409, "请先选择数据目录。")
+				return
+			}
 			c.importFile(w, r)
 			return
 		}
@@ -142,8 +168,26 @@ func (c *control) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, 401, "请重新打开控制中心。")
 		return
 	}
+	if path == "storage" && r.Method == http.MethodPost {
+		c.chooseStorage(w, r)
+		return
+	}
+	if c.engine == nil && path != "storage" && path != "system" && path != "quit" && path != "pick" {
+		reject(w, 409, "请先选择数据目录。")
+		return
+	}
+	if c.engine != nil && c.management(w, r, path) {
+		return
+	}
 	if r.Method == http.MethodGet {
 		switch path {
+		case "inbox":
+			c.inbox(w)
+		case "storage":
+			respond(w, 200, struct {
+				storagePlan
+				Fixed bool `json:"fixed"`
+			}{c.plan, c.fixedRoot})
 		case "system":
 			c.mu.Lock()
 			pending := c.pendingFile
@@ -179,7 +223,7 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 	// Even commands without arguments send {}. Don't change lifecycle state
 	// on a partial request: closing a connection with unread bytes can also
 	// reset it before the caller receives the response.
-	if path == "start" || path == "stop" || path == "quit" {
+	if path == "start" || path == "stop" || path == "stop-now" || path == "quit" {
 		var command *struct{}
 		if !parseBody(w, r, &command) {
 			return
@@ -196,16 +240,34 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 		if !parseBody(w, r, &settings) {
 			return
 		}
-		err = c.engine.Save(settings)
+		if settings.Revision == "" {
+			reject(w, http.StatusConflict, "请重新打开设置，确认最新内容后再保存。")
+			return
+		}
+		err = c.engine.Apply(settings)
 	case "start":
 		err = c.engine.Start()
 		if err == nil {
-			notify("文件传输台", "服务已启动。")
+			notify("文件传输台", "已开启共享。")
 		} else {
-			notify("文件传输台", "服务启动失败。")
+			notify("文件传输台", "无法开启共享，请在主窗口查看原因。")
 		}
 	case "stop":
 		err = c.engine.Stop()
+	case "stop-now":
+		err = c.engine.StopNow()
+	case "reveal":
+		var input struct {
+			ID string `json:"id"`
+		}
+		if !parseBody(w, r, &input) {
+			return
+		}
+		var folder string
+		folder, err = sharedFolder(c.engine.State(), input.ID)
+		if err == nil {
+			err = revealDirectory(folder)
+		}
 	case "cancel":
 		var input struct {
 			ID string `json:"id"`
@@ -261,9 +323,12 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 		err = errors.New("无法打开选择窗口，请直接输入完整路径。")
 	case "link":
 		var input struct {
-			ID       string     `json:"id"`
-			Kind     string     `json:"kind"`
-			Expected config.Dir `json:"expected"`
+			ManagementID string     `json:"managementId"`
+			ID           string     `json:"id"`
+			Kind         string     `json:"kind"`
+			Expected     config.Dir `json:"expected"`
+			TTLMinutes   int        `json:"ttlMinutes"`
+			MaxUses      int        `json:"maxUses"`
 		}
 		if !parseBody(w, r, &input) {
 			return
@@ -273,7 +338,7 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 			return
 		}
 		var link string
-		link, err = c.engine.LinkSelected(input.Expected, input.Kind)
+		link, err = c.engine.LinkSelectedWithLimits(input.Expected, input.Kind, input.TTLMinutes, input.MaxUses, input.ManagementID)
 		if err == nil {
 			respond(w, 200, map[string]string{"path": link})
 			return
@@ -282,7 +347,9 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 		// Do not acknowledge exit or tear down the control plane while a
 		// pending upload may still need the operator's cancellation.
 		defer c.quit()
-		err = c.engine.Close()
+		if c.engine != nil {
+			err = c.engine.Close()
+		}
 	default:
 		reject(w, 404, "没有此操作。")
 		return

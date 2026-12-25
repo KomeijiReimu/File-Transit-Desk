@@ -100,6 +100,21 @@ type winNotifyIcon struct {
 }
 
 func loadTrayIcon() (uintptr, func()) {
+	return loadControlIcon(false)
+}
+
+func loadControlIcon(large bool) (uintptr, func()) {
+	var module windows.Handle
+	if windows.GetModuleHandleEx(windows.GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, nil, &module) == nil {
+		metric := uintptr(49) // SM_CXSMICON
+		if large {
+			metric = 11 // SM_CXICON
+		}
+		size, _, _ := winUser.NewProc("GetSystemMetrics").Call(metric)
+		if icon, _, _ := winUser.NewProc("LoadImageW").Call(uintptr(module), 1, 1, size, size, 0); icon != 0 {
+			return icon, func() { winUser.NewProc("DestroyIcon").Call(icon) }
+		}
+	}
 	if exe, err := os.Executable(); err == nil {
 		var icon uintptr
 		winShell.NewProc("ExtractIconExW").Call(uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(exe))), 0, 0, uintptr(unsafe.Pointer(&icon)), 1)
@@ -125,7 +140,7 @@ var winTrayWindow atomic.Uintptr
 // Pass only an event index through the message queue. Neither the caller's
 // strings nor externally supplied window messages can put secrets on screen.
 var winServiceMessages = [...]string{
-	"服务状态已更新，请打开主控台查看。",
+	"共享状态已更新，请打开控制中心查看。",
 	"服务已启动。",
 	"服务已停止。",
 	"服务启动失败。",
@@ -159,7 +174,7 @@ func trayPopup(hwnd uintptr) uintptr {
 	}
 	defer winUser.NewProc("DestroyMenu").Call(menu)
 	appendItem := winUser.NewProc("AppendMenuW")
-	appendItem.Call(menu, 0, winOpenCommand, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("打开主控台"))))
+	appendItem.Call(menu, 0, winOpenCommand, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("打开控制中心"))))
 	appendItem.Call(menu, 0, winExitCommand, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("退出文件传输台"))))
 	var pos winPoint
 	winUser.NewProc("GetCursorPos").Call(uintptr(unsafe.Pointer(&pos)))

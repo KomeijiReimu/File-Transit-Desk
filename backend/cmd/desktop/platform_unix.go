@@ -10,6 +10,16 @@ import (
 	"strings"
 )
 
+func newBrowserControlWindow(_ string) (func(func() (string, error), bool) error, func()) {
+	return func(launch func() (string, error), _ bool) error {
+		url, err := launch()
+		if err != nil {
+			return err
+		}
+		return openUI(url)
+	}, func() {}
+}
+
 func openUI(url string) error {
 	if runtime.GOOS == "darwin" {
 		return exec.Command("/usr/bin/open", url).Run()

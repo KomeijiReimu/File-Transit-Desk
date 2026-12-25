@@ -113,7 +113,7 @@ func TestControlCommandsRequireCompleteBody(t *testing.T) {
 	}
 	srv.Start()
 	defer srv.Close()
-	for _, cmd := range []string{"start", "stop", "quit"} {
+	for _, cmd := range []string{"start", "stop", "stop-now", "quit"} {
 		for _, body := range []string{"", "{", "null", `{"extra":1}`, `{} {}`} {
 			r := httptest.NewRequest(http.MethodPost, srv.URL+"/control/api/"+cmd, strings.NewReader(body))
 			r.Header.Set("Origin", srv.URL)

@@ -4,66 +4,65 @@ package main
 
 import (
 	"errors"
+	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
-func openUI(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") ||
-		strings.ContainsAny(rawURL, "\"\\ \t\r\n") {
-		return errors.New("主控地址无效。")
-	}
-	switch u.Hostname() {
-	case "127.0.0.1", "::1", "localhost":
-	default:
-		return errors.New("只能打开本机主控地址。")
-	}
+var (
+	controlReleasePage = regexp.MustCompile(`^https://github\.com/KomeijiReimu/File-Transit-Desk/releases/tag/v?[0-9]+\.[0-9]+\.[0-9]+$`)
+	controlGuestPage   = regexp.MustCompile(`^/(?:share/[a-zA-Z0-9_-]+)?$`)
+)
 
-	// Never search PATH or the working directory, and never pass the URL to a shell.
-	for _, folder := range []*windows.KNOWNFOLDERID{
-		windows.FOLDERID_ProgramFilesX86, windows.FOLDERID_ProgramFiles, windows.FOLDERID_LocalAppData,
-	} {
-		root, err := windows.KnownFolderPath(folder, 0)
-		if err != nil || !filepath.IsAbs(root) {
-			continue
+// Only the service's IP-based guest links and this product's release pages
+// may leave the host. No Control API, credentials, queries or fragments.
+func externalControlLink(raw, document string, userInitiated bool) bool {
+	if !userInitiated || document == "" || strings.ContainsAny(raw, "?#%\\\" \t\r\n") {
+		return false
+	}
+	if controlReleasePage.MatchString(raw) {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || !controlGuestPage.MatchString(u.Path) {
+		return false
+	}
+	addr, err := netip.ParseAddr(u.Hostname())
+	if err != nil || addr.IsUnspecified() || addr.IsMulticast() {
+		return false
+	}
+	portText := u.Port()
+	if portText == "" {
+		if strings.HasSuffix(u.Host, ":") {
+			return false
 		}
-		edge := filepath.Join(root, "Microsoft", "Edge", "Application", "msedge.exe")
-		cmd := exec.Command(edge, "--app="+rawURL)
-		if err := cmd.Start(); err == nil {
-			_ = cmd.Process.Release()
-			hideOwnConsole()
-			return nil
+		// WebView2 omits default ports when canonicalizing a link.
+		portText = "80"
+		if u.Scheme == "https" {
+			portText = "443"
 		}
 	}
-	target, err := windows.UTF16PtrFromString(rawURL)
-	if err != nil {
-		return err
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil || port == 0 {
+		return false
 	}
-	if err := windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), target, nil, nil, windows.SW_SHOWNORMAL); err != nil {
-		return err
-	}
-	hideOwnConsole()
-	return nil
+	control, err := url.Parse(document)
+	return err == nil && (!addr.Unmap().IsLoopback() || strconv.FormatUint(port, 10) != control.Port())
 }
 
-// Only hide a console created for this process, never a shared terminal. There
-// is no console manipulation at startup, so -no-open retains its output.
-func hideOwnConsole() {
-	kernel := windows.NewLazySystemDLL("kernel32.dll")
-	var pid uint32
-	n, _, _ := kernel.NewProc("GetConsoleProcessList").Call(uintptr(unsafe.Pointer(&pid)), 1)
-	if n == 1 && pid == windows.GetCurrentProcessId() {
-		if hwnd, _, _ := kernel.NewProc("GetConsoleWindow").Call(); hwnd != 0 {
-			winUser.NewProc("ShowWindow").Call(hwnd, windows.SW_HIDE)
-		}
+func openControlLink(raw, document string, userInitiated bool) {
+	if !externalControlLink(raw, document, userInitiated) {
+		return
+	}
+	if target, err := windows.UTF16PtrFromString(raw); err == nil {
+		_ = windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), target, nil, nil, windows.SW_SHOWNORMAL)
 	}
 }
 
