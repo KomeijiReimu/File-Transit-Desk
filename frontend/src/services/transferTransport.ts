@@ -31,6 +31,8 @@ function validLease(lease: UploadLeaseResponse, options: UploadOptions, publicTo
   const credential = (value: unknown) => typeof value === 'string' && /^[\x21-\x7e]+$/.test(value)
   if (!credential(lease?.lease)) return false
   if (lease.operationToken !== undefined && !credential(lease.operationToken)) return false
+  // 公开 multipart 按分享链接独立发布，不会更新 raw 票据的回执。
+  if (publicToken !== undefined && lease.operationToken && !lease.rawUploadUrl) return false
   if (lease.operationId !== undefined && options.operationId && lease.operationId !== options.operationId) return false
   const multipart = publicToken === undefined ? '/api/files/upload-by-lease' : publicMultipartPath(publicToken)
   const raw = publicToken === undefined ? '/api/files/upload-raw-by-lease' : '/t/upload-raw-by-lease'
@@ -89,7 +91,7 @@ export function createTransferTransport(client: TransportClient) {
   function send(path: string, body: File | FormData, options: UploadOptions, lease?: UploadLeaseResponse) {
     const { signal, onProgress, onUnconfirmed } = options
     return new Promise<UploadResponse>((resolve, reject) => {
-      const xhr = new XMLHttpRequest()
+      let xhr: XMLHttpRequest
       const abort = () => xhr.abort()
       let settled = false
       function finish() {
@@ -118,8 +120,9 @@ export function createTransferTransport(client: TransportClient) {
         else reject(cancelled())
         return
       }
-      signal?.addEventListener('abort', abort, { once: true })
       try {
+        xhr = new XMLHttpRequest()
+        signal?.addEventListener('abort', abort, { once: true })
         xhr.open('POST', buildTransferUrl(path))
         xhr.timeout = 0
         xhr.withCredentials = false
@@ -149,7 +152,9 @@ export function createTransferTransport(client: TransportClient) {
         }
         xhr.send(body)
       } catch (error) {
-        if (finish()) reject(new ApiError('上传请求无法发送。', 0, error))
+        const failure = new ApiError('上传请求无法发送。', 0, error)
+        if (lease?.operationToken) void interrupted(failure)
+        else if (finish()) reject(failure)
       }
     })
   }

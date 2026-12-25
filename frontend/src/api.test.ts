@@ -1135,22 +1135,11 @@ describe('XHR upload behavior', () => {
   describe.each(['session', 'public'])('%s lease validation', kind => {
     const valid = kind === 'session' ? rawLease : publicLease
     const wrongKind = kind === 'session' ? publicLease : rawLease
-    it.each(['interrupted', 'empty', 'blank credential', 'no path', 'external', 'wrong kind', 'wrong token', '502', '504'])('sends no body on %s and renews only on manual retry', async scenario => {
-      const invalid: Record<string, unknown> = {
-        empty: {},
-        'blank credential': { ...valid, lease: '  ' },
-        'no path': { lease: 'orphan' },
-        external: { ...valid, rawUploadUrl: 'https://example.org/upload' },
-        'wrong kind': wrongKind,
-        'wrong token': { ...valid, uploadUrl: '/t/another/upload' },
-      }
-      const response = jsonResponse(invalid[scenario] ?? {}, Number(scenario) || 200)
-      if (scenario === 'interrupted') vi.spyOn(response, 'text').mockRejectedValue(new TypeError('response interrupted'))
-      const request = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(jsonResponse(valid))
-      vi.stubGlobal('fetch', request)
-      const queue = useUploadQueue({
+    function createQueue() {
+      return useUploadQueue({
         acquireHold: () => () => {},
         errorMessage: error => (error as Error).message,
+        checkOperation: api.checkUploadOperation,
         uploadFile: async ({ file }, options) => {
           if (kind === 'public') {
             await api.publicUpload('share', file, options)
@@ -1162,6 +1151,69 @@ describe('XHR upload behavior', () => {
           }
         },
       })
+    }
+
+    it.each(['cancelled', 'unknown', 'completed'])('reconciles a synchronous send failure with a %s result', async outcome => {
+      const request = vi.fn()
+        .mockResolvedValueOnce(jsonResponse({ ...valid, operationToken: 'receipt' }))
+        .mockResolvedValueOnce(jsonResponse({ state: 'ready' }))
+        .mockResolvedValueOnce(jsonResponse({ state: outcome }))
+      vi.stubGlobal('fetch', request)
+      MockXMLHttpRequest.throwOnSend = new DOMException('bad state', 'InvalidStateError')
+      const queue = createQueue()
+      const item = createUploadItem('one', new File(['x'], 'x.txt'))
+      const original = item.operationId
+      queue.add(item)
+      await queue.uploadAll()
+      expect(request).toHaveBeenCalledTimes(3)
+      expect(request.mock.calls[1][0]).toMatch(/\/t\/upload-operation$/)
+      expect(request.mock.calls[1][1].method).toBe('GET')
+      expect(request.mock.calls[2][0]).toMatch(/\/t\/upload-operation\/cancel$/)
+      expect(request.mock.calls[2][1].method).toBe('POST')
+      expect(request.mock.calls[2][1].headers.get('Authorization')).toBe('Bearer receipt')
+      expect(MockXMLHttpRequest.instances).toHaveLength(1)
+      expect(item.operationId).toBe(original)
+      if (outcome === 'cancelled') {
+        expect(item.status).toBe('error')
+        MockXMLHttpRequest.throwOnSend = undefined
+        request.mockResolvedValueOnce(jsonResponse({ ...valid, operationToken: 'new-receipt' }))
+        const retry = queue.retry(item)
+        await flushMicrotasks()
+        expect(JSON.parse(request.mock.calls[3][1].body).operationId).toBe(original)
+        expect(MockXMLHttpRequest.instances).toHaveLength(2)
+        MockXMLHttpRequest.instances[1].respond(200, { ok: true })
+        await retry
+      } else {
+        expect(await queue.retry(item)).toBe(false)
+        if (outcome === 'unknown') {
+          expect(item).toMatchObject({ status: 'unknown', operationToken: 'receipt' })
+          request.mockResolvedValueOnce(jsonResponse({ state: 'completed' }))
+          await queue.recheck(item)
+          expect(request.mock.calls[3][1].headers.get('Authorization')).toBe('Bearer receipt')
+        }
+        expect(MockXMLHttpRequest.instances).toHaveLength(1)
+      }
+      expect(item.status).toBe('success')
+      expect(item.operationToken).toBeUndefined()
+    })
+
+    it.each(['interrupted', 'empty', 'blank credential', 'no path', 'external', 'wrong kind', 'wrong token', '502', '504',
+      ...(kind === 'public' ? ['multipart with raw receipt'] : []),
+    ])('sends no body on %s and renews only on manual retry', async scenario => {
+      const invalid: Record<string, unknown> = {
+        empty: {},
+        'blank credential': { ...valid, lease: '  ' },
+        'no path': { lease: 'orphan' },
+        external: { ...valid, rawUploadUrl: 'https://example.org/upload' },
+        'wrong kind': wrongKind,
+        'wrong token': { ...valid, uploadUrl: '/t/another/upload' },
+        'multipart with raw receipt': { lease: 'lease', uploadUrl: '/t/share/upload', operationToken: 'receipt' },
+      }
+      const response = jsonResponse(invalid[scenario] ?? {}, Number(scenario) || 200)
+      if (scenario === 'interrupted') vi.spyOn(response, 'text').mockRejectedValue(new TypeError('response interrupted'))
+      const request = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(jsonResponse(valid))
+      vi.stubGlobal('fetch', request)
+      const queue = createQueue()
       const item = createUploadItem('one', new File(['x'], 'x.txt'))
       const original = item.operationId
       queue.add(item)
