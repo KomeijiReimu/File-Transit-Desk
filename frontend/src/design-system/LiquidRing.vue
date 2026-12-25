@@ -42,22 +42,24 @@ function shadeRows(pixels: Uint8ClampedArray, size: number, from: number, to: nu
   }
 }
 
-function* opticalSurface(size: number) {
+function* opticalSurface(size: number, rows: number) {
   const surface = document.createElement('canvas')
   surface.width = surface.height = size
   const ctx = surface.getContext('2d')
   if (!ctx) return
   const image = ctx.createImageData(size, size)
-  for (let y = 0; y < size; y += 8) {
+  for (let y = 0; y < size; y += rows) {
     if (y) yield
-    shadeRows(image.data, size, y, Math.min(y + 8, size))
+    shadeRows(image.data, size, y, Math.min(y + rows, size))
   }
   ctx.putImageData(image, 0, 0)
   return surface
 }
 
-const preview = opticalSurface(side / 4)
-const detail = opticalSurface(side)
+// Paint a genuine first frame before yielding. Only the small preview (less
+// than 5% of the full texture's pixels) is synchronous on the first mount.
+const preview = opticalSurface(144, 144)
+const detail = opticalSurface(side, 8)
 let source: HTMLCanvasElement | undefined
 let complete = false
 
@@ -72,6 +74,20 @@ function advanceSurface() {
       break
     }
   } while (performance.now() < deadline)
+}
+
+// Downsample once on resize, not once per animated frame. Keep the native
+// texture for high-density displays and avoid scaling the thin highlights
+// independently for each row of the animated wave.
+function fitSurface(surface: HTMLCanvasElement, size: number) {
+  if (size === surface.width) return surface
+  const raster = document.createElement('canvas')
+  raster.width = raster.height = size
+  const ctx = raster.getContext('2d')
+  if (!ctx) return surface
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(surface, 0, 0, size, size)
+  return raster
 }
 </script>
 
@@ -93,7 +109,8 @@ onMounted(() => {
   if (!ctx) return
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)')
   let frame = 0, last = -Infinity, visible = true
-  let current: HTMLCanvasElement | undefined
+  let target = side
+  let texture: HTMLCanvasElement | undefined
   const paint = (now: number) => {
     if (paused.value) return
     if (!complete && (!props.active || !source)) advanceSurface()
@@ -102,10 +119,10 @@ onMounted(() => {
       return
     }
     if (!props.active && (!complete || !reduce.matches)) frame = requestAnimationFrame(paint)
-    const size = source.width
-    if (source !== current) {
-      current = source
-      canvas.width = canvas.height = size
+    const requested = Math.min(target, source.width)
+    if (texture?.width !== requested) {
+      texture = fitSurface(source, requested)
+      canvas.width = canvas.height = texture.width
       // This small, downsampled copy is the diffuse light cast by the real
       // glass. Crossfade to it under the QR instead of animating a blur pass.
       const halo = spill.value?.getContext('2d')
@@ -116,6 +133,7 @@ onMounted(() => {
       }
     } else if (now - last < 32 || (reduce.matches && last !== -Infinity)) return
     last = now
+    const size = texture.width
     const t = reduce.matches ? 0 : now / 1250
     const scale = size / side
     ctx.clearRect(0, 0, size, size)
@@ -123,7 +141,7 @@ onMounted(() => {
       const row = y / scale
       const dx = scale * (12 * Math.sin(.012 * row + 1.65 * t) + 8 * Math.cos(.019 * row - .86 * t))
       const stretch = scale * 14 * Math.sin(row * .016 - t)
-      ctx.drawImage(source, 0, y, size, 2, dx - stretch, y, size + 2 * stretch, 2)
+      ctx.drawImage(texture, 0, y, size, 2, dx - stretch, y, size + 2 * stretch, 2)
     }
     ctx.globalCompositeOperation = 'source-atop'
     const beam = ctx.createLinearGradient(0, 30 * scale, size, 410 * scale)
@@ -143,14 +161,27 @@ onMounted(() => {
     if (reduce.matches || props.active) canvas?.style.removeProperty('translate')
     if (paused.value || (props.active && painted.value)) return
     last = -Infinity
-    frame = requestAnimationFrame(paint)
+    if (!painted.value) paint(performance.now())
+    else frame = requestAnimationFrame(paint)
   }
   watch(() => props.active, resume)
   const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(([entry]) => {
+    if (visible === entry.isIntersecting) return
     visible = entry.isIntersecting
     resume()
   })
   observer?.observe(canvas)
+  const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(([entry]) => {
+    const pixels = entry.contentRect.width * (window.devicePixelRatio || 1)
+    if (!pixels) return
+    // Bucket the backing store so that resizing a window by one pixel doesn't
+    // continuously reallocate both canvases.
+    const next = Math.min(side, Math.max(192, Math.ceil(pixels / 32) * 32))
+    if (target === next) return
+    target = next
+    resume()
+  })
+  resize?.observe(canvas)
   reduce.addEventListener('change', resume)
   document.addEventListener('visibilitychange', resume)
   function parallax(e: PointerEvent) {
@@ -162,6 +193,7 @@ onMounted(() => {
   dispose = () => {
     cancelAnimationFrame(frame)
     observer?.disconnect()
+    resize?.disconnect()
     reduce.removeEventListener('change', resume)
     document.removeEventListener('visibilitychange', resume)
     window.removeEventListener('pointermove', parallax)
@@ -198,16 +230,16 @@ onBeforeUnmount(() => dispose?.())
 .one { left: 12%; top: 30%; }.two { right: 11%; bottom: 25%; width: 5.6%; animation-delay: -3.5s; }.three { left: 29%; bottom: 11%; width: 3%; animation-delay: -1.2s; }
 .spark { width: 5.3%; aspect-ratio: 1; background: linear-gradient(145deg, var(--ft-edge), #8876ff); clip-path: polygon(50% 0, 62% 37%, 100% 50%, 62% 63%, 50% 100%, 38% 63%, 0 50%, 38% 37%); animation: glint 3.6s ease-in-out infinite alternate; }
 .spark.a { left: 31%; top: 16%; }.spark.b { right: 17%; bottom: 16%; width: 3.5%; animation-delay: -2s; }
-.lit .lens { transform: scale(1.28) rotate(25deg); opacity: .4; animation: refract .72s var(--ft-ease) both; }
-.lit .surface { animation-play-state: paused; opacity: 0; transition: opacity .31s .34s; }
-.lit .spill { opacity: 1; transition-delay: .31s; }
+.lit .lens { transform: scale(1.28) rotate(25deg); animation: refract .72s var(--ft-ease); }
+.lit .surface { animation-play-state: paused; opacity: 0; visibility: hidden; transition: opacity .31s .34s, visibility 0s .65s; }
+.lit .spill { opacity: .4; transition-delay: .31s; }
 .lit .pearl { opacity: .67; }
 .ft-optics.paused *, .paused .pool::after { animation-play-state: paused; }
 @keyframes levitate { 0% { transform: translateY(-3%) rotate(-9deg) scale(.98); } 55% { transform: translateY(2%) rotate(2deg) scale(1.03); } 100% { transform: translateY(-1.5%) rotate(11deg) scale(.98); } }
 @keyframes breathe { to { transform: scaleX(.76) translateY(-6px); opacity: .23; } }
 @keyframes bob { to { transform: translate(10px, -18px) scale(1.12); } }
 @keyframes glint { 0% { transform: rotate(-20deg) scale(.72); opacity: .58; } 100% { transform: rotate(13deg) scale(1.25); opacity: 1; } }
-@keyframes refract { 0% { transform: scale(1); opacity: 1; } 26% { transform: rotate(-18deg) scale(.82); } 78% { transform: rotate(35deg) scale(1.48); opacity: .57; } }
+@keyframes refract { 0% { transform: scale(1); } 26% { transform: rotate(-18deg) scale(.82); } 78% { transform: rotate(35deg) scale(1.48); } }
 @keyframes gather { 0% { transform: rotate(28deg) scale(1.65); opacity: .3; } 66% { transform: rotate(-8deg) scale(.93); } }
 @media (prefers-reduced-motion: reduce) { .ft-optics *, .pool::after { animation: none !important; transition: none !important; } }
 </style>

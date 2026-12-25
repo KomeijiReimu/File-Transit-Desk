@@ -7,15 +7,23 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-it('defers refraction, suspends drawing under the QR and respects visibility and motion changes', async () => {
+it('paints a preview at mount, fits the display, and suspends under the QR or when hidden', async () => {
   const motion = Object.assign(new EventTarget(), { matches: false })
   vi.spyOn(window, 'matchMedia').mockReturnValue(motion as MediaQueryList)
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   vi.stubGlobal('IntersectionObserver', undefined)
+  let resize!: (width: number) => void
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: ResizeObserverCallback) {
+      resize = width => callback([{ contentRect: { width } } as ResizeObserverEntry], this as unknown as ResizeObserver)
+    }
+    observe() {}
+    disconnect() {}
+  })
   let next: FrameRequestCallback | undefined
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { next = cb; return 1 })
   vi.stubGlobal('cancelAnimationFrame', () => { next = undefined })
-  // Make the bake budget deterministic: each resolution will take one tick.
+  // Make the native resolution pass take one deterministic tick.
   vi.spyOn(performance, 'now').mockReturnValue(0)
   const draw = vi.fn()
   const context = {
@@ -32,15 +40,19 @@ it('defers refraction, suspends drawing under the QR and respects visibility and
   }
 
   const view = mount(LiquidRing, { props: { active: false } })
-  expect(draw).not.toHaveBeenCalled()
-  tick(0)
+  const canvas = view.get<HTMLCanvasElement>('canvas.surface').element
   expect(draw).toHaveBeenCalled()
+  expect(canvas.width).toBe(144)
+  resize(370)
+  tick(50)
+  expect(canvas.width).toBe(384)
   await view.setProps({ active: true })
   expect(view.find('.ft-optics.lit .lens').exists()).toBe(true)
+  resize(850)
   expect(next).toBeUndefined()
   await view.setProps({ active: false })
   tick(100)
-  expect(view.get<HTMLCanvasElement>('canvas.surface').element.width).toBe(656)
+  expect(canvas.width).toBe(656)
   expect(next).toBeDefined()
 
   hidden.mockReturnValue(true)
