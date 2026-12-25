@@ -17,7 +17,7 @@ gh run watch "$run" --exit-status
 gh run download "$run" --pattern 'backend-benchmarks-*' --dir ".slim/temp/bench-$run"
 ```
 
-同一台 Ubuntu runner 先测当前提交，再测基线。工作流仅授予 `contents: read`，不保留检出凭据，不接收仓库地址、任意 ref 或命令。它从本仓库历史提取祖先的 `backend/`，只用当前版本的三个 `transit_benchmark_test.go` 覆盖同名文件，使用同一个 Go 工具链和运行脚本。**祖先关系不能证明代码可信**：不要选择未经审核的分支或提交。若早期版本缺少兼容的业务接口、测试夹具或依赖，任务会失败并保留已采集的日志，不将缺失项当成零。
+同一台 Ubuntu runner 先测当前提交，再测基线。工作流仅授予 `contents: read`，不保留检出凭据，不接收仓库地址、任意 ref 或命令。它从本仓库历史提取祖先的 `backend/`，将当前版本的三个 `transit_benchmark_test.go` 和一个 `transport_tcp_benchmark_test.go` 放入基线，使用同一个 Go 工具链和运行脚本。**祖先关系不能证明代码可信**：不要选择未经审核的分支或提交。若早期版本缺少兼容的业务接口、测试夹具或依赖，任务会失败并保留已采集的日志，不将缺失项当成零。
 
 ## 负载与边界
 
@@ -68,6 +68,12 @@ python3 tests/performance/report.py "$out" quick current > "$out/report.md"
 
 要重算已有对照报告，用含 `head.txt` 和 `base.txt` 的制品目录替换 `$out`，按 `environment.txt` 选择档位和提交：`python3 tests/performance/report.py "$out" stress "$head_sha" "$base_sha"`。无需重新执行负载。
 
+## 回环 TCP 下载
+
+上述 `Download` 只测处理函数。`download-tcp.sh` 另用真实 IPv4 回环连接和 HTTP/1.1 下载 16 MiB 整文件与其中的 1 MiB 区间，使用 2 个 Go 工作线程配额。每组采样 5 次，每次连续下载 8 次。预热时比对内容；计时期间复用同一连接和票据，核对状态、区间和接收长度。
+
+Linux 同机对照的原始输出单独保存在 `tcp-head.txt` 和可选的 `tcp-base.txt` 中，不并入 `report.md`。Windows 和 macOS 的当前版本样本见候选分支 Packages 工作流的 `Sample native TCP downloads on the candidate` 步骤。回环测试包含客户端和本机网络栈开销，不代表无线网络速度，也不能单独证明系统使用了零拷贝。
+
 ## 桌面版长连接与故障注入
 
 这是独立的功能稳定性测试，不计入上述基准。选择 **Actions → Desktop upload soak → Run workflow**，只在已审核的分支运行。默认 `short` 让同一个上传请求持续 60 秒；手动选择 `long` 则持续 125 分钟，跨过默认上传票据和分享链接的有效期。也可用 GitHub CLI 选择其中一档：
@@ -81,7 +87,7 @@ gh run list --workflow soak.yml --event workflow_dispatch --limit 5
 
 工作流构建嵌入前端的 Linux 桌面二进制，在隔离目录启动真实进程。`soak.py` 复用 `scripts/smoke-desktop.py` 的控制客户端和端口选择逻辑，所有请求仅发往本机回环地址。通过条件：
 
-1. 快速分享收件箱已登记在途上传，临时文件已写入，分享次数与容量已按完整请求预占。只发出开头 64 KiB 后主动重置 TCP，要求操作回执变成 `failed`、次数和容量均退回、在途数归零且收件箱清空。
+1. 默认收件箱已登记在途上传，临时文件已写入，分享次数与容量已按完整请求预占。只发出开头 64 KiB 后主动重置 TCP，要求操作回执变成 `failed`、次数和容量均退回、在途数归零且收件箱清空。
 2. 同一操作 ID 重新领票，旧操作凭据失效。新连接发出 64 KiB 后，每 2 秒再发 4 KiB，不允许自动重连。检查回执仍为 `uploading`、临时文件持续增长、目标文件尚未发布。长档不要求已过期的分享链接继续接受新请求。
 3. 最后 10 秒从控制台停止服务。新请求必须返回 503，原上传仍保持在途，发送完毕后收到 200。服务完成停止，收件箱仅剩一个目标文件，按顺序逐块比对每个字节并确认没有尾部数据，桌面进程正常退出。
 

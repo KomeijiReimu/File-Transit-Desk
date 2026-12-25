@@ -63,6 +63,8 @@ jobs:
               file="backend/internal/$pkg/transit_benchmark_test.go"
               cp --remove-destination "$file" "$RUNNER_TEMP/base/$file"
             done
+            file=backend/internal/server/transport_tcp_benchmark_test.go
+            cp --remove-destination "$file" "$RUNNER_TEMP/base/$file"
           fi
       - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
@@ -78,6 +80,7 @@ jobs:
             lscpu
             df -h "$TMPDIR"
             sha256sum backend/internal/{fsutil,server,store}/transit_benchmark_test.go
+            sha256sum backend/internal/server/transport_tcp_benchmark_test.go
           } > results/environment.txt
       - name: Benchmark selected commit
         timeout-minutes: 17
@@ -93,6 +96,14 @@ jobs:
         run: |
           python3 tests/performance/report.py results "$PROFILE" "$GITHUB_SHA" "$BASELINE" > results/report.md
           cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure HTTP downloads over loopback TCP separately from handler timing
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          bash tests/performance/download-tcp.sh backend | tee results/tcp-head.txt
+          if [[ -n "$BASELINE" ]]; then
+            bash tests/performance/download-tcp.sh "$RUNNER_TEMP/base/backend" | tee results/tcp-base.txt
+          fi
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         if: always()
         with:
