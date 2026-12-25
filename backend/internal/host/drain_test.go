@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"filetrans-backend/internal/config"
+
+	"github.com/valyala/fasthttp"
 )
 
 func drainHost(t *testing.T, files ...config.Dir) (*Controller, string) {
@@ -44,6 +47,52 @@ func dialDrain(t *testing.T, addr string) net.Conn {
 		t.Fatal(err)
 	}
 	return conn
+}
+
+// Model fasthttp setting the next keepalive deadline and waiting for a
+// request immediately before the draining goroutine shuts down reads.
+type rearmedConn struct {
+	*net.TCPConn
+	read chan error
+}
+
+func (c *rearmedConn) CloseRead() error {
+	if err := c.SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+		c.read <- err
+		return err
+	}
+	go func() {
+		_, err := c.Read(make([]byte, 1))
+		c.read <- err
+	}()
+	// Let the OS receive become pending, as opposed to a read issued after
+	// shutdown (which Windows would reject immediately).
+	time.Sleep(30 * time.Millisecond)
+	return c.TCPConn.CloseRead()
+}
+
+func TestDrainKeepaliveDeadlineReset(t *testing.T) {
+	_, listener := localPort(t)
+	defer listener.Close()
+	l := &readyListener{Listener: listener, ready: make(chan struct{})}
+	dialDrain(t, listener.Addr().String())
+	conn, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	peer := &rearmedConn{conn.(*net.TCPConn), make(chan error, 1)}
+	l.track(peer, fasthttp.StateNew)
+	defer l.track(peer, fasthttp.StateClosed)
+	l.stopReads()
+	select {
+	case err := <-peer.read:
+		if err == nil {
+			t.Fatal("unexpected keepalive data")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("keepalive reset rearmed an idle read after drain")
+	}
 }
 
 func TestDrainIdleConnections(t *testing.T) {
@@ -99,7 +148,12 @@ func awaitHostStop(t *testing.T, r *instance, started time.Time) {
 			t.Fatalf("incomplete cleanup: err=%v active=%d", r.err, r.runtime.HostActive())
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("stop did not complete")
+		r.listener.mu.Lock()
+		sealed, open := r.listener.closing, len(r.listener.open)
+		r.listener.mu.Unlock()
+		stack := make([]byte, 64<<10)
+		n := runtime.Stack(stack, true)
+		t.Fatalf("stop did not complete: sealed=%t open=%d active=%d\n%s", sealed, open, r.runtime.HostActive(), stack[:n])
 	}
 }
 

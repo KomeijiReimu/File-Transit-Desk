@@ -55,16 +55,21 @@ func (cs *connections) snapshotAndSeal() []net.Conn {
 }
 
 func (cs *connections) drain() {
-	// Only after admission cleanup. Wake existing reads and prevent fasthttp
-	// from starting another read by resetting its keepalive deadline. Leave
-	// writes alone: it may still be flushing a pipelined response or a 503.
+	cs.stopReads()
+	cs.wg.Wait()
+}
+
+func (cs *connections) stopReads() {
+	// Only after admission cleanup. Stop new reads first, then wake any
+	// pending receive: Windows CloseRead alone does not cancel a WSARecv
+	// posted when fasthttp resets its keepalive deadline between these calls.
+	// Leave writes alone for pipelined responses and draining 503s.
 	for _, conn := range cs.snapshotAndSeal() {
-		_ = conn.SetReadDeadline(time.Now())
-		if tcp, ok := conn.(*net.TCPConn); ok {
+		if tcp, ok := conn.(interface{ CloseRead() error }); ok {
 			_ = tcp.CloseRead()
 		}
+		_ = conn.SetReadDeadline(time.Now())
 	}
-	cs.wg.Wait()
 }
 
 // StopNow starts or escalates the same shutdown as Stop. The request and
