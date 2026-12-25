@@ -36,6 +36,8 @@ beforeEach(() => setCurrentSessionBinding('first'))
 afterEach(() => setCurrentSessionBinding(undefined))
 
 describe('分享创建结果', () => {
+  afterEach(() => { vi.unstubAllEnvs() })
+
   async function mountForm() {
     api.tokens.mockClear()
     api.createToken.mockClear()
@@ -44,6 +46,34 @@ describe('分享创建结果', () => {
     await flushPromises()
     return wrapper
   }
+
+  it.each([
+    { address: 'http://127.1.2.3:4433', local: true },
+    { address: 'https://127.example.com', local: false },
+  ])('主链接与折叠地址分别标注本机限制：$address', async ({ address, local }) => {
+    vi.stubEnv('VITE_PUBLIC_SHARE_ORIGIN', address)
+    const alternatives = [
+      { origin: 'http://localhost:5111', label: '本机域名', local: true },
+      { origin: 'http://[::1]:5111', label: 'IPv6 地址', local: true },
+      { origin: 'http://[::ffff:127.0.0.1]:5111', label: '映射地址', local: true },
+      { origin: 'https://127.example.com:5111', label: '其他域名', local: false },
+      { origin: 'http://192.168.1.2:5111', label: '其他地址', local: false },
+    ]
+    api.shareOrigins.mockResolvedValueOnce(alternatives).mockResolvedValueOnce(alternatives)
+    const wrapper = await mountForm()
+    await wrapper.get('.token-create-form').trigger('submit')
+    await flushPromises()
+    const created = wrapper.get('.created-link')
+    expect(created.get<HTMLInputElement>('input[aria-label="分享链接"]').element.value).toBe(`${address}/share/sample`)
+    expect(created.find('#created-local-address').exists()).toBe(local)
+    if (local) expect(created.get('#created-local-address').text()).toBe('这个地址只能在本机打开。')
+    for (const candidate of alternatives) {
+      const input = created.get<HTMLInputElement>(`details input[aria-label="${candidate.label}"]`)
+      expect(input.element.value).toBe(`${candidate.origin}/share/sample`)
+      const label = created.get(`#${input.attributes('aria-describedby')}`)
+      expect(label.text().includes('仅本机')).toBe(candidate.local)
+    }
+  })
 
   it.each([
     { token: 'a_B-2' },

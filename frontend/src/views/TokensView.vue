@@ -12,6 +12,7 @@ import { createShare, shareTokenFrom } from '@/services/shareCreation'
 import type { DirectoryInfo, ShareOriginCandidate, TokenInfo } from '@/types'
 import { buildSharePath, buildShareUrl, configuredPublicShareOrigin, copyToClipboard, formatDate } from '@/utils'
 import { hasInvalidPathCharacters, isResourcePathText, resourcePathError, resourcePathPasteError } from '@/utils/resourcePath'
+import { isLoopbackAddress } from '@/utils/shareAddress'
 
 const binding = currentSessionBinding()
 let mounted = false
@@ -29,6 +30,7 @@ const dataStale = ref(false)
 const error = ref('')
 const uncertainTarget = ref('')
 const createdLink = ref('')
+const primaryLocalOnly = computed(() => isLoopbackAddress(createdLink.value))
 const createdPath = ref('')
 const createdToken = ref('')
 const copyState = ref('idle')
@@ -97,7 +99,7 @@ const shareOriginOptions = computed(() => {
     add({ origin: window.location.origin, label: '当前访问地址', source: 'current' })
   }
   const configured = configuredPublicShareOrigin()
-  if (configured) add({ origin: configured, label: '公开地址', source: 'configured' })
+  if (configured) add({ origin: configured, label: '已配置地址', source: 'configured' })
   shareOrigins.value.forEach(add)
   return options
 })
@@ -105,6 +107,7 @@ const shareOriginOptions = computed(() => {
 const shareLinks = computed(() => shareOriginOptions.value.map((item) => ({
   ...item,
   displayLabel: shareOriginLabel(item),
+  localOnly: isLoopbackAddress(item.origin),
   url: createdToken.value ? buildShareUrl(createdToken.value, item.origin) : '',
 })))
 const copyAnnouncement = computed(() => {
@@ -116,7 +119,7 @@ const copyAnnouncement = computed(() => {
 
 function shareOriginLabel(item: ShareOriginCandidate) {
   if (item.source === 'current') return '当前'
-  if (item.source === 'configured') return '公开'
+  if (item.source === 'configured') return '已配置'
   return '地址'
 }
 
@@ -424,8 +427,9 @@ onBeforeUnmount(() => {
           <small>链接只在此次创建后显示，请及时复制保存。</small>
           <div class="share-link-row">
             <span id="created-link-label">分享链接</span>
-            <input class="share-link-input" :value="createdLink" readonly aria-label="分享链接" @focus="selectReadonlyText" />
-            <button class="mini-btn" type="button" aria-describedby="created-link-label" @click="copyValue(createdLink, 'link-ok')">{{ copyState === 'link-ok' ? '已复制' : '复制链接' }}</button>
+            <input class="share-link-input" :value="createdLink" readonly aria-label="分享链接" :aria-describedby="primaryLocalOnly ? 'created-local-address' : undefined" @focus="selectReadonlyText" />
+            <button class="mini-btn" type="button" :aria-describedby="primaryLocalOnly ? 'created-link-label created-local-address' : 'created-link-label'" @click="copyValue(createdLink, 'link-ok')">{{ copyState === 'link-ok' ? '已复制' : '复制链接' }}</button>
+            <span v-if="primaryLocalOnly" id="created-local-address">这个地址只能在本机打开。</span>
           </div>
           <details><summary class="muted-text">其他地址与令牌</summary>
           <div class="share-link-list">
@@ -437,8 +441,8 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <div v-for="(candidate, index) in shareLinks" :key="candidate.origin" class="share-link-row">
-              <span :id="`created-origin-${index}`">{{ candidate.displayLabel }}<span class="visually-hidden">：{{ candidate.origin }}</span></span>
-              <input class="share-link-input" :value="candidate.url" readonly :aria-label="candidate.label" @focus="selectReadonlyText" />
+              <span :id="`created-origin-${index}`">{{ candidate.displayLabel }}<span v-if="candidate.localOnly"> · 仅本机</span><span class="visually-hidden">：{{ candidate.origin }}</span></span>
+              <input class="share-link-input" :value="candidate.url" readonly :aria-label="candidate.label" :aria-describedby="`created-origin-${index}`" @focus="selectReadonlyText" />
               <button class="mini-btn" type="button" :aria-describedby="`created-origin-${index}`" @click="copyValue(candidate.url, `origin:${candidate.origin}`)">
                 {{ copyState === `origin:${candidate.origin}` ? '✓ 已复制' : '复制' }}
               </button>

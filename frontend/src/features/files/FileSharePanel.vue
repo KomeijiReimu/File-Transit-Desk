@@ -6,6 +6,7 @@ import { isAdmin } from '@/auth'
 import { currentSessionBinding } from '@/authEpoch'
 import { createShare } from '@/services/shareCreation'
 import { buildShareUrl, configuredPublicShareOrigin, copyToClipboard } from '@/utils'
+import { isLoopbackAddress } from '@/utils/shareAddress'
 
 const props = defineProps<{
   dirId: string
@@ -19,6 +20,7 @@ let mounted = true
 const active = () => mounted && isAdmin.value && binding === currentSessionBinding()
 const title = computed(() => props.type === 'upload' ? '收件链接' : '下载链接')
 const origin = ref('')
+const localOnly = computed(() => isLoopbackAddress(origin.value))
 const origins = ref(new Map<string, string>())
 const ttlMinutes = ref(60)
 const maxUses = ref(1)
@@ -35,7 +37,7 @@ function addOrigin(value: string, label: string) {
 
 onMounted(async () => {
   addOrigin(window.location.origin, '当前地址')
-  addOrigin(configuredPublicShareOrigin(), '公开地址')
+  addOrigin(configuredPublicShareOrigin(), '已配置地址')
   try {
     const candidates = await api.shareOrigins(window.location.origin)
     if (!active()) return
@@ -91,7 +93,7 @@ async function copy(url: string) {
     <p>{{ targets.length > 1 ? `为 ${targets.length} 个文件分别创建链接` : targets[0].name }}</p>
     <form v-if="results.length < targets.length" class="file-share-form" @submit.prevent="createLinks">
       <label>访问地址
-        <select v-model="origin" required :disabled="saving || !!results.length">
+        <select v-model="origin" required :disabled="saving || !!results.length" :aria-describedby="localOnly ? 'share-local-address' : undefined">
           <option value="" disabled>选择对方能访问的地址</option>
           <option v-for="[address, label] in origins" :key="address" :value="address">{{ label }} · {{ address }}</option>
         </select>
@@ -100,6 +102,7 @@ async function copy(url: string) {
       <label>每个链接可用次数<input v-model.number="maxUses" type="number" required min="1" :disabled="saving || !!results.length" /></label>
       <button class="primary-btn" type="submit" :disabled="saving || !origin || !!uncertainTarget">{{ uncertainTarget ? '等待核对' : saving ? '创建中…' : results.length ? '继续创建' : `创建${title}` }}</button>
     </form>
+    <p v-if="localOnly" id="share-local-address" aria-live="polite">这个地址只能在本机打开。</p>
     <div v-if="uncertainTarget" class="alert error" role="alert">
       <span>无法确认「{{ uncertainTarget }}」的{{ title }}是否已创建。{{ results.length + 1 < targets.length ? '后续文件尚未处理。' : '' }}请先核对分享记录，重新创建可能会生成重复链接。</span>
       <RouterLink class="ghost-btn" :to="{ name: 'tokens' }" target="_blank" rel="noopener">查看分享记录</RouterLink>
@@ -111,7 +114,7 @@ async function copy(url: string) {
       <ul>
         <li v-for="item in results" :key="item.url">
           <span>{{ item.name }}</span>
-          <input type="text" readonly :value="item.url" :aria-label="`${item.name} 的${title}`" />
+          <input type="text" readonly :value="item.url" :aria-label="`${item.name} 的${title}`" :aria-describedby="localOnly ? 'share-local-address' : undefined" />
           <button type="button" class="ghost-btn" :aria-description="item.name" @click="copy(item.url)">{{ copied === item.url ? '已复制' : '复制链接' }}</button>
         </li>
       </ul>

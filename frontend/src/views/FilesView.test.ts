@@ -165,6 +165,35 @@ describe('FilesView file actions', () => {
     wrapper.unmount()
   })
 
+  it('keeps the local-only notice outside the form before and after creating the selected link', async () => {
+    viewMocks.authState!.admin = true
+    viewMocks.listFiles.mockResolvedValue({ entries: [{ name: 'note.txt' }] })
+    const local = 'http://127.0.0.1:44815'
+    const remote = 'https://127.example.com'
+    viewMocks.shareOrigins.mockResolvedValue([{ origin: local, label: '当前地址' }, { origin: remote, label: '其他地址' }])
+    const wrapper = await mountView()
+    await wrapper.findAll('button').find((button) => button.text() === '分享')!.trigger('click')
+    await flushPromises()
+    const panel = wrapper.get('.file-share-panel')
+    const select = panel.get('.file-share-form select')
+    const notice = '这个地址只能在本机打开。'
+    expect(select.element).toHaveProperty('value', '')
+    expect(panel.text()).not.toContain(notice)
+    await select.setValue(local)
+    expect(panel.get('#share-local-address').text()).toBe(notice)
+    expect(panel.get('form').text()).not.toContain(notice)
+    await select.setValue(remote)
+    expect(panel.text()).not.toContain(notice)
+    expect(viewMocks.createToken).not.toHaveBeenCalled()
+    await select.setValue(local)
+    await panel.get('form').trigger('submit')
+    await flushPromises()
+    expect(panel.find('form').exists()).toBe(false)
+    expect(panel.get('#share-local-address').text()).toBe(notice)
+    expect(panel.get('input[readonly]').element).toHaveProperty('value', `${local}/share/token-one`)
+    wrapper.unmount()
+  })
+
   it('filters and sorts loaded pages, keeping truncation and permissions visible', async () => {
     viewMocks.listFiles.mockResolvedValueOnce({
       entries: [
