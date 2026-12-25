@@ -89,10 +89,10 @@ func run() error {
 	ctx, quit := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer quit()
 	if *serve {
-		if engine.State().Settings.Mode != "server" {
+		if s := engine.State(); !s.AdminConfigured && s.Error == "" {
 			return errors.New("请先用 -init 或控制中心设置长期服务。")
 		}
-		if err := engine.Start(); err != nil {
+		if err := engine.StartService(); err != nil {
 			return err
 		}
 		log.Printf("服务已启动：%s", strings.Join(engine.State().Addresses, "  "))

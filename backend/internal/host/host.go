@@ -168,14 +168,31 @@ func (l *readyListener) Accept() (net.Conn, error) {
 	return l.Listener.Accept()
 }
 
-func (c *Controller) Start() (err error) {
+func (c *Controller) Start() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.startLocked(c.mode)
+}
+
+// StartService selects the long-running profile for this process only. The
+// desktop's last saved mode and quick-share resources stay untouched.
+func (c *Controller) StartService() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.startLocked(service)
+}
+
+func (c *Controller) startLocked(mode string) (err error) {
 	defer func() { c.lastErr = err }()
 	if c.closed || c.run != nil {
 		return errors.New("无法重复启动，请等待服务停止。")
 	}
-	cfg := c.profiles[c.mode]
+	if mode == service {
+		if err := errors.Join(c.profileErr, c.serviceErr); err != nil {
+			return err
+		}
+	}
+	cfg := c.profiles[mode]
 	ep, err := listenEndpoint(cfg.Server.Host, cfg.Server.Port)
 	if err != nil {
 		return err
@@ -185,7 +202,7 @@ func (c *Controller) Start() (err error) {
 	}
 	options := server.Options{DevFrontendPort: 5173, HostPrivateDir: c.private}
 	db := cfg.Database.Path
-	if c.mode == quick {
+	if mode == quick {
 		options.FrontGuard = server.QuickGuard
 		db = ":memory:"
 	} else if cfg.Auth.Admin.PasswordHash == "" {
@@ -218,6 +235,7 @@ func (c *Controller) Start() (err error) {
 	}()
 	select {
 	case <-l.ready:
+		c.mode = mode
 		c.run = r
 		return nil
 	case serveErr := <-r.served:

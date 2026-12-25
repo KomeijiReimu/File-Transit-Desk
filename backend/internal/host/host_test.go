@@ -216,6 +216,46 @@ func TestHostProfiles(t *testing.T) {
 	}
 }
 
+func TestHostHeadlessProfile(t *testing.T) {
+	root := t.TempDir()
+	c := newHost(t, root)
+	if err := c.StartService(); err == nil || c.State().Running {
+		t.Fatal("started without an administrator")
+	}
+	q := c.State().Settings
+	s, err := c.Profile(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, occupied := localPort(t)
+	defer occupied.Close()
+	s.Port, s.Password = port, "Host-test-12345"
+	if err := c.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Save(q); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StartService(); err == nil || c.State().Settings.Mode != quick {
+		t.Fatal("failed bind changed desktop mode or fell back to quick share")
+	}
+	_ = occupied.Close()
+	if err := c.StartService(); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.State().Settings; got.Mode != service || got.Port != port || got.Resources[0].Path != s.Resources[0].Path {
+		t.Fatal("headless server selected the wrong profile")
+	}
+	request(t, c, "GET", "/api/health/ready", "", 200)
+	stop(t, c)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if next := newHost(t, root).State(); next.Settings.Mode != quick || !next.AdminConfigured {
+		t.Fatal("headless launch modified desktop preferences")
+	}
+}
+
 func TestHostResourceBoundary(t *testing.T) {
 	root := t.TempDir()
 	c := newHost(t, filepath.Join(root, "app"))
@@ -272,6 +312,9 @@ func TestHostBrokenProfile(t *testing.T) {
 			in.Mode, in.Password = service, "Host-test-12345"
 			if err := c.Save(in); err == nil {
 				t.Fatal("allowed replacing a broken profile")
+			}
+			if err := c.StartService(); err == nil || c.State().Running {
+				t.Fatal("headless launch ignored a damaged profile")
 			}
 			port, l := localPort(t)
 			_ = l.Close()
