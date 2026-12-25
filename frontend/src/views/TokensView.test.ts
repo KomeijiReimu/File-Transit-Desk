@@ -1,5 +1,7 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/api'
+import { setCurrentSessionBinding } from '@/authEpoch'
 import TokensView from './TokensView.vue'
 
 const api = vi.hoisted(() => ({
@@ -14,9 +16,147 @@ vi.mock('@/utils', async () => {
   const original = await vi.importActual<typeof import('@/utils')>('@/utils')
   return { ...original, copyToClipboard }
 })
-vi.mock('@/api', () => ({ api, ApiError: class extends Error {} }))
+vi.mock('@/api', () => ({
+  api,
+  ApiError: class extends Error {
+    status: number
+    details?: unknown
+    code?: string
+    constructor(message: string, status: number, details?: unknown, code?: string) {
+      super(message)
+      this.status = status
+      this.details = details
+      this.code = code
+    }
+  },
+}))
 vi.mock('vue-router', () => ({ useRoute: () => route }))
 enableAutoUnmount(afterEach)
+beforeEach(() => setCurrentSessionBinding('first'))
+afterEach(() => setCurrentSessionBinding(undefined))
+
+describe('分享创建结果', () => {
+  async function mountForm() {
+    api.tokens.mockClear()
+    api.createToken.mockClear()
+    route.query.type = 'download'
+    const wrapper = mount(TokensView, { global: { stubs: { RouterLink: true } } })
+    await flushPromises()
+    return wrapper
+  }
+
+  it.each([
+    { token: 'a_B-2' },
+    { url: '/t/a_B-2' },
+    { link: '/share/a_B-2' },
+    { url: 'https://desk.test/t/a_B-2/download' },
+    { url: 'http://desk.test/t/a_B-2/upload' },
+    { token: ' ', url: '/error.html', link: 'https://desk.test/share/a_B-2' },
+  ])('校验期间连续提交只创建一次，识别合法明文 %j', async (response) => {
+    api.createToken.mockResolvedValueOnce(response)
+    const wrapper = await mountForm()
+    const form = wrapper.get('.token-create-form')
+    await Promise.all([form.trigger('submit'), form.trigger('submit')])
+    await flushPromises()
+    expect(api.createToken).toHaveBeenCalledTimes(1)
+    expect(wrapper.get<HTMLInputElement>('.created-link input[aria-label="分享路径"]').element.value).toBe('/share/a_B-2')
+    expect(wrapper.get<HTMLInputElement>('.created-link input[aria-label="令牌"]').element.value).toBe('a_B-2')
+  })
+
+  it.each([
+    new ApiError('文件不存在。', 404),
+    new ApiError('文件已变化。', 409, { stale: true }, 'file_changed'),
+  ])('明确拒绝时保留业务提示，允许修正后提交：%j', async (failure) => {
+    api.createToken.mockRejectedValueOnce(failure)
+    const wrapper = await mountForm()
+    const form = wrapper.get('.token-create-form')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role=alert]').text()).toBe(failure.message)
+    expect(api.tokens).toHaveBeenCalledTimes(1)
+    await form.get('input[aria-describedby="token-path-help token-path-error"]').setValue('new.txt')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(api.createToken).toHaveBeenLastCalledWith(expect.objectContaining({ path: 'new.txt' }))
+    expect(wrapper.find('.created-link').exists()).toBe(true)
+  })
+
+  it.each([
+    new ApiError('登录身份已变化，本次操作未执行。', 409, { stale: true }, 'session_subject_changed'),
+    new ApiError('请稍后重试。', 0), new ApiError('请稍后重试。', 503), new Error('断开连接'),
+    {}, { token: ' ', url: '' }, { url: 'error' }, { url: 'https://desk.test/error?next=/share/abc' },
+    { url: '/t/abc/info' }, { link: 'javascript:/share/abc' }, { url: '/share/abc/other' },
+  ])('无法确认时只刷新记录，相同目标也不认定为本次创建：%j', async (result) => {
+    if (result instanceof Error) api.createToken.mockRejectedValueOnce(result)
+    else api.createToken.mockResolvedValueOnce(result)
+    api.tokens.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 12, dirId: 'desk', path: 'report' }])
+    const wrapper = await mountForm()
+    const form = wrapper.get('.token-create-form')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(api.tokens).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('.tokens-table').text()).toContain('report')
+    const alert = wrapper.get('[role=alert]')
+    expect(alert.text()).toContain('无法确认「资料 · report」')
+    expect(alert.text()).not.toContain('请稍后重试')
+    expect(alert.text()).not.toContain('未执行')
+    expect(wrapper.find('.created-link').exists()).toBe(false)
+    expect(form.get('button[type=submit]').attributes('disabled')).toBeDefined()
+    await form.trigger('submit')
+    await alert.findAll('button').find((button) => button.text() === '刷新分享记录')!.trigger('click')
+    await flushPromises()
+    expect(api.tokens).toHaveBeenCalledTimes(3)
+    expect(api.createToken).toHaveBeenCalledTimes(1)
+    await alert.findAll('button').find((button) => button.text().includes('已了解'))!.trigger('click')
+    expect(api.createToken).toHaveBeenCalledTimes(1)
+    await form.trigger('submit')
+    await flushPromises()
+    expect(api.createToken).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.created-link').exists()).toBe(true)
+  })
+
+  it.each(['切换身份', '卸载'])('表单校验期间%s，不再提交或刷新', async (change) => {
+    const wrapper = await mountForm()
+    const submitting = wrapper.get('.token-create-form').trigger('submit')
+    if (change === '卸载') wrapper.unmount()
+    else setCurrentSessionBinding('second')
+    await submitting
+    await flushPromises()
+    expect(api.createToken).not.toHaveBeenCalled()
+    expect(api.tokens).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['成功', '待核对', '明确拒绝', '卸载'])('创建响应返回前离开原会话，不展示旧结果或刷新：%s', async (outcome) => {
+    let resolve!: (response: unknown) => void
+    let reject!: (error: Error) => void
+    api.createToken.mockImplementationOnce(() => new Promise((ok, fail) => { resolve = ok; reject = fail }))
+    const wrapper = await mountForm()
+    await wrapper.get('.token-create-form').trigger('submit')
+    await flushPromises()
+    expect(api.createToken).toHaveBeenCalledTimes(1)
+    if (outcome === '卸载') wrapper.unmount()
+    else setCurrentSessionBinding('second')
+    if (outcome === '明确拒绝') reject(new ApiError('旧身份的错误', 403))
+    else if (outcome === '待核对') reject(new ApiError('未执行', 409, { stale: true }, 'session_subject_changed'))
+    else resolve({ token: 'first-subject-token' })
+    await flushPromises()
+    expect(api.tokens).toHaveBeenCalledTimes(1)
+    if (outcome !== '卸载') expect(wrapper.find('.created-link, [role=alert]').exists()).toBe(false)
+  })
+
+  it('自动刷新期间更换身份，丢弃原主体的分享记录', async () => {
+    const wrapper = await mountForm()
+    let resolve!: (response: unknown) => void
+    api.tokens.mockImplementationOnce(() => new Promise((ok) => { resolve = ok }))
+    await wrapper.get('.token-create-form').trigger('submit')
+    await flushPromises()
+    expect(api.tokens).toHaveBeenCalledTimes(2)
+    setCurrentSessionBinding('second')
+    resolve([{ id: 1, path: 'private-report' }])
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('private-report')
+  })
+})
 
 describe('分享目标路径', () => {
   it.each(['', '0', '-1', '1.5'])('拒绝非正整数限制 %j，改为正整数后可以提交', async (value) => {

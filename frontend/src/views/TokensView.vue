@@ -1,16 +1,21 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ApiError, api } from '@/api'
+import { currentSessionBinding } from '@/authEpoch'
 import AppIcon from '@/components/AppIcon.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import GlassSelect from '@/components/GlassSelect.vue'
 import StateBlock from '@/components/StateBlock.vue'
-import type { CreateTokenResponse, DirectoryInfo, ShareOriginCandidate, TokenInfo } from '@/types'
-import { buildSharePath, buildShareUrl, configuredPublicShareOrigin, copyToClipboard, extractShareToken, formatDate } from '@/utils'
+import { createShare, shareTokenFrom } from '@/services/shareCreation'
+import type { DirectoryInfo, ShareOriginCandidate, TokenInfo } from '@/types'
+import { buildSharePath, buildShareUrl, configuredPublicShareOrigin, copyToClipboard, formatDate } from '@/utils'
 import { hasInvalidPathCharacters, isResourcePathText, resourcePathError, resourcePathPasteError } from '@/utils/resourcePath'
 
+const binding = currentSessionBinding()
+let mounted = false
+const active = () => mounted && !!binding && binding === currentSessionBinding()
 const tokens = ref<TokenInfo[]>([])
 const dirs = ref<DirectoryInfo[]>([])
 const shareOrigins = ref<ShareOriginCandidate[]>([])
@@ -22,6 +27,7 @@ const loadError = ref('')
 const lastSuccessfulAt = ref<Date | null>(null)
 const dataStale = ref(false)
 const error = ref('')
+const uncertainTarget = ref('')
 const createdLink = ref('')
 const createdPath = ref('')
 const createdToken = ref('')
@@ -72,17 +78,10 @@ function tokenTarget(token: TokenInfo) {
   return `${tokenType(token) === 'upload' ? '上传' : '下载'} · ${token.dirName || token.dirId || token.dir || '未知目录'} · ${token.path || '/'}`
 }
 
-function shareUrlFor(token: TokenInfo | CreateTokenResponse): string {
+function shareUrlFor(token: TokenInfo): string {
   // 后端只在创建响应返回一次明文 token；列表行若没有 url/token，就不再尝试拼出分享链接。
-  const raw = token.url || token.link || token.token || ''
-  const t = extractShareToken(raw)
+  const t = shareTokenFrom(token)
   return t ? buildShareUrl(t) : ''
-}
-
-function sharePathFor(token: TokenInfo | CreateTokenResponse): string {
-  const raw = token.url || token.link || token.token || ''
-  const t = extractShareToken(raw)
-  return t ? buildSharePath(t) : ''
 }
 
 const shareOriginOptions = computed(() => {
@@ -169,6 +168,7 @@ function applyRouteQuery(force = false) {
 }
 
 async function load() {
+  if (!active()) return
   loading.value = true
   loadError.value = ''
   try {
@@ -177,6 +177,7 @@ async function load() {
       api.tokens(),
       api.shareOrigins(typeof window !== 'undefined' ? window.location.origin : '').catch(() => [] as ShareOriginCandidate[]),
     ])
+    if (!active()) return
     dirs.value = dirList
     tokens.value = tokenList
     if (rowCopy.value) clearCopyFeedback()
@@ -185,10 +186,11 @@ async function load() {
     lastSuccessfulAt.value = new Date()
     dataStale.value = false
   } catch (err) {
+    if (!active()) return
     loadError.value = err instanceof ApiError ? err.message : '无法加载分享链接。'
     dataStale.value = lastSuccessfulAt.value !== null
   } finally {
-    loading.value = false
+    if (active()) loading.value = false
   }
 }
 
@@ -215,6 +217,7 @@ async function validateForm() {
   fieldErrors.ttlMinutes = Number.isSafeInteger(form.ttlMinutes) && form.ttlMinutes > 0 ? '' : '有效期（分钟）必须是正整数。'
   fieldErrors.maxUses = Number.isSafeInteger(form.maxUses) && form.maxUses > 0 ? '' : '可使用次数必须是正整数。'
   await nextTick()
+  if (!active()) return false
   if (fieldErrors.dirId) dirSelectRef.value?.focus()
   else if (fieldErrors.path) pathInputRef.value?.focus()
   else if (fieldErrors.ttlMinutes) ttlInputRef.value?.focus()
@@ -223,24 +226,34 @@ async function validateForm() {
 }
 
 async function createToken() {
-  if (!usableDirs.value.length) return
-  error.value = ''
-  createdLink.value = ''
-  createdPath.value = ''
-  createdToken.value = ''
-  clearCopyFeedback()
-  if (!(await validateForm())) return
+  if (!active() || saving.value || uncertainTarget.value || !usableDirs.value.length) return
   saving.value = true
   try {
-    const token = await api.createToken({ ...form, path: selectedDirIsFile.value ? '' : form.path })
-    createdToken.value = token.token || extractShareToken(token.url || token.link || '')
-    createdLink.value = shareUrlFor(token)
-    createdPath.value = sharePathFor(token)
+    error.value = ''
+    if (!(await validateForm()) || !active()) return
+    createdLink.value = ''
+    createdPath.value = ''
+    createdToken.value = ''
+    clearCopyFeedback()
+    const payload = { ...form, path: selectedDirIsFile.value ? '' : form.path }
+    const target = `${selectedDir.value?.label || selectedDir.value?.name || form.dirId} · ${payload.path || '/'}`
+    const result = await createShare(payload)
+    if (!active()) return
+    if (result.status === 'rejected') {
+      error.value = result.message
+      return
+    }
+    if (result.status === 'uncertain') {
+      // 刷新只供人工核对；同一路径可以有多条分享，不能据此判断这次创建是否成功。
+      uncertainTarget.value = target
+    } else {
+      createdToken.value = result.token
+      createdLink.value = buildShareUrl(result.token)
+      createdPath.value = buildSharePath(result.token)
+    }
     await load()
-  } catch (err) {
-    error.value = err instanceof ApiError ? err.message : '分享链接创建失败。'
   } finally {
-    saving.value = false
+    if (active()) saving.value = false
   }
 }
 
@@ -252,11 +265,11 @@ function clearCopyFeedback() {
 }
 
 async function copyValue(value: string, target: string | TokenInfo) {
-  if (!value) return
+  if (!active() || !value) return
   clearCopyFeedback()
   const request = copyRequest
   const ok = await copyToClipboard(value).catch(() => false)
-  if (request !== copyRequest) return
+  if (!active() || request !== copyRequest) return
   if (typeof target === 'string') copyState.value = ok ? target : 'err'
   else rowCopy.value = { id: target.id, target: tokenTarget(target), ok }
   if (ok) copyTimer = window.setTimeout(clearCopyFeedback, 2200)
@@ -330,8 +343,14 @@ async function confirmRemove() {
   }
 }
 
-onMounted(load)
-onUnmounted(clearCopyFeedback)
+onMounted(() => {
+  mounted = true
+  void load()
+})
+onBeforeUnmount(() => {
+  mounted = false
+  clearCopyFeedback()
+})
 </script>
 
 <template>
@@ -346,9 +365,14 @@ onUnmounted(clearCopyFeedback)
     <StateBlock :loading="loading && !lastSuccessfulAt" :error="!lastSuccessfulAt ? loadError : ''" retry-label="重新加载" @retry="load" />
     <div v-if="dataStale" class="alert info stale-alert" role="status">
       <span>刷新失败，当前显示的是 {{ lastSuccessfulAt?.toLocaleTimeString() }} 获取的旧数据。</span>
-      <button class="ghost-btn" type="button" :disabled="loading" @click="load">立即重试</button>
+      <button v-if="!uncertainTarget" class="ghost-btn" type="button" :disabled="loading" @click="load">刷新分享记录</button>
     </div>
     <div v-if="error" class="alert error" role="alert">{{ error }}</div>
+    <div v-if="uncertainTarget" class="alert error" role="alert">
+      <span>无法确认「{{ uncertainTarget }}」的分享链接是否已创建。请先核对下方的分享记录，重新创建可能会生成重复链接。</span>
+      <button class="ghost-btn" type="button" :disabled="loading" @click="load">刷新分享记录</button>
+      <button class="ghost-btn" type="button" :disabled="saving" @click="uncertainTarget = ''; createOpen = true">已了解，返回表单</button>
+    </div>
     <p class="visually-hidden" aria-live="polite" aria-atomic="true">{{ copyAnnouncement }}</p>
 
     <div class="management-layout" :class="{ 'with-editor': createOpen }">
@@ -392,7 +416,7 @@ onUnmounted(clearCopyFeedback)
             <small v-if="fieldErrors.maxUses" id="token-uses-error" class="field-error">{{ fieldErrors.maxUses }}</small>
           </div>
         </div>
-        <button class="primary-btn" type="submit" :disabled="saving || !usableDirs.length">{{ saving ? '创建中…' : '生成链接' }}</button>
+        <button class="primary-btn" type="submit" :disabled="saving || !!uncertainTarget || !usableDirs.length">{{ uncertainTarget ? '等待核对' : saving ? '创建中…' : '生成链接' }}</button>
         </template>
 
         <div v-if="createdLink" class="created-link">

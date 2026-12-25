@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ApiError, api } from '@/api'
+import { api } from '@/api'
 import FileSheet from './FileSheet.vue'
 import { isAdmin } from '@/auth'
 import { currentSessionBinding } from '@/authEpoch'
-import { buildShareUrl, configuredPublicShareOrigin, copyToClipboard, extractShareToken } from '@/utils'
+import { createShare } from '@/services/shareCreation'
+import { buildShareUrl, configuredPublicShareOrigin, copyToClipboard } from '@/utils'
 
 const props = defineProps<{
   dirId: string
@@ -23,6 +24,7 @@ const ttlMinutes = ref(60)
 const maxUses = ref(1)
 const saving = ref(false)
 const error = ref('')
+const uncertainTarget = ref('')
 const copied = ref('')
 const results = ref<{ name: string; url: string }[]>([])
 
@@ -47,7 +49,7 @@ onMounted(async () => {
 onBeforeUnmount(() => { mounted = false })
 
 async function createLinks() {
-  if (!active() || saving.value || !origins.value.has(origin.value)) return
+  if (!active() || saving.value || uncertainTarget.value || !origins.value.has(origin.value)) return
   if (![ttlMinutes.value, maxUses.value].every((value) => Number.isSafeInteger(value) && value > 0)) {
     error.value = '有效期和使用次数都需要填写正整数。'
     return
@@ -58,20 +60,21 @@ async function createLinks() {
     // 每个文件需要独立令牌。失败时保留仅返回一次的明文，重试从失败项继续。
     for (const target of props.targets.slice(results.value.length)) {
       if (!active()) return
-      const response = await api.createToken({
+      const result = await createShare({
         type: props.type, dirId: props.dirId, path: target.path,
         ttlMinutes: ttlMinutes.value, maxUses: maxUses.value,
       })
       if (!active()) return
-      const token = response.token || extractShareToken(response.url || response.link)
-      if (!token) {
-        error.value = '未收到链接，请到分享链接页检查创建结果。'
+      if (result.status === 'uncertain') {
+        uncertainTarget.value = target.path || target.name || '/'
         return
       }
-      results.value.push({ name: target.name, url: buildShareUrl(token, origin.value) })
+      if (result.status === 'rejected') {
+        error.value = result.message
+        return
+      }
+      results.value.push({ name: target.name, url: buildShareUrl(result.token, origin.value) })
     }
-  } catch (err) {
-    if (active()) error.value = err instanceof ApiError ? err.message : '链接创建失败，请稍后重试。'
   } finally {
     saving.value = false
   }
@@ -95,8 +98,13 @@ async function copy(url: string) {
       </label>
       <label>有效期（分钟）<input v-model.number="ttlMinutes" type="number" required min="1" :disabled="saving || !!results.length" /></label>
       <label>每个链接可用次数<input v-model.number="maxUses" type="number" required min="1" :disabled="saving || !!results.length" /></label>
-      <button class="primary-btn" type="submit" :disabled="saving || !origin">{{ saving ? '创建中…' : results.length ? '继续创建' : `创建${title}` }}</button>
+      <button class="primary-btn" type="submit" :disabled="saving || !origin || !!uncertainTarget">{{ uncertainTarget ? '等待核对' : saving ? '创建中…' : results.length ? '继续创建' : `创建${title}` }}</button>
     </form>
+    <div v-if="uncertainTarget" class="alert error" role="alert">
+      <span>无法确认「{{ uncertainTarget }}」的{{ title }}是否已创建。{{ results.length + 1 < targets.length ? '后续文件尚未处理。' : '' }}请先核对分享记录，重新创建可能会生成重复链接。</span>
+      <RouterLink class="ghost-btn" :to="{ name: 'tokens' }" target="_blank" rel="noopener">查看分享记录</RouterLink>
+      <button class="ghost-btn" type="button" @click="uncertainTarget = ''">已了解，返回表单</button>
+    </div>
     <p v-if="error" class="alert error" role="alert">{{ error }}</p>
     <template v-if="results.length">
       <p role="status">已创建 {{ results.length }} 个链接。关闭或离开前请复制，之后无法再次查看。</p>
@@ -109,6 +117,6 @@ async function copy(url: string) {
       </ul>
       <p v-if="copied === 'failed'" role="alert">复制失败，请手动复制链接。</p>
     </template>
-    <RouterLink v-if="targets.length === 1 && !results.length" :to="{ name: 'tokens', query: { type, dirId, path: targets[0].path } }">在分享链接页设置</RouterLink>
+    <RouterLink v-if="targets.length === 1 && !results.length && !uncertainTarget" :to="{ name: 'tokens', query: { type, dirId, path: targets[0].path } }">在分享链接页设置</RouterLink>
   </FileSheet>
 </template>

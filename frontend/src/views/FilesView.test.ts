@@ -1,5 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/api'
+import * as utils from '@/utils'
 import { setCurrentSessionBinding } from '@/authEpoch'
 import { takeStagedFiles } from '@/services/transferIntake'
 
@@ -666,7 +668,7 @@ describe('FilesView file actions', () => {
     viewMocks.authState!.admin = true
     viewMocks.route.query = { dirId: 'shared', path: 'project' }
     viewMocks.listFiles.mockResolvedValue({ entries: [{ name: 'one' }, { name: 'two' }] })
-    viewMocks.createToken.mockResolvedValueOnce({ url: '/t/first' }).mockRejectedValueOnce(new Error()).mockResolvedValueOnce({ token: 'second' })
+    viewMocks.createToken.mockResolvedValueOnce({ url: '/t/first' }).mockRejectedValueOnce(new ApiError('分享数量已达上限。', 429)).mockResolvedValueOnce({ token: 'second' })
     const wrapper = await mountView()
     await wrapper.get('.file-select').trigger('click')
     await wrapper.get('.file-selection input').setValue(true)
@@ -676,7 +678,7 @@ describe('FilesView file actions', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.get('input[readonly]').element).toHaveProperty('value', 'https://desk.test/share/first')
-    expect(wrapper.get('.file-share-panel [role=alert]').text()).toContain('创建失败')
+    expect(wrapper.get('.file-share-panel [role=alert]').text()).toBe('分享数量已达上限。')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(viewMocks.createToken.mock.calls.map(([payload]) => payload.path)).toEqual(['project/one', 'project/two', 'project/two'])
@@ -684,6 +686,53 @@ describe('FilesView file actions', () => {
     viewMocks.authState!.admin = false
     await flushPromises()
     expect(wrapper.find('.file-share-panel').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { reason: 'interrupted response', failure: new ApiError('请稍后重试。', 0) },
+    { reason: 'gateway failure', failure: new ApiError('请稍后重试。', 502) },
+    { reason: 'missing plaintext', failure: null },
+  ])('pauses a batch after $reason without losing earlier links or silently retrying', async ({ failure }) => {
+    viewMocks.authState!.admin = true
+    viewMocks.route.query = { dirId: 'shared', path: 'project' }
+    viewMocks.listFiles.mockResolvedValue({ entries: [{ name: 'one' }, { name: 'two' }, { name: 'three' }] })
+    viewMocks.createToken.mockResolvedValueOnce({ url: 'https://other.test/t/first/download' })
+    if (failure) viewMocks.createToken.mockRejectedValueOnce(failure)
+    else viewMocks.createToken.mockResolvedValueOnce({ token: ' ', url: '/error.html' })
+    viewMocks.createToken.mockResolvedValueOnce({ link: '/share/second' }).mockResolvedValueOnce({ token: 'third' })
+    const copy = vi.spyOn(utils, 'copyToClipboard').mockResolvedValue(true)
+    const wrapper = await mountView()
+    await wrapper.get('.file-select').trigger('click')
+    await wrapper.get('.file-selection input').setValue(true)
+    await wrapper.findAll('.file-selection button')[1].trigger('click')
+    await flushPromises()
+    const form = wrapper.get('.file-share-form')
+    await form.get('select').setValue('https://desk.test')
+    await form.trigger('submit')
+    await flushPromises()
+    const panel = wrapper.get('.file-share-panel')
+    const alert = panel.get('[role=alert]')
+    expect(alert.text()).toContain('无法确认「project/two」')
+    expect(alert.text()).toContain('重复链接')
+    expect(alert.text()).not.toContain('请稍后重试')
+    const records = wrapper.findAllComponents(RouterLinkStub).find((link) => link.text() === '查看分享记录')!
+    expect(records.props('to')).toEqual({ name: 'tokens' })
+    expect(records.attributes('target')).toBe('_blank')
+    expect(records.attributes('rel')).toBe('noopener')
+    expect(panel.findAll('input[readonly]')).toHaveLength(1)
+    await panel.get('li button').trigger('click')
+    expect(copy).toHaveBeenCalledWith('https://desk.test/share/first')
+    expect(form.get('button[type=submit]').attributes('disabled')).toBeDefined()
+    await form.trigger('submit')
+    await flushPromises()
+    expect(viewMocks.createToken).toHaveBeenCalledTimes(2)
+    await alert.get('button').trigger('click')
+    expect(viewMocks.createToken).toHaveBeenCalledTimes(2)
+    await form.trigger('submit')
+    await flushPromises()
+    expect(viewMocks.createToken.mock.calls.map(([payload]) => payload.path)).toEqual(['project/one', 'project/two', 'project/two', 'project/three'])
+    expect(panel.findAll('input[readonly]')).toHaveLength(3)
     wrapper.unmount()
   })
 })
