@@ -22,4 +22,4 @@ timeout -k 15s 14m go test "${common[@]}" -benchtime="$duration" \
   -bench='^BenchmarkTransit(Directory|Registry|Download|SQLiteMixed)$' \
   ./internal/fsutil ./internal/server ./internal/store
 timeout -k 15s 2m go test "${common[@]}" -benchtime="${uploads}x" \
-  -bench='^BenchmarkTransitRawUpload$' ./internal/server
+  -bench='^BenchmarkTransit(RawUpload|UploadPrimitives)$' ./internal/server

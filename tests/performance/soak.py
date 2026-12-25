@@ -65,13 +65,15 @@ def exercise(desk, root, duration):
     port = free_port()
     api = Client(f'http://127.0.0.1:{port}')
     state = desk.call('/control/api/state')
-    inbox = root / 'profile' / 'inbox'
-    require(state['settings']['mode'] == 'quick' and Path(state['inbox']) == inbox)
-    desk.call('/control/api/save', {**state['settings'], 'host': '127.0.0.1', 'port': port})
+    inbox = root / 'profile' / 'desk-inbox'
+    require(state['settings']['access'] == 'open' and Path(state['inbox']) == inbox)
+    desk.call('/control/api/save', {**state['settings'], 'host': '127.0.0.1', 'autoHost': False, 'port': port})
     desk.call('/control/api/start', {})
+    state = desk.call('/control/api/state')
     target = state['settings']['resources'][0]
     require(target['id'] == 'inbox' and Path(target['path']) == inbox)
-    link = desk.call('/control/api/link', {'id': 'inbox', 'kind': 'upload', 'expected': target})['path']
+    link = desk.call('/control/api/link', {'id': 'inbox', 'kind': 'upload', 'expected': target,
+                                           'managementId': state['managementId']})['path']
     share = '/t/' + link.split('/')[-1]
     count = duration // INTERVAL
     size = len(PREFIX) + count * SLICE

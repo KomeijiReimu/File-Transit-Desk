@@ -151,38 +151,69 @@ func BenchmarkTransitDownload(b *testing.B) {
 	}
 }
 
-// Run with a fixed iteration count to bound cumulative upload writes. The
-// measured unit includes lease insertion, streaming, stat and file removal.
+// Observe the handler's own read loop, not just the last non-empty read:
+// the final chunk has been written and accounted for when it asks for EOF.
+type transitUploadBody struct {
+	reader     bytes.Reader
+	first, eof time.Time
+}
+
+func (r *transitUploadBody) Read(p []byte) (int, error) {
+	if r.first.IsZero() {
+		r.first = time.Now()
+	}
+	n, err := r.reader.Read(p)
+	if err == io.EOF {
+		r.eof = time.Now()
+	}
+	return n, err
+}
+
+func (f transitFixture) uploadLease(plain string, size int) store.UploadLease {
+	return store.UploadLease{
+		Hash: security.HashToken(plain), Source: "session", SessionID: "benchmark", DirID: "default",
+		ResourceFingerprint: f.fingerprint, FileName: "upload.bin", FileSize: int64(size), ExpiresAt: time.Now().Add(time.Hour),
+	}
+}
+
+// Run both upload benchmarks with fixed iteration counts to bound writes.
+// Keep the original lease-to-removal workload in the overall timer.
 func BenchmarkTransitRawUpload(b *testing.B) {
 	f := newTransitFixture(b, false)
 	data := bytes.Repeat([]byte("abcdefgh"), 1<<17)
 	path := filepath.Join(f.root, "upload.bin")
+	var issue, admit, stream, reply, cleanup time.Duration
 	b.ReportAllocs()
 	b.SetBytes(int64(len(data)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		start := time.Now()
 		plain := fmt.Sprintf("bench-%d", i)
-		lease := store.UploadLease{
-			Hash: security.HashToken(plain), Source: "session", SessionID: "benchmark", DirID: "default",
-			ResourceFingerprint: f.fingerprint, FileName: "upload.bin", FileSize: int64(len(data)), ExpiresAt: time.Now().Add(time.Hour),
-		}
+		lease := f.uploadLease(plain, len(data))
 		if err := f.db.CreateUploadLease(&lease); err != nil {
 			b.Fatal(err)
 		}
+		issued := time.Now()
 		var req fasthttp.Request
 		req.SetRequestURI("/api/files/upload-raw-by-lease")
 		req.Header.SetMethod(http.MethodPost)
 		req.Header.Set("Authorization", "Bearer "+plain)
 		var ctx fasthttp.RequestCtx
 		ctx.Init(&req, nil, nil)
-		ctx.Request.SetBodyStream(bytes.NewReader(data), len(data))
+		body := &transitUploadBody{}
+		body.reader.Reset(data)
+		ctx.Request.SetBodyStream(body, len(data))
 		f.handle(&ctx)
+		returned := time.Now()
 		status := ctx.Response.StatusCode()
 		ctx.Request.Reset()
 		ctx.Response.Reset()
 		ctx.ResetUserValues()
 		if status != http.StatusOK {
 			b.Fatalf("upload status: %d", status)
+		}
+		if body.first.IsZero() || body.eof.IsZero() || body.reader.Len() != 0 {
+			b.Fatal("upload stream not read through EOF")
 		}
 		info, err := os.Stat(path)
 		if err != nil || info.Size() != int64(len(data)) {
@@ -191,5 +222,106 @@ func BenchmarkTransitRawUpload(b *testing.B) {
 		if err := os.Remove(path); err != nil {
 			b.Fatal(err)
 		}
+		cleanup += time.Since(returned)
+		issue += issued.Sub(start)
+		admit += body.first.Sub(issued)
+		stream += body.eof.Sub(body.first)
+		reply += returned.Sub(body.eof)
 	}
+	b.StopTimer()
+	b.ReportMetric(float64(issue)/float64(b.N), "lease-ns/op")
+	b.ReportMetric(float64(admit)/float64(b.N), "admit-ns/op")
+	b.ReportMetric(float64(stream)/float64(b.N), "stream-ns/op")
+	b.ReportMetric(float64(reply)/float64(b.N), "reply-ns/op")
+	b.ReportMetric(float64(cleanup)/float64(b.N), "cleanup-ns/op")
+}
+
+// Independent primitive costs, not additional stages of RawUpload. In
+// particular, explicit file Sync is a probe, not part of the raw handler.
+func BenchmarkTransitUploadPrimitives(b *testing.B) {
+	f := newTransitFixture(b, false)
+	key, err := f.db.UploadTempKey()
+	if err != nil || len(key) != 32 {
+		b.Fatalf("upload temp key unavailable: %v", err)
+	}
+	s := &Server{uploadTempKey: key}
+	data := bytes.Repeat([]byte("abcdefgh"), 1<<17)
+	buf := new(uploadBuffer)
+	path := filepath.Join(f.root, "upload.bin")
+	var create, copyBody, syncFile, fence, publish, receipt time.Duration
+	run := func(i int) {
+		lease := f.uploadLease(fmt.Sprintf("bench-%d", i), len(data))
+		if err := f.db.CreateUploadLease(&lease); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := f.db.ReserveUploadLease(lease.Hash, time.Now()); err != nil {
+			b.Fatal(err)
+		}
+
+		start := time.Now()
+		tmp, err := s.createUploadTemp(f.root)
+		create += time.Since(start)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer tmp.discard()
+		// Hide WriterTo and ReaderFrom so CopyBuffer uses the raw chunk size.
+		start = time.Now()
+		n, err := io.CopyBuffer(struct{ io.Writer }{tmp}, struct{ io.Reader }{bytes.NewReader(data)}, buf[:])
+		copyBody += time.Since(start)
+		if err != nil || n != lease.FileSize {
+			b.Fatalf("upload copy: bytes=%d error=%v", n, err)
+		}
+		if err := tmp.Chmod(0600); err != nil {
+			b.Fatal(err)
+		}
+		start = time.Now()
+		if err := tmp.Sync(); err != nil {
+			b.Fatal(err)
+		}
+		syncFile += time.Since(start)
+		if err := tmp.Close(); err != nil {
+			b.Fatal(err)
+		}
+		start = time.Now()
+		if err := f.db.BeginUploadCommit(lease.ID); err != nil {
+			b.Fatal(err)
+		}
+		fence += time.Since(start)
+		start = time.Now()
+		if !sameUploadFile(tmp.path, tmp.info) {
+			b.Fatal("upload staging file changed")
+		}
+		ok, err := promoteUploadNoReplace(tmp.path, path)
+		publish += time.Since(start)
+		if !ok || err != nil {
+			b.Fatalf("upload publication failed: %v", err)
+		}
+		useDetail := fmt.Sprintf("票据 #%d", lease.ID)
+		start = time.Now()
+		if err := f.db.CompleteRawUpload(lease.ID, lease.FileName, "127.0.0.1", "目录 default，路径 /，上传 1 个文件", useDetail); err != nil {
+			b.Fatal(err)
+		}
+		receipt += time.Since(start)
+		info, err := os.Stat(path)
+		if err != nil || info.Size() != n || !os.SameFile(info, tmp.info) {
+			b.Fatalf("incorrect published file: %v", err)
+		}
+		if err := os.Remove(path); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		run(i)
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(create)/float64(b.N), "temp-ns/op")
+	b.ReportMetric(float64(copyBody)/float64(b.N), "copy-ns/op")
+	b.ReportMetric(float64(syncFile)/float64(b.N), "sync-ns/op")
+	b.ReportMetric(float64(fence)/float64(b.N), "fence-ns/op")
+	b.ReportMetric(float64(publish)/float64(b.N), "publish-ns/op")
+	b.ReportMetric(float64(receipt)/float64(b.N), "receipt-audit-ns/op")
 }
