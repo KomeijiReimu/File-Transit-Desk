@@ -25,7 +25,7 @@
   padding: 0; border: 0; background: none; text-align: inherit; cursor: pointer; touch-action: manipulation;
   -webkit-tap-highlight-color: transparent; transition: box-shadow .24s var(--ft-ease), background-color .22s, color .2s, transform .24s var(--ft-spring), border-color .22s;
 }
-.host-desk button:enabled:active { transform: scale(.965); }
+.host-desk button:enabled:active { filter: brightness(.94); }
 .host-desk :is(button, select, input, textarea):disabled, .host-desk button[aria-disabled='true'] { opacity: .56; cursor: default; }
 .host-desk :is(button, select, input, textarea, a):focus-visible { outline: 3px solid var(--ft-brand); outline-offset: 3px; }
 .host-desk :is(.hd-button, .hd-primary, .hd-icon-button, .hd-inline, .hd-add) {
@@ -146,11 +146,15 @@
 @media (hover: hover) {
   .host-desk :is(.hd-button, .hd-icon-button, .hd-inline, .hd-add, .theme-switch button):enabled:hover { color: var(--ft-brand); background-color: var(--ft-tint); }
   .host-desk :is(.hd-remove, .hd-cancel, .hd-power):enabled:hover { color: var(--ft-danger); background: color-mix(in srgb, var(--ft-danger) 8%, var(--ft-paper)); }
+  .hd-item:hover::before { background: var(--ft-film); }
+  .hd-tabs button:hover { color: var(--ft-brand); }
+}
+/* Keep touch targets stationary, including while :active persists after a tap. */
+@media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) and (min-width: 701px) and (prefers-reduced-motion: no-preference) {
+  .host-desk button:enabled:active { transform: scale(.965); filter: none; }
   .host-desk :is(.hd-primary, .hd-add, .hd-dropzone):enabled:hover { transform: translateY(-2px); }
   .hd-primary:hover::before { transform: translateX(100%); }
   .hd-dropzone:hover span { transform: translateY(-3px) rotate(-8deg); }
-  .hd-item:hover::before { background: var(--ft-film); }
-  .hd-tabs button:hover { color: var(--ft-brand); }
 }
 @media (max-height: 810px) and (min-width: 700px) {
   .host-desk { --hd-height: clamp(444px, calc(100dvh - 168px), 570px); padding-block: 16px; }

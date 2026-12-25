@@ -193,7 +193,7 @@ async function closeTransfers() {
               <button class="hd-inline hd-cancel" type="button" :disabled="busy && !waitingForExit" @click="stop(true)">立即停止</button>
             </div>
             <div class="hd-toolbar">
-              <label class="hd-search"><HostIcon name="search" :size="17" /><input v-model="query" type="search" placeholder="搜索名称或路径" aria-label="搜索名称或路径" /></label>
+              <label class="hd-search"><HostIcon name="search" :size="17" /><input v-model="query" type="search" placeholder="名称或路径" aria-label="搜索名称或路径" /></label>
               <button class="hd-icon-button" type="button" aria-label="按名称排序" :aria-pressed="sorted" :title="sorted ? '恢复原顺序' : '按名称排序'" @click="sorted = !sorted"><HostIcon name="sort" :size="20" /></button>
               <button type="button" class="hd-add" aria-label="添加共享内容" :disabled="busy || locked" @click="open('add')"><HostIcon name="add" :size="18" />添加<span>共享内容</span></button>
             </div>

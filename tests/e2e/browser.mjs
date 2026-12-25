@@ -137,10 +137,26 @@ async function touchDesk(browser, control, root) {
     assert(await desk.locator('.hd-switch input').isChecked())
     await button(page, '设置').tap()
     const settings = dialog(page, '设置')
-    await button(settings, '访问方式').tap()
+    const access = button(settings, '访问方式')
+    await access.tap()
     const chat = settings.locator('.hd-toggle').filter({ hasText: '允许访客发送消息' })
     await chat.waitFor()
     await measure(settings, 'button, .hd-segments label, .hd-toggle')
+    // A touch can leave :active before measure() runs. Hold a press on the
+    // selected tab as well, so the minimum hit area is checked deterministically.
+    const box = await access.boundingBox()
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down()
+    try {
+      record.pressedTab = await access.evaluate(node => {
+        const { width, height } = node.getBoundingClientRect()
+        return { active: node.matches(':active'), width, height }
+      })
+      const { active, width, height } = record.pressedTab
+      assert(active && width >= 44 && height >= 44)
+    } finally {
+      await page.mouse.up()
+    }
     const before = await chat.locator('input').isChecked()
     await chat.tap(edge)
     assert.equal(await chat.locator('input').isChecked(), !before)
