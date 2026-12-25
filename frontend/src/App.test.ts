@@ -109,6 +109,21 @@ describe('workspace navigation and session isolation', () => {
 
   afterEach(() => vi.useRealTimers())
 
+  it.each(['upload', 'chat'])('names the visitor home link without implying read access on %s', async (name) => {
+    appMocks.route.name = name
+    appMocks.route.fullPath = `/${name}`
+    Object.assign(appMocks.authState.user, { authMethod: 'visitor', visitorChat: true })
+    const wrapper = mount(App, { global })
+    expect(wrapper.get('.brand').attributes('aria-label')).toBe('文件传输台首页')
+    expect(wrapper.get('.workspace-tabs a').text()).toBe('首页')
+    expect(wrapper.get('.workspace-tabs').text()).not.toContain('共享文件')
+
+    setAuthenticated('account-binding')
+    await nextTick()
+    expect(wrapper.get('.brand').attributes('aria-label')).toBe('回到文件浏览')
+    expect(wrapper.get('.workspace-tabs a').text()).toBe('共享文件')
+  })
+
   it('limits administrator navigation to the administrator role', async () => {
     const wrapper = mount(App, { global })
     expect(wrapper.findAll('.workspace-tabs')).toHaveLength(1)

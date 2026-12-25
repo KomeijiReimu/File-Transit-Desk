@@ -89,7 +89,7 @@ async function handleLogout() {
     </main>
     <div v-else class="app-shell" :class="{ 'visitor-shell': visitor, 'entry-shell': chromeless }" :data-page="route.name">
       <header class="app-head">
-        <component :is="chromeless ? 'div' : 'RouterLink'" class="brand" v-bind="chromeless ? {} : { to: '/files', 'aria-label': '回到文件浏览' }">
+        <component :is="chromeless ? 'div' : 'RouterLink'" class="brand" v-bind="chromeless ? {} : { to: '/files', 'aria-label': visitor ? '文件传输台首页' : '回到文件浏览' }">
           <img class="brand-mark" src="/workbench-mark.svg" width="43" height="43" alt="" />
           <strong>文件传输台</strong>
         </component>
@@ -111,7 +111,7 @@ async function handleLogout() {
       <template v-else>
         <main id="main-content" class="content ft-glass" tabindex="-1" data-route-focus>
           <!-- FilesView places the same navigation below its destination and send action. -->
-          <WorkspaceTabs v-if="protectedSubjectReady && route.name !== 'files'" />
+          <WorkspaceTabs v-if="protectedSubjectReady && route.name !== 'files'" :home-link="visitor" />
           <RouterView v-if="protectedSubjectReady" :key="route.name === 'chat' && visitorChat ? `visitor-chat-${protectedSessionBinding}` : protectedSessionBinding" />
           <TransferDock v-if="protectedSubjectReady && route.name !== 'upload'" :key="`dock-${protectedSessionBinding}`" />
         </main>
