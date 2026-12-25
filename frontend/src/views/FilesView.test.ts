@@ -499,6 +499,80 @@ describe('FilesView file actions', () => {
     wrapper.unmount()
   })
 
+  it('keeps the visitor navigation, upload and focused chat links mounted across both delayed inbox responses', async () => {
+    Object.assign(viewMocks.authState!.user, { authMethod: 'visitor', visitorChat: true })
+    let finishDirs!: (result: unknown) => void
+    let finishList!: (result: unknown) => void
+    viewMocks.dirs.mockReturnValueOnce(new Promise((resolve) => { finishDirs = resolve }))
+    viewMocks.listFiles.mockReturnValueOnce(new Promise((resolve) => { finishList = resolve }))
+    const wrapper = await mountView(document.body)
+    try {
+      const nav = wrapper.get('nav.workspace-tabs').element
+      const link = (path: string) => wrapper.findAllComponents(RouterLinkStub)
+        .find((item) => item.props('to') === path)!.element as HTMLAnchorElement
+      const upload = link('/upload')
+      const chat = link('/chat')
+      chat.focus()
+      expect(document.activeElement).toBe(chat)
+      expect(nav.textContent).not.toContain('共享文件')
+      finishDirs([{ id: 'drop', name: '收件箱', canUpload: true, canDownload: false }])
+      await flushPromises()
+      expect(viewMocks.listFiles).toHaveBeenCalledOnce()
+      expect(link('/chat')).toBe(chat)
+      expect(document.activeElement).toBe(chat)
+      expect(nav.textContent).not.toContain('共享文件')
+      finishList({ entries: [], canUpload: true, canDownload: false })
+      await flushPromises()
+      expect(wrapper.get('nav.workspace-tabs').element).toBe(nav)
+      expect(link('/upload')).toBe(upload)
+      expect(link('/chat')).toBe(chat)
+      expect(chat.isConnected).toBe(true)
+      expect(document.activeElement).toBe(chat)
+      expect(nav.textContent?.trim()).toBe('查看上传交流')
+      expect(nav.querySelector('small')).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps navigation focus on list failure and retry, adding the files tab only when browsing is confirmed', async () => {
+    const visitor = viewMocks.authState!.user
+    visitor.authMethod = 'visitor'
+    visitor.visitorChat = true
+    let fail!: (error: Error) => void
+    let finish!: (result: unknown) => void
+    viewMocks.listFiles.mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    const wrapper = await mountView(document.body)
+    try {
+      const nav = wrapper.get('nav.workspace-tabs')
+      const [upload, chat] = nav.findAll<HTMLAnchorElement>('a').map((link) => link.element)
+      upload.focus()
+      fail(new Error('offline'))
+      await flushPromises()
+      expect(document.activeElement).toBe(upload)
+      const retry = wrapper.findAll('button').find((button) => button.text() === '重新加载列表')!
+      await retry.trigger('click')
+      expect(viewMocks.listFiles).toHaveBeenCalledTimes(2)
+      chat.focus()
+      expect(nav.text()).not.toContain('共享文件')
+      finish({ canDownload: true, entries: [{ name: 'one.txt' }] })
+      await flushPromises()
+      expect(nav.get('small').text()).toBe('1')
+      const links = nav.findAll('a')
+      expect(links.map((link) => link.text())).toEqual(['共享文件1', '上传', '交流'])
+      expect(links[1].element).toBe(upload)
+      expect(links[2].element).toBe(chat)
+      expect(document.activeElement).toBe(chat)
+      visitor.visitorChat = false
+      await flushPromises()
+      expect(chat.isConnected).toBe(false)
+      expect(nav.text()).not.toContain('交流')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('offers chat only with the visitor grant and keeps normal navigation outside the inbox root', async () => {
     const auth = viewMocks.authState!
     auth.user.authMethod = 'visitor'

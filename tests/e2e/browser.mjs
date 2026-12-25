@@ -18,7 +18,17 @@ const file = (name, contents) => ({ name, mimeType: 'text/plain', buffer: Buffer
 const batch = [file('note.txt', 'Hello, 文件传输台!\n'), file('empty.txt', '')]
 
 // Playwright errors, traces and page URLs may contain passwords, keys or leases.
-// Export only fixed checkpoint names, source positions and numeric diagnostics.
+// Only allowlisted flags and source positions leave this function.
+function failureInfo(error) {
+  return {
+    location: error.stack?.match(/(?:browser|desktop|visitor|control|mobile)\.mjs:\d+:\d+/g),
+    timeout: error.name === 'TimeoutError',
+    assertion: error.code === 'ERR_ASSERTION',
+    detached: /element (?:is not attached to|(?:is|was) detached from) the DOM/i.test(error.message),
+    strictMode: /strict mode violation:/i.test(error.message),
+  }
+}
+
 async function step(name, run) {
   const record = { name, status: 'running', pageErrors: 0, httpErrors: [] }
   report.push(record)
@@ -30,8 +40,7 @@ async function step(name, run) {
     return result
   } catch (error) {
     record.status = 'failed'
-    record.location = error.stack?.match(/(?:browser|desktop|visitor|control|mobile)\.mjs:\d+:\d+/g)
-    record.timeout = error.name === 'TimeoutError'
+    Object.assign(record, failureInfo(error))
     throw error
   } finally {
     await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2))
@@ -102,6 +111,29 @@ async function quickInbox(browser, { page, origin, inbox }) {
   await button(dialog(page, '传输'), '关闭').click()
 }
 
+// The general workspace and the loaded inbox can both expose a chat link.
+// Wait for the new visitor session and the rendered upload-only destination
+// before asking tap() to scroll, hit-test and activate the final navigation.
+async function enterMessageInbox(page, origin, navigate, chatEnabled) {
+  const [visit, list] = await Promise.all([
+    page.waitForResponse(`${origin}/api/auth/visit`),
+    page.waitForResponse(`${origin}/api/files/list?*`),
+    navigate(),
+  ])
+  assert(visit.ok() && visit.request().method() === 'POST' && list.ok())
+  const user = await visit.json()
+  assert(user.authenticated && user.role === 'user' && user.authMethod === 'visitor' && user.access === 'open')
+  assert(user.visitorChat === chatEnabled && user.sessionBinding?.trim())
+  const inbox = await list.json()
+  assert(inbox.canUpload && !inbox.canDownload && inbox.scannedEntries === 0)
+  assert.deepEqual(inbox.entries, [])
+  await page.waitForURL(`${origin}/files`)
+  await page.getByRole('heading', { name: '收件箱', exact: true }).waitFor()
+  await text(page, '只能发送文件，无法查看这里的内容。').waitFor()
+  await button(page, '发送文件').waitFor()
+  return user.sessionBinding
+}
+
 async function visitorMessages(browser, control, root) {
   const host = await newPage(browser)
   const visitor = await newPage(browser, phone)
@@ -112,8 +144,7 @@ async function visitorMessages(browser, control, root) {
     const chat = link(visitor, '交流')
     const room = visitor.getByRole('region', { name: '交流', exact: true })
     const panel = dialog(host, '消息')
-    await visitor.goto(desk.origin)
-    await button(visitor, '发送文件').waitFor()
+    const initial = await enterMessageInbox(visitor, desk.origin, () => visitor.goto(desk.origin), false)
     assert.equal(await chat.count(), 0)
     await visitor.goto(`${desk.origin}/chat`)
     await visitor.waitForURL(url => url.pathname === '/files')
@@ -121,8 +152,10 @@ async function visitorMessages(browser, control, root) {
     assert.equal(await room.count(), 0)
 
     await configure(desk, 'open', { visitorChat: true })
-    await visitor.reload()
+    const enabled = await enterMessageInbox(visitor, desk.origin, () => visitor.reload(), true)
+    assert(enabled !== initial)
     await tap(chat)
+    await visitor.waitForURL(`${desk.origin}/chat`)
     await text(room, '还没有消息').waitFor()
     const question = '请确认收到文件。'
     const answer = '文件已收到。'
@@ -148,8 +181,10 @@ async function visitorMessages(browser, control, root) {
     await stopSharing(desk)
     const restarted = await startSharing(desk)
     assert(restarted.settings.visitorChat === true)
-    await visitor.goto(desk.origin)
+    const renewed = await enterMessageInbox(visitor, desk.origin, () => visitor.goto(desk.origin), true)
+    assert(renewed !== enabled)
     await tap(chat)
+    await visitor.waitForURL(`${desk.origin}/chat`)
     await text(room, '还没有消息').waitFor()
     await button(host, '消息').click()
     await text(panel, '还没有消息').waitFor()
@@ -853,7 +888,7 @@ async function run() {
 
 run().catch(async error => {
   if (report.at(-1)?.status !== 'failed') {
-    report.push({ name: 'Fixture setup or teardown', status: 'failed', location: error.stack?.match(/(?:browser|desktop|control|visitor|mobile)\.mjs:\d+:\d+/g) })
+    report.push({ name: 'Fixture setup or teardown', status: 'failed', ...failureInfo(error) })
     await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2)).catch(() => {})
   }
   console.error('Browser regression failed. See the sanitized report and screenshots.')

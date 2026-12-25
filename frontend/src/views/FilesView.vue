@@ -101,7 +101,9 @@ const visibleLocations = computed(() => {
 })
 const inboxOnly = computed(() => !!recipient.value && (selectedDir.value ? !canDownload.value : !locations.value.length))
 const hasParent = computed(() => !!selectedDir.value && (!!currentPath.value || dirs.value.length > 1))
-const visitorInboxRoot = computed(() => authState.user?.authMethod === 'visitor' && inboxOnly.value && !hasParent.value)
+// 访客根页确认能浏览之前，只提供始终可用的入口，不预先显示选中的“共享文件”。
+const actionsOnly = computed(() => authState.user?.authMethod === 'visitor' && !hasParent.value
+  && (loading.value || !!listError.value || inboxOnly.value))
 const displayedCount = computed(() => selectedDir.value ? entries.value.length : locations.value.length)
 const itemCount = computed(() => {
   if (loading.value || listError.value || inboxOnly.value || (selectedDir.value && !canDownload.value)) return
@@ -360,6 +362,11 @@ function appendUniqueByPath(current: FileEntry[], incoming: FileEntry[]) {
   return merged
 }
 
+function focusAfterLoad(target: HTMLElement | null, options?: FocusOptions) {
+  // 用户可能在请求期间已经切到导航，异步结果不应再把焦点拉回列表。
+  if (!document.activeElement?.closest('.workspace-tabs')) target?.focus(options)
+}
+
 async function loadDirs() {
   const requestId = ++dirsRequestId
   const shouldRestoreFocus = Boolean(listError.value)
@@ -375,14 +382,14 @@ async function loadDirs() {
     await restoreLocation()
     if (!selectedDirId.value && shouldRestoreFocus) {
       await nextTick()
-      listSummaryRef.value?.focus()
+      focusAfterLoad(listSummaryRef.value)
     }
   } catch (err) {
     if (requestId !== dirsRequestId || binding !== currentSessionBinding()) return
     loading.value = false
     listError.value = err instanceof ApiError ? err.message : '目录加载失败。'
     await nextTick()
-    listStateRef.value?.focus()
+    focusAfterLoad(listStateRef.value)
   }
 }
 
@@ -503,10 +510,10 @@ async function loadFiles(nextPage = 1, append = false, pageSizeOverride?: number
       else loading.value = false
       await nextTick()
       if (requestId !== filesRequestId) return
-      if (focusTarget === 'summary') listSummaryRef.value?.focus({ preventScroll: true })
-      else if (focusTarget === 'load-more') loadMoreButtonRef.value?.focus()
-      else if (focusTarget === 'list-error') listStateRef.value?.focus()
-      else if (focusTarget === 'append-error') appendErrorRef.value?.focus()
+      if (focusTarget === 'summary') focusAfterLoad(listSummaryRef.value, { preventScroll: true })
+      else if (focusTarget === 'load-more') focusAfterLoad(loadMoreButtonRef.value)
+      else if (focusTarget === 'list-error') focusAfterLoad(listStateRef.value)
+      else if (focusTarget === 'append-error') focusAfterLoad(appendErrorRef.value)
     }
   }
 }
@@ -643,13 +650,7 @@ onBeforeUnmount(() => {
         </template>
       </header>
 
-      <nav v-if="visitorInboxRoot" class="workspace-tabs file-inbox-nav" aria-label="主导航">
-        <RouterLink to="/upload"><AppIcon name="transmit" :size="18" />查看上传</RouterLink>
-        <RouterLink v-if="authState.role === 'user' && authState.user?.visitorChat === true" to="/chat">
-          <AppIcon name="message-circle" :size="18" />交流
-        </RouterLink>
-      </nav>
-      <WorkspaceTabs v-else :count="itemCount" />
+      <WorkspaceTabs :actions-only="actionsOnly" :count="itemCount" />
 
       <div v-if="hasParent" class="file-trail">
         <div class="toolbar-actions">
