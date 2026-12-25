@@ -874,7 +874,7 @@ class QuickTransferTest {
             await { state.canStart && state.host == "127.0.0.1" && !state.autoHost && state.port == 17878 }
             checkNoQrWhileVisible {
                 ui.onNodeWithText("开启共享").assertIsDisplayed().assertIsEnabled()
-                ui.onNodeWithText("仅本机可访问").assertIsDisplayed()
+                ui.onNodeWithText("开启后仅本机可访问").assertIsDisplayed()
                 ui.onNodeWithTag("copy-address").assertDoesNotExist()
             }
         }

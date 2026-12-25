@@ -228,7 +228,7 @@ private fun ConnectionCard(
             !state.ready -> if (state.error == null) "正在准备共享" else "无法读取共享状态"
             state.starting -> "正在开启共享"
             sharing && address == null -> "共享地址暂不可用"
-            local -> "仅本机可访问"
+            local -> if (sharing) "仅本机可访问" else "开启后仅本机可访问"
             address != null -> "同一网络下扫码连接"
             state.networkHint != null -> "局域网不可用"
             else -> "和附近的设备传文件"

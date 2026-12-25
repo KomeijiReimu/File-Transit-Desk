@@ -75,7 +75,7 @@ const hint = computed(() => {
           <p v-if="local" class="hd-tip">{{ hint }}</p>
         </template>
         <template v-else>
-          <h3>{{ local ? '仅本机可访问' : noAddress ? '暂无可用地址' : '和附近的设备传文件' }}</h3>
+          <h3>{{ local ? '开启后仅本机可访问' : noAddress ? '暂无可用地址' : '和附近的设备传文件' }}</h3>
           <p class="hd-tip">{{ hint }}</p>
         </template>
         <div v-if="showNetwork || canManage" class="hd-connection-actions">

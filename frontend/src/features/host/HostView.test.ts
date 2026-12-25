@@ -1582,13 +1582,12 @@ describe('本机控制中心', () => {
       state.interfaces = local ? ['127.0.0.1'] : []
       state.addresses = local ? [loopback] : []
       await openDesk()
-      const heading = local ? '仅本机可访问' : '暂无可用地址'
-      expect(wrapper.get('.hd-access h3').text()).toBe(heading)
+      expect(wrapper.get('.hd-access h3').text()).toBe(local ? '开启后仅本机可访问' : '暂无可用地址')
       await click('设置')
       await click('访问方式')
       await click('取消')
       await click('开启共享')
-      expect(wrapper.get('.hd-access h3').text()).toBe(heading)
+      expect(wrapper.get('.hd-access h3').text()).toBe(local ? '仅本机可访问' : '暂无可用地址')
       expect(wrapper.get('.hd-access').text()).not.toContain('扫码')
       expect(toDataURL).not.toHaveBeenCalled()
       await click('网络设置')
