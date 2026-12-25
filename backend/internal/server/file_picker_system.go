@@ -22,16 +22,18 @@ func (s *Server) filePickerResolve(c *fiber.Ctx) error {
 	if err := c.BodyParser(&in); err != nil {
 		return fiber.ErrBadRequest
 	}
-	in.Path = strings.TrimSpace(in.Path)
 	if len(in.Path) >= 2 && in.Path[0] == '"' && in.Path[len(in.Path)-1] == '"' {
 		in.Path = in.Path[1 : len(in.Path)-1]
 	}
-	if !filepath.IsAbs(in.Path) || strings.ContainsRune(in.Path, 0) {
+	if !fsutil.ValidResourcePathText(in.Path) {
+		return invalidResourcePathTextError()
+	}
+	if !filepath.IsAbs(in.Path) {
 		return fiber.NewError(400, "请输入服务端的绝对目录或文件地址。")
 	}
-	full, err := fsutil.Canonical(in.Path)
+	full, err := canonicalSelectionPath(in.Path, "目录或文件不存在或不可访问。")
 	if err != nil {
-		return friendlyPathError(err, "目录或文件不存在或不可访问。")
+		return err
 	}
 	info, err := os.Stat(full)
 	if err != nil {
@@ -60,9 +62,9 @@ func (s *Server) filePickerResolve(c *fiber.Ctx) error {
 			return err
 		}
 	}
-	rootReal, err := fsutil.Canonical(root.Path)
+	rootReal, err := canonicalSelectionPath(root.Path, "文件选择器根目录不存在或不可访问。")
 	if err != nil {
-		return friendlyPathError(err, "文件选择器根目录不存在或不可访问。")
+		return err
 	}
 	rel, err := filepath.Rel(rootReal, full)
 	if err != nil {

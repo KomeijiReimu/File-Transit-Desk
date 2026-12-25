@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"filetrans-backend/internal/config"
+	"filetrans-backend/internal/fsutil"
 	"filetrans-backend/internal/security"
 	"filetrans-backend/internal/server"
 	"filetrans-backend/internal/store"
@@ -174,11 +175,11 @@ func (c *Controller) Save(in Settings) (err error) {
 		if d.Type != config.ResourceDirectory && d.Type != config.ResourceFile || d.Type == config.ResourceFile && d.AllowUpload {
 			return errors.New("单文件只允许下载，上传请选择目录。")
 		}
-		if !filepath.IsAbs(d.Path) || strings.TrimSpace(d.Path) != d.Path {
+		if !filepath.IsAbs(d.Path) || !fsutil.ValidResourcePathText(d.Path) {
 			return errors.New("请选择本机绝对路径。")
 		}
 		real, err := filepath.EvalSymlinks(d.Path)
-		if err != nil || real != strings.TrimSpace(real) {
+		if err != nil || !fsutil.ValidResourcePathText(real) {
 			return fmt.Errorf("无法打开共享路径：%s", d.Path)
 		}
 		d.Path = real

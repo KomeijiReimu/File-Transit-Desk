@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"filetrans-backend/internal/config"
 	"filetrans-backend/internal/fsutil"
@@ -97,6 +96,9 @@ func (s *Server) filePickerRoots(c *fiber.Ctx) error {
 	}
 	out := make([]filePickerRootDTO, 0, len(roots))
 	for _, root := range roots {
+		if !fsutil.ValidResourcePathText(root.Path) {
+			continue
+		}
 		out = append(out, filePickerRootDTO{ID: root.ID, Name: root.Name, Path: root.Path, AllowSelectFiles: root.AllowSelectFiles, AllowSelectDirs: root.AllowSelectDirs})
 	}
 	return c.JSON(out)
@@ -313,7 +315,7 @@ func normalizePickerOrder(value string) string {
 
 func (s *Server) pickerItem(resolved resolvedPickerPath, entry os.DirEntry) (filePickerItemDTO, bool) {
 	name := entry.Name()
-	if strings.HasPrefix(name, ".upload-") && strings.HasSuffix(name, ".tmp") {
+	if !fsutil.ValidResourcePathText(name) || strings.HasPrefix(name, ".upload-") && strings.HasSuffix(name, ".tmp") {
 		return filePickerItemDTO{}, false
 	}
 	hidden := strings.HasPrefix(name, ".")
@@ -351,6 +353,9 @@ func (s *Server) pickerItem(resolved resolvedPickerPath, entry os.DirEntry) (fil
 		}
 	}
 	if symlink && resolved.root.FollowSymlinks {
+		if target, err := fsutil.Canonical(entryPath); err == nil && !fsutil.ValidResourcePathText(target) {
+			return filePickerItemDTO{}, false
+		}
 		if inside, insideErr := fsutil.IsInside(resolved.rootReal, entryPath); insideErr != nil || !inside {
 			contained = false
 		}
@@ -387,18 +392,18 @@ func (s *Server) resolvePickerPath(rootID, virtualPath string) (resolvedPickerPa
 	if !ok {
 		return resolvedPickerPath{}, fiber.NewError(fiber.StatusNotFound, "文件选择器根目录不存在。")
 	}
-	rootReal, err := fsutil.Canonical(root.Path)
+	rootReal, err := canonicalSelectionPath(root.Path, "文件选择器根目录不存在或不可访问。")
 	if err != nil {
-		return resolvedPickerPath{}, friendlyPathError(err, "文件选择器根目录不存在或不可访问。")
+		return resolvedPickerPath{}, err
 	}
 	rel, err := cleanPickerVirtualPath(virtualPath)
 	if err != nil {
 		return resolvedPickerPath{}, err
 	}
 	target := filepath.Join(rootReal, filepath.FromSlash(rel))
-	canonicalTarget, err := fsutil.Canonical(target)
+	canonicalTarget, err := canonicalSelectionPath(target, "路径不存在或不可访问。")
 	if err != nil {
-		return resolvedPickerPath{}, friendlyPathError(err, "路径不存在或不可访问。")
+		return resolvedPickerPath{}, err
 	}
 	inside, err := fsutil.IsInside(rootReal, canonicalTarget)
 	if err != nil || !inside {
@@ -433,19 +438,19 @@ func (s *Server) filePickerRootsForRuntime() ([]config.FilePickerRoot, error) {
 }
 
 func cleanPickerVirtualPath(input string) (string, error) {
-	input = strings.TrimSpace(input)
+	if !fsutil.ValidResourcePathText(input) {
+		return "", invalidResourcePathTextError()
+	}
 	if input == "" || input == "/" || input == "." {
 		return "", nil
-	}
-	for _, r := range input {
-		if r == 0 || unicode.IsControl(r) {
-			return "", fiber.NewError(fiber.StatusBadRequest, "路径包含非法控制字符。")
-		}
 	}
 	if strings.Contains(input, "\\") || strings.HasPrefix(input, "//") {
 		return "", fiber.NewError(fiber.StatusBadRequest, "文件选择器路径只能使用根内的 / 分隔相对路径。")
 	}
 	for _, part := range strings.Split(strings.Trim(input, "/"), "/") {
+		if !fsutil.ValidResourcePathText(part) {
+			return "", invalidResourcePathTextError()
+		}
 		if part == ".." {
 			return "", fiber.NewError(fiber.StatusBadRequest, "路径不能包含上级目录跳转。")
 		}
@@ -499,7 +504,7 @@ func (s *Server) pickerNameDenied(root config.FilePickerRoot, name string, hidde
 }
 
 func pickerParentPath(value string) string {
-	cleaned := path.Clean("/" + strings.TrimSpace(value))
+	cleaned := path.Clean("/" + value)
 	if cleaned == "/" || cleaned == "." {
 		return ""
 	}

@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"filetrans-backend/internal/fsutil"
 )
@@ -18,7 +17,7 @@ import (
 // attaching it to a quick profile is an independent, authenticated save.
 func (c *control) importFile(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
-	if !utf8.ValidString(name) || !filepath.IsLocal(name) || fsutil.SafeName(name) != name || strings.ContainsAny(name, `:\/`) || r.ContentLength < 0 {
+	if !fsutil.ValidResourcePathText(name) || !filepath.IsLocal(name) || fsutil.SafeName(name) != name || strings.ContainsAny(name, `:\/`) || r.ContentLength < 0 {
 		reject(w, 400, "无法导入这个文件，请改用文件选择器。")
 		return
 	}

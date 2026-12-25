@@ -38,12 +38,38 @@ func sameResourceAuthorization(left, right config.Dir) bool {
 	return left.ID == right.ID && left.Type == right.Type && left.Path == right.Path && left.AllowDownload == right.AllowDownload && left.AllowUpload == right.AllowUpload
 }
 
+func invalidResourcePathTextError() error {
+	return newCodedAPIError(fiber.StatusBadRequest, "resource_path_invalid", "路径首尾不能有空白，也不能包含控制字符或无法识别的字符。")
+}
+
+// 清理末尾的分隔符或点后，路径末尾可能再次出现空白。
+func validSelectionPathText(value string) bool {
+	return fsutil.ValidResourcePathText(value) && fsutil.ValidResourcePathText(filepath.Clean(value))
+}
+
+func canonicalSelectionPath(value, missingMessage string) (string, error) {
+	if !validSelectionPathText(value) {
+		return "", invalidResourcePathTextError()
+	}
+	canonical, err := fsutil.Canonical(value)
+	if err != nil {
+		return "", friendlyPathError(err, missingMessage)
+	}
+	if !fsutil.ValidResourcePathText(canonical) {
+		return "", invalidResourcePathTextError()
+	}
+	return canonical, nil
+}
+
 func resourceFromRequest(in resourceRequest) (config.Dir, error) {
+	if !validSelectionPathText(in.Path) {
+		return config.Dir{}, invalidResourcePathTextError()
+	}
 	resource := config.Dir{
 		ID:            strings.TrimSpace(in.ID),
 		Name:          strings.TrimSpace(in.Name),
 		Type:          strings.ToLower(strings.TrimSpace(in.Type)),
-		Path:          strings.TrimSpace(in.Path),
+		Path:          in.Path,
 		AllowDownload: in.AllowDownload,
 		AllowUpload:   in.AllowUpload,
 	}

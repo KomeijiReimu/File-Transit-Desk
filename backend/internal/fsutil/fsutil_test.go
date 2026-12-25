@@ -208,6 +208,19 @@ func TestListDoesNotCreateMissingBase(t *testing.T) {
 	}
 }
 
+func TestValidResourcePathText(t *testing.T) {
+	for _, path := range []string{"", "/", "/报告 2 📄", `D:\My files\report.txt`, "/x/"} {
+		if !ValidResourcePathText(path) {
+			t.Errorf("rejected %q", path)
+		}
+	}
+	for _, path := range []string{" /a", "/a ", "/a\u00a0", "\ufeff/a", "/a\ufeff", "/a\x00b", "/a\rb", "/a\nb", "/a\u0085b", "/a\u2028b", "/a\u2029b", "/a\xffb", "/a\ufffdb"} {
+		if ValidResourcePathText(path) {
+			t.Errorf("accepted %q", path)
+		}
+	}
+}
+
 func TestSafeNameTrimsWindowsEquivalentSuffixes(t *testing.T) {
 	// 扩展名策略使用 SafeName 后的结果，尾随空格和点必须先被规范化，避免 bad.exe 这类名称绕过黑名单。
 	cases := map[string]string{

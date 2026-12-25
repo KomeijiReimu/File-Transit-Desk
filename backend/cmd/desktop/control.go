@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"filetrans-backend/internal/config"
+	"filetrans-backend/internal/fsutil"
 	"filetrans-backend/internal/host"
 	"filetrans-backend/internal/security"
 	"filetrans-backend/web"
@@ -235,6 +236,12 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 		var selected string
 		selected, err = pickNative(ctx, input.Type)
 		if err == nil {
+			// JSON would replace invalid bytes and an HTML input would drop
+			// newlines. Never offer that altered path for confirmation.
+			if !fsutil.ValidResourcePathText(selected) {
+				reject(w, 400, "无法使用这个路径，请重命名后再选择。")
+				return
+			}
 			respond(w, 200, map[string]string{"path": selected})
 			return
 		}

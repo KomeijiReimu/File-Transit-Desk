@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"filetrans-backend/internal/fsutil"
 	"filetrans-backend/internal/host"
 	"filetrans-backend/internal/instance"
 	"filetrans-backend/web"
@@ -46,6 +47,9 @@ func run() error {
 	}
 	if flag.NArg() != 0 || *initOnly && *serve || *send != "" && (*initOnly || *serve || *noOpen || !filepath.IsAbs(*send)) {
 		return errors.New("参数无效，请使用 -help 查看可用选项。")
+	}
+	if !fsutil.ValidResourcePathText(*send) {
+		return errors.New("无法使用这个路径，请重命名后再分享。")
 	}
 	if !web.Available() {
 		return errors.New("未内嵌网页资源，请使用发行包或按构建说明启用 embedweb。")
@@ -183,7 +187,7 @@ func watchReopen(ctx context.Context, dir string, desk *control, open func()) {
 			if err != nil || os.Remove(path) != nil {
 				continue
 			}
-			if file := string(data); filepath.IsAbs(file) {
+			if file := string(data); filepath.IsAbs(file) && fsutil.ValidResourcePathText(file) {
 				desk.mu.Lock()
 				desk.pendingFile = file
 				desk.mu.Unlock()

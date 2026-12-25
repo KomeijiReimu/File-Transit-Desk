@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"filetrans-backend/internal/config"
+	"filetrans-backend/internal/fsutil"
 	"filetrans-backend/internal/server"
 	"filetrans-backend/internal/store"
 )
@@ -57,7 +58,7 @@ type instance struct {
 }
 
 func New(dataDir string) (*Controller, error) {
-	if strings.TrimSpace(dataDir) == "" || strings.Contains(dataDir, "?") {
+	if dataDir == "" || !fsutil.ValidResourcePathText(dataDir) || strings.Contains(dataDir, "?") {
 		return nil, errors.New("请选择有效的应用数据目录。")
 	}
 	root, err := filepath.Abs(dataDir)
@@ -70,6 +71,9 @@ func New(dataDir string) (*Controller, error) {
 	root, err = filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil, err
+	}
+	if !fsutil.ValidResourcePathText(root) {
+		return nil, errors.New("请选择有效的应用数据目录。")
 	}
 	c := &Controller{private: filepath.Join(root, "private")}
 	for _, dir := range []string{c.private, c.inbox(quick), c.inbox(service)} {

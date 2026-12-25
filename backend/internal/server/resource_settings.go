@@ -154,13 +154,20 @@ func (s *Server) safeConfig(c *fiber.Ctx) error {
 	return c.JSON(out)
 }
 
+func (s *Server) resolveResourceRequest(in resourceRequest) (config.Dir, error) {
+	if !fsutil.ValidResourcePathText(in.Path) {
+		return config.Dir{}, invalidResourcePathTextError()
+	}
+	in.Path = s.cfg().ResolvePath(in.Path)
+	return resourceFromRequest(in)
+}
+
 func (s *Server) createResource(c *fiber.Ctx) error {
 	var in resourceRequest
 	if err := c.BodyParser(&in); err != nil {
 		return fiber.ErrBadRequest
 	}
-	in.Path = s.cfg().ResolvePath(strings.TrimSpace(in.Path))
-	resource, err := resourceFromRequest(in)
+	resource, err := s.resolveResourceRequest(in)
 	if err != nil {
 		return err
 	}
@@ -179,9 +186,9 @@ func (s *Server) createResource(c *fiber.Ctx) error {
 		if err := s.validateResourceSelection(s.cfg(), resource); err != nil {
 			return nil, err
 		}
-		canonicalPath, err := fsutil.Canonical(resource.Path)
+		canonicalPath, err := canonicalSelectionPath(resource.Path, "路径不存在，请先确认服务端路径。")
 		if err != nil {
-			return nil, friendlyPathError(err, "路径不存在，请先确认服务端路径。")
+			return nil, err
 		}
 		resource.Path = canonicalPath
 		return append(resources, resource), nil
@@ -198,8 +205,7 @@ func (s *Server) updateResource(c *fiber.Ctx) error {
 		return fiber.ErrBadRequest
 	}
 	in.ID = c.Params("id")
-	in.Path = s.cfg().ResolvePath(strings.TrimSpace(in.Path))
-	resource, err := resourceFromRequest(in)
+	resource, err := s.resolveResourceRequest(in)
 	if err != nil {
 		return err
 	}
@@ -221,11 +227,11 @@ func (s *Server) updateResource(c *fiber.Ctx) error {
 					if err := validateResourcePathWithHook(resource, s.beforeResourceFileOpen); err != nil {
 						return nil, err
 					}
+					canonicalPath, err := canonicalSelectionPath(resource.Path, "路径不存在，请先确认服务端路径。")
+					if err != nil {
+						return nil, err
+					}
 					if resource.Path != existing.Path {
-						canonicalPath, err := fsutil.Canonical(resource.Path)
-						if err != nil {
-							return nil, friendlyPathError(err, "路径不存在，请先确认服务端路径。")
-						}
 						resource.Path = canonicalPath
 					}
 				}

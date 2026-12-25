@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrUnsafePath 表示用户输入试图越过配置目录边界，例如绝对路径、NUL 或 ..。
@@ -49,6 +51,22 @@ type ListResult struct {
 	Total          *int64
 	ScannedEntries int
 	ScanLimit      int
+}
+
+// ValidResourcePathText checks round-trip safety, not existence or access.
+// Reject replacement characters too: JSON maps malformed input to U+FFFD,
+// which could otherwise select a different, existing file. Empty paths retain
+// their caller-specific meaning (e.g. a cancelled picker or the virtual root).
+func ValidResourcePathText(value string) bool {
+	if strings.TrimSpace(value) != value || strings.HasPrefix(value, "\uFEFF") || strings.HasSuffix(value, "\uFEFF") {
+		return false
+	}
+	for _, r := range value {
+		if r == unicode.ReplacementChar || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
 }
 
 func SafeName(name string) string {
@@ -304,6 +322,11 @@ func ListDirectory(base, rel string, options ListOptions) (ListResult, error) {
 	out := make([]listed, 0, len(entries))
 	for _, de := range entries {
 		name := de.Name()
+		// JSON would replace invalid bytes, and CleanRel interprets a literal
+		// backslash as a separator. Neither name can be addressed faithfully.
+		if !utf8.ValidString(name) || strings.ContainsRune(name, '\\') {
+			continue
+		}
 		if strings.HasPrefix(name, ".upload-") && strings.HasSuffix(name, ".tmp") {
 			// 上传临时文件不属于已提交文件，避免长上传期间被列表或下载入口提前暴露。
 			continue
