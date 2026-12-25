@@ -62,7 +62,7 @@ class TransferService : Service() {
             var previous = ""
             while (isActive) {
                 val state = desk.state.value
-                if (!state.ready || (!state.running && !state.draining)) break
+                if (state.serviceId != id || !state.ready || (!state.running && !state.draining)) break
                 val status = if (state.stopping) "正在停止…" else "${state.addresses.firstOrNull().orEmpty()} · ${state.active} 项传输中"
                 if (previous != status) {
                     runCatching { notifications.notify(NOTIFICATION, notification(status)) }
@@ -71,7 +71,7 @@ class TransferService : Service() {
                 // Tear down immediately after a manual stop instead of leaving
                 // the old notification and service alive until the next tick.
                 withTimeoutOrNull(1500) { desk.state.first { !it.running && !it.draining } }
-                desk.poll()
+                desk.poll(id)
             }
             shutdown()
         }

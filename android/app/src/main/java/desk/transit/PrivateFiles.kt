@@ -8,6 +8,17 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.UUID
+import java.util.concurrent.CancellationException
+
+// Files.walk can fail both when opening the stream and during lazy iteration.
+// A failed listing is not an empty inbox or a failed host observation.
+internal fun scanInbox(scan: () -> List<String>): List<String>? = try {
+    scan()
+} catch (e: CancellationException) {
+    throw e
+} catch (_: Exception) {
+    null
+}
 
 internal class PrivateFiles(context: Context, private val root: File) {
     private val resolver = context.contentResolver
@@ -15,7 +26,7 @@ internal class PrivateFiles(context: Context, private val root: File) {
     private val outbox get() = File(root, "outbox").toPath()
 
     fun listInbox(): List<String> {
-        if (!Files.isDirectory(inbox, NOFOLLOW_LINKS)) return emptyList()
+        check(Files.isDirectory(inbox, NOFOLLOW_LINKS))
         return Files.walk(inbox, 64).use { entries ->
             entries.iterator().asSequence()
                 .filter { Files.isRegularFile(it, NOFOLLOW_LINKS) }

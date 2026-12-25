@@ -54,6 +54,9 @@ data class DeskState(
     val stopping get() = draining || (serviceId != null && !starting && !running)
     val canStart get() = ready && !busy && !running && !stopping && serviceId == null
     val canCancelUploads get() = ready && !busy && serviceId != null && (running || draining)
+
+    internal fun releaseIfStopped(owner: String): DeskState =
+        if (serviceId == owner && ready && !running && !draining) copy(serviceId = null, starting = false) else this
 }
 
 interface DeskActions {
@@ -145,14 +148,14 @@ class Desk(private val app: Application) {
         val issue = if (root.getBoolean("running")) networkIssue(host, available) else null
         if (issue != null) client.stop() // Serialized with Start and Stop by operations.
         val running = root.getBoolean("running") && issue == null
-        val stopping = root.optBoolean("stopping") || issue != null
+        val stopping = root.getBoolean("stopping") || issue != null
         val entries = root.getJSONArray("transfers")
         val transfers = List(entries.length()) { index ->
             val item = entries.getJSONObject(index)
             Transfer(item.getString("id"), item.getString("fileName"), item.getString("direction"),
                 item.getLong("bytes"), item.getLong("total"), item.getBoolean("cancellable"))
         }
-        val incoming = storage.listInbox()
+        val incoming = scanInbox { storage.listInbox() }
         current.update {
             it.copy(
                 ready = true, running = running, draining = stopping, active = root.optInt("active"),
@@ -161,24 +164,37 @@ class Desk(private val app: Application) {
                 transfers = transfers,
                 host = host, port = settings.getInt("port"),
                 interfaces = available, addresses = if (running) root.optJSONArray("addresses").strings() else emptyList(),
-                incoming = incoming, files = files,
-                error = root.optString("error").takeUnless { text -> text.isBlank() || text == "null" },
+                incoming = incoming ?: it.incoming, files = files,
+                error = root.optString("error").takeUnless { text -> text.isBlank() || text == "null" }
+                    ?: if (incoming == null) "暂时无法读取收件箱，请刷新重试。" else null,
                 link = it.link?.takeIf { running && !stopping },
             )
         }
     }
 
-    suspend fun poll() = withContext(Dispatchers.IO) {
+    // Under operations: only a fresh, successful host read can release ownership.
+    private fun observe(releaseOwner: String? = null) {
+        try {
+            snapshot()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            current.update { it.copy(ready = false, error = "暂时无法读取服务状态。", link = null) }
+            return
+        }
+        if (releaseOwner != null) current.update { it.releaseIfStopped(releaseOwner) }
+    }
+
+    suspend fun poll(owner: String? = null) = withContext(Dispatchers.IO) {
         operations.withLock {
-            runCatching { snapshot() }.onFailure { e ->
-                current.update { it.copy(ready = false, error = e.message ?: "无法读取服务状态。") }
-            }
+            if (owner != null && current.value.serviceId != owner) return@withLock
+            observe()
         }
     }
 
     fun refresh() { scope.launch { poll() } }
 
-    private suspend fun change(owner: String? = null, action: () -> Unit) = withContext(Dispatchers.IO) {
+    private suspend fun change(owner: String? = null, release: Boolean = false, action: () -> Unit) = withContext(Dispatchers.IO) {
         operations.withLock {
             if (owner != null && current.value.serviceId != owner) return@withLock
             current.update { it.copy(changing = true) }
@@ -188,11 +204,10 @@ class Desk(private val app: Application) {
                 message(e.message ?: "操作失败，请重试。")
             } finally {
                 try {
-                    snapshot()
-                } catch (e: Exception) {
-                    current.update { it.copy(ready = false, error = e.message ?: "无法读取服务状态。") }
+                    observe(if (release) owner else null)
+                } finally {
+                    current.update { it.copy(changing = false) }
                 }
-                current.update { it.copy(changing = false) }
             }
         }
     }
@@ -206,18 +221,22 @@ class Desk(private val app: Application) {
     // Capture ownership before dispatch. A delayed command must not stop the next host.
     fun stop(owner: String?, release: Boolean = false) = scope.launch {
         if (owner == null) return@launch
-        change(owner) {
+        change(owner, release) {
             dismissLink()
             client.stop()
         }
-        // Keep the owner for cancellation even if Android destroys the service
-        // before the last admitted upload has finished draining.
-        while (current.value.draining && current.value.ready) {
-            delay(500)
-            poll()
-        }
-        if (release) current.update {
-            if (it.serviceId == owner) it.copy(serviceId = null, starting = false) else it
+        // While alive, TransferService polls the host. After destruction this
+        // job keeps draining uploads cancellable, even across failed reads.
+        if (!release) return@launch
+        var retryMs = 500L
+        while (current.value.serviceId == owner) {
+            delay(retryMs)
+            operations.withLock {
+                if (current.value.serviceId != owner) return@launch
+                if (current.value.ready && current.value.running) runCatching { client.stop() }
+                observe(owner)
+                retryMs = if (current.value.ready && current.value.draining) 500L else minOf(8000L, retryMs * 2)
+            }
         }
     }
 

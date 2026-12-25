@@ -355,9 +355,26 @@ class QuickTransferTest {
         }
     }
 
+    private fun checkRecoveryGuards() {
+        val failed = DeskState(serviceId = "old", ready = false).releaseIfStopped("old")
+        check(failed.serviceId == "old" && !failed.canStart)
+        val running = failed.copy(ready = true, running = true).releaseIfStopped("old")
+        check(running.serviceId == "old")
+        val draining = running.copy(running = false, draining = true).releaseIfStopped("old")
+        check(draining.serviceId == "old" && draining.canCancelUploads && !draining.canStart)
+        val stopped = draining.copy(draining = false).releaseIfStopped("old")
+        check(stopped.serviceId == null && stopped.canStart)
+        val next = stopped.copy(serviceId = "next", starting = true)
+        check(next.releaseIfStopped("old") == next)
+        check(scanInbox { throw java.io.IOException() } == null)
+        check(scanInbox { throw java.io.UncheckedIOException(java.io.IOException()) } == null)
+        check(scanInbox { emptyList() } == emptyList<String>())
+    }
+
     @Test fun quickTransfer() {
         report.writeText("")
         step(Phase.READY) {
+            checkRecoveryGuards()
             await { state.ready && !state.busy }
             check(!state.running && state.host == "127.0.0.1" && state.files.isEmpty())
             check(app.checkSelfPermission(Manifest.permission.INTERNET) == PERMISSION_GRANTED)
