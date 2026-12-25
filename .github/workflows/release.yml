@@ -14,6 +14,11 @@ concurrency:
 jobs:
   packages:
     if: github.ref_protected && github.event.deleted == false
+    # Bound the reusable workflow's maximum permissions; only its candidate-only
+    # historical-upgrade job requests Actions read access, never signing jobs.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/packages.yml
 
   android:
