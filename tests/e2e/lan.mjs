@@ -17,6 +17,8 @@ const server = '192.168.97.1'
 const file = (name, text) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(text) })
 const incoming = file('from-phone.txt', 'Phone → desktop\n虚拟局域网收件\n')
 const outgoing = file('from-desk.txt', 'Desktop → phone\n虚拟局域网下载\n')
+const question = '已收到电脑发来的文件。手机的文件收到了吗？'
+const answer = '收到了。'
 let stage = 'environment'
 
 async function checkEnvironment() {
@@ -177,13 +179,38 @@ async function desk(page) {
     await resource(page, outgoing.name).waitFor()
     await publish('imported')
 
-    stage = 'stop'
+    stage = 'enable-chat'
     assert(await receive('downloaded') === 'ok')
+    assert.deepEqual(commands, ['exchange', 'storage', 'start', 'import', 'save'].map(name => `/control/api/${name}`))
+    await button(page, '设置').click()
+    const settings = dialog(page, '设置')
+    await button(settings, '访问方式').click()
+    const optIn = settings.getByRole('switch', { name: '允许访客发送消息', exact: true })
+    assert(!await optIn.isChecked())
+    await optIn.check()
+    const chatting = await change(page, api, 'save', button(settings, '保存设置'), state => state.running && state.settings.visitorChat)
+    assert(chatting.settings.access === 'open' && chatting.managementId !== live.managementId)
+    assert.deepEqual(advertised(chatting), [address])
+    await settings.waitFor({ state: 'hidden' })
+    await publish('chat-enabled')
+
+    stage = 'reply'
+    assert(await receive('asked') === 'ok')
+    await button(page, '消息').click()
+    const messages = dialog(page, '消息')
+    await messages.getByText(question, { exact: true }).waitFor()
+    await messages.getByRole('textbox', { name: '消息内容' }).fill(answer)
+    await button(messages, '发送').click()
+    await messages.getByText(answer, { exact: true }).waitFor()
+    await button(messages, '关闭').click()
+    assert(await receive('answered') === 'ok')
+
+    stage = 'stop'
     const stopped = await change(page, api, 'stop', button(page, '停止共享'), state => !state.running)
     await button(page, '开启共享').waitFor()
     await qr.waitFor({ state: 'hidden' })
     assert.deepEqual(advertised(stopped), [])
-    assert.deepEqual(commands, ['exchange', 'storage', 'start', 'import', 'save', 'stop'].map(name => `/control/api/${name}`))
+    assert.deepEqual(commands, ['exchange', 'storage', 'start', 'import', 'save', 'save', 'message', 'stop'].map(name => `/control/api/${name}`))
     await publish('stopped')
     assert(await receive('verified') === 'ok')
   } finally {
@@ -209,6 +236,8 @@ async function visitor(page) {
   assert(new URL(page.url()).pathname === '/files')
   assert.equal(await page.locator('input[type=password], [autocomplete=username]').count(), 0)
   await page.getByRole('heading', { name: '收件箱', exact: true }).waitFor()
+  const chat = page.getByRole('link', { name: '交流', exact: true })
+  assert(!identity.visitorChat && !await chat.count())
   stage = 'upload'
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), tap(send)])
   await chooser.setFiles(incoming)
@@ -240,6 +269,31 @@ async function visitor(page) {
   assert.equal(visits, 1)
   await page.goto('about:blank')
   await publish('downloaded')
+
+  // Enabling messages restarts the visitor service. The file round trip above
+  // must use one visit; only the new policy below should require a fresh one.
+  stage = 'chat'
+  assert(await receive('chat-enabled') === 'ok')
+  const [renewed] = await Promise.all([page.waitForResponse(`${address}/api/auth/visit`), page.goto(address)])
+  const member = await renewed.json()
+  assert(renewed.ok() && member.authMethod === 'visitor' && member.visitorChat === true && member.sessionBinding)
+  assert(member.sessionBinding !== identity.sessionBinding && visits === 2)
+  await open.waitFor()
+  await tap(chat)
+  await page.waitForURL(`${address}/chat`)
+  const room = page.getByRole('region', { name: '交流', exact: true })
+  await room.getByText('还没有消息', { exact: true }).waitFor()
+  await room.getByRole('textbox', { name: '消息内容' }).fill(question)
+  await tap(button(room, '发送消息'))
+  await room.getByText(question, { exact: true }).waitFor()
+  await publish('asked')
+  await room.getByText(answer, { exact: true }).waitFor()
+  assert(!/192\.168\.97\.[12]/.test(await room.textContent()))
+  await tap(page.getByRole('link', { name: '首页', exact: true }))
+  await open.waitFor()
+  assert.equal(visits, 2)
+  await page.goto('about:blank')
+  await publish('answered')
   stage = 'verify-stop'
   assert(await receive('stopped') === 'ok')
   await assert.rejects(page.request.get(address, { timeout: 3000, maxRedirects: 0 }), /ECONNREFUSED/)
@@ -264,7 +318,7 @@ async function run() {
   } finally {
     await browser.close()
   }
-  console.log(role === 'desk' ? 'desk: storage=1 start=1 inbox=1 import=1 stop=1' : 'visitor: visit=1 upload=1 download=1 stop-verified=1')
+  console.log(role === 'desk' ? 'desk: storage=1 start=1 inbox=1 import=1 reply=1 stop=1' : 'visitor: file-visits=1 upload=1 download=1 chat-rejoin=1 reply-received=1 stop-verified=1')
 }
 
 run().catch(async error => {
