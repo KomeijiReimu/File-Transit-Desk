@@ -194,7 +194,16 @@ MEASURE = r'''async button => {
         const text = walker.currentNode;
         if (/[\\/]|(?:\d+\.){3}\d+|[\w-]{20,}|key=|bearer /i.test(text.data)) hide(text.parentElement);
     }
-    return {width: innerWidth, height: innerHeight, dpr: devicePixelRatio, boxes,
+    // Compare CSS pixels with the usable viewport (excluding scrollbars), before any trial scroll.
+    const rect = button?.getBoundingClientRect();
+    const firstScreen = {
+        viewportCss: [root.clientWidth, root.clientHeight], scrollCss: [scrollX, scrollY],
+        buttonCss: rect ? {left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom} : null,
+        fullyVisible: !!rect && button.isConnected && button.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
+            scrollX === 0 && scrollY === 0 && rect.width > 0 && rect.height > 0 &&
+            rect.left >= 0 && rect.top >= 0 && rect.right <= root.clientWidth && rect.bottom <= root.clientHeight
+    };
+    return {width: innerWidth, height: innerHeight, dpr: devicePixelRatio, boxes, firstScreen,
             theme: ['light', 'dark'].includes(root.dataset.theme) ? root.dataset.theme : null,
             ringVisible: !!ring?.checkVisibility() && !ring.parentElement.classList.contains('fallback'),
             overflow: root.scrollWidth - root.clientWidth,
@@ -209,20 +218,31 @@ def start_button(page):
     return sharing.get_by_role('button', name='开启共享', exact=True)
 
 
+BUTTON_HIT = '''button => {
+    if (!button.isConnected || document.visibilityState !== 'visible' ||
+        !button.checkVisibility({opacityProperty: true, visibilityProperty: true}) ||
+        button.matches(':disabled, [aria-disabled="true"]') ||
+        document.querySelector('dialog[open], [role=alert], [data-testid=host-address]')) return false;
+    const r = button.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return r.width > 0 && r.height > 0 && button.contains(hit);
+}'''
+
+
 def probe_start_button(button):
-    # Playwright checks enabled, stable and receiving pointer events without dispatching
-    # a click. Also confirm the actual button center hits this control or its icon.
+    # Trial checks stability and pointer actionability without dispatching a click.
     button.click(trial=True, timeout=5000)
-    require(button.evaluate('''button => {
-        const r = button.getBoundingClientRect();
-        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        return document.visibilityState === 'visible' && button.contains(hit) &&
-               !button.matches(':disabled, [aria-disabled="true"]') &&
-               !document.querySelector('dialog[open], [role=alert], [data-testid=host-address]');
-    }''', timeout=5000), 'Start sharing button is not actionable in the visible WebView2.')
+    require(button.evaluate(BUTTON_HIT, timeout=5000), 'Start sharing button is not actionable in the visible WebView2.')
 
 
-def capture(page, session, output, label, expected=None):
+def record(output, evidence, label, dimensions):
+    dimensions['scaleSource'] = ('WebView2 emulated DPR and viewport' if label.startswith('emulated-')
+                                 else 'Windows native window DPI')
+    evidence['webview2'][label] = dimensions
+    (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+
+
+def capture(page, session, output, evidence, label, expected=None):
     from PIL import Image, ImageDraw, ImageStat
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
@@ -235,7 +255,7 @@ def capture(page, session, output, label, expected=None):
         button = None
     require(re.fullmatch(r'http://127\.0\.0\.1:\d+/control(?:\?reopen=\d+)?', page.url),
             'Refusing capture of an unexpected document or launch fragment.')
-    page.evaluate('window.scrollTo(0, 0)')
+    page.evaluate("window.scrollTo({left: 0, top: 0, behavior: 'instant'})")
     metrics = button.evaluate(MEASURE) if button else page.evaluate(MEASURE, None)
     w, h, dpr = metrics['width'], metrics['height'], metrics['dpr']
     data = session.send('Page.captureScreenshot', {'format': 'png', 'fromSurface': True})
@@ -247,12 +267,16 @@ def capture(page, session, output, label, expected=None):
         draw.rectangle((left*dpr-3, top*dpr-3, right*dpr+3, bottom*dpr+3), fill='#737373')
     # Persist only redacted images, including on subsequent layout or hit-test failures.
     image.save(output / f'{label}.png')
+    metrics['pixels'] = image.size
+    ready = metrics.pop('ready')
+    record(output, evidence, label, metrics)
+    require(metrics['firstScreen']['fullyVisible'], f'{label}: start button not fully visible on the first screen.')
     require(contrast > 8, 'Blank WebView2 surface.')
     if label.startswith('theme-'):
         require(metrics['ringVisible'] and label == 'theme-' + str(metrics['theme']),
                 'Theme or decorative canvas missing at capture time.')
         metrics['meanLuma'] = round(ImageStat.Stat(image.convert('L')).mean[0], 2)
-    require(metrics.pop('ready') and metrics['overflow'] <= 1, 'Control not ready or horizontal overflow.')
+    require(ready and metrics['overflow'] <= 1, 'Control not ready or horizontal overflow.')
     if expected:
         require((w, h, dpr) == expected, 'WebView2 did not apply the requested scale and viewport.')
     require(page.get_by_test_id('host-import').count() == 1, 'Missing file import control.')
@@ -263,7 +287,7 @@ def capture(page, session, output, label, expected=None):
     require(page.get_by_role('group', name='外观', exact=True).is_visible(), 'Missing appearance controls.')
     probe_start_button(button)
     page.evaluate('window.scrollTo(0, 0)')
-    return {**metrics, 'pixels': image.size}
+    return metrics
 
 
 def select_theme(page, name, preference):
@@ -278,7 +302,7 @@ def select_theme(page, name, preference):
     page.locator(f'html[data-theme="{actual}"]').wait_for(state='attached', timeout=5000)
 
 
-def connect_renderer(proc, profile, playwright, origin):
+def connect_renderer(proc, profile, playwright, origin, evidence):
     endpoint = wait_for(proc, lambda: webview_endpoint(proc, profile), 'owned WebView2 endpoint', 45)
     browser = playwright.chromium.connect_over_cdp(endpoint, timeout=15000)
     url = re.compile(re.escape(origin) + r'/control(?:\?reopen=\d+)?$')
@@ -303,7 +327,7 @@ def connect_renderer(proc, profile, playwright, origin):
                 'mobile': False, 'width': width, 'height': height, 'deviceScaleFactor': ratio,
             })
         try:
-            return capture(page, session, output, label, expected)
+            return capture(page, session, output, evidence, label, expected)
         finally:
             if expected:
                 session.send('Emulation.clearDeviceMetricsOverride')
@@ -326,7 +350,7 @@ def check_no_auth_setup(page):
             'Unexpected account or password setup.')
 
 
-def exercise_first_run(exe, root, output, playwright):
+def exercise_first_run(exe, root, output, playwright, evidence):
     # Never let discovery use the staged binary's directory or the runner's real profile.
     install, roaming, local, scratch = (root / name for name in ('install', 'roaming', 'local', 'temp'))
     for folder in (install, roaming, local, scratch):
@@ -353,7 +377,7 @@ def exercise_first_run(exe, root, output, playwright):
                 profile = profiles[0]
             else:
                 profile = data / 'private' / 'WebView2'
-            page, render = connect_renderer(proc, profile, playwright, origin)
+            page, render = connect_renderer(proc, profile, playwright, origin, evidence)
             if first:
                 dialog = page.get_by_role('dialog', name='选择数据位置', exact=True)
                 dialog.wait_for(state='visible', timeout=15000)
@@ -398,18 +422,12 @@ def exercise(proc, launch, profile, output, playwright):
 
     wait_for(proc, lambda: state('visible'), 'visible native control')
     origin = control_origin(proc)
-    render = None
-    if playwright:
-        page, render = connect_renderer(proc, profile, playwright, origin)
     dpi = user.GetDpiForWindow(main)
     require(dpi, 'Missing native window DPI.')
     evidence = {'windowDpi': dpi, 'windowDpiSource': 'Windows GetDpiForWindow', 'webview2': {}}
-
-    def record(label, dimensions):
-        dimensions['scaleSource'] = ('WebView2 emulated DPR and viewport' if label.startswith('emulated-')
-                                     else 'Windows native window DPI')
-        evidence['webview2'][label] = dimensions
-        (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+    render = None
+    if playwright:
+        page, render = connect_renderer(proc, profile, playwright, origin, evidence)
 
     def check(label):
         print(f'Checking native HWNDs: {label}', flush=True)
@@ -431,7 +449,7 @@ def exercise(proc, launch, profile, output, playwright):
                     'WebView2 does not fill the native client area.')
         require(user.GetWindowRect(main, C.byref(rect)), 'Missing native outer frame.')
         dimensions['framePixels'] = [rect.right - rect.left, rect.bottom - rect.top]
-        record(label, dimensions)
+        record(output, evidence, label, dimensions)
 
     check('launch')
     original = evidence['webview2']['launch']['framePixels']
@@ -453,14 +471,17 @@ def exercise(proc, launch, profile, output, playwright):
     for _ in range(20):
         post(proc, tray, *TRAY_CLICK)
     check('tray-burst')
-    # Both timings start at the same tray click. Check the HWND first; the test build
+    # All timings start at the same tray click. Check the HWND first; the test build
     # also probes the real page before any screenshot, listener enumeration or disk I/O.
     def restored():
         require(owned(proc, main), 'Control HWND lost during warm restore.')
         return user.IsWindowVisible(main) and not user.IsIconic(main)
 
-    samples, actionable = [], []
+    samples, dom_hits, actionable = [], [], []
     button = start_button(page) if render else None
+    # Resolve once before the timed cycles. ElementHandle.evaluate does not auto-scroll,
+    # re-resolve a locator, wait for stability or synthesize input.
+    handle = button.element_handle(timeout=5000) if render else None
     target = 300
     for index in range(5):
         time.sleep(1.2)
@@ -473,8 +494,16 @@ def exercise(proc, launch, profile, output, playwright):
                 'Restored control HWND is unresponsive or no longer visible.')
         hwnd_ready = time.perf_counter_ns()
         if render:
+            wait_for(proc, lambda: handle.evaluate(BUTTON_HIT), 'visible DOM button center hit',
+                     timeout=5, interval=0.005)
+            dom_ready = time.perf_counter_ns()
             probe_start_button(button)
             actionable.append(round((time.perf_counter_ns() - started) / 1_000_000, 3))
+            dom_hits.append(round((dom_ready - started) / 1_000_000, 3))
+            evidence['warmDomHit'] = {
+                'measurement': 'Tray click to first observed visible enabled DOM center hit after HWND ready; includes polling and driver round trips, not trial or first paint',
+                'samplesMs': dom_hits, 'p50Ms': median(dom_hits), 'maxMs': max(dom_hits),
+            }
             evidence['warmActionable'] = {
                 'measurement': 'Tray click to WebView2 start button trial and center hit test, including probe overhead; no click or screenshot',
                 'samplesMs': actionable, 'p50Ms': median(actionable), 'maxMs': max(actionable),
@@ -488,6 +517,8 @@ def exercise(proc, launch, profile, output, playwright):
         check(f'tray-reopen-{index+1}')
     print('Warm HWND only:', json.dumps(evidence['warmRestore']), flush=True)
     if render:
+        handle.dispose()
+        print('Warm WebView2 DOM hit:', json.dumps(evidence['warmDomHit']), flush=True)
         print('Warm WebView2 actionability:', json.dumps(evidence['warmActionable']), flush=True)
     if max(samples) > target:
         print(f'::warning::Warm HWND restore exceeded the {target} ms target; see all samples in scales.json.')
@@ -529,12 +560,13 @@ def exercise(proc, launch, profile, output, playwright):
             ratio = (scale or 100) / 100
             width, height = (round(1280/ratio), round(880/ratio)) if scale else (390, 740)
             label = f'emulated-{scale}' if scale else 'emulated-narrow'
-            record(label, render(output, label, (width, height, ratio)))
+            render(output, label, (width, height, ratio))
         for width, height in ((1366, 768), (1920, 1080), (2560, 1440)):
             label = f'emulated-{width}x{height}'
-            record(label, render(output, label, (width, height, 1)))
+            render(output, label, (width, height, 1))
         check('restored')
     quit_from_tray(proc, pair)
+    return evidence
 
 
 def main():
@@ -563,13 +595,13 @@ def main():
 
         proc = launch()
         try:
-            exercise(proc, launch, profile, output, pw)
+            evidence = exercise(proc, launch, profile, output, pw)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
         if args.render:
-            exercise_first_run(exe, Path(root).resolve() / 'portable', output, pw)
+            exercise_first_run(exe, Path(root).resolve() / 'portable', output, pw, evidence)
     print(f'{variant}: native HWND reuse and tray quit passed.')
 
 
