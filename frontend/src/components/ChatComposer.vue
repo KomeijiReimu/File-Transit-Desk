@@ -101,7 +101,7 @@ defineExpose({ focus })
 
     <div class="chat-compose-footer">
       <div class="chat-compose-guidance">
-        <p :id="hintId" class="muted-text" style="font-size: 11px">Enter 发送，Shift + Enter 换行</p>
+        <p :id="hintId" class="muted-text chat-key-hint" style="font-size: 11px">Enter 发送，Shift + Enter 换行</p>
         <div v-if="capabilities && metrics.characters > capabilities.maxMessageChars * 0.8" class="chat-metrics" aria-label="消息字数">
           <span :data-over="metrics.characterExceeded">{{ metrics.characters }} / {{ capabilities.maxMessageChars }} 字符</span>
         </div>

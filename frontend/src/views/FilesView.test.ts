@@ -11,7 +11,11 @@ const viewMocks = vi.hoisted(() => ({
   createDownloadLease: vi.fn(),
   createToken: vi.fn(),
   shareOrigins: vi.fn(),
-  authState: undefined as { admin: boolean; user: { authenticated: boolean; sessionBinding: string; authMethod?: string; name?: string } } | undefined,
+  authState: undefined as {
+    admin: boolean
+    role: string
+    user: { authenticated: boolean; sessionBinding: string; authMethod?: string; name?: string; visitorChat?: boolean }
+  } | undefined,
 }))
 
 vi.mock('@/api', () => {
@@ -39,7 +43,7 @@ vi.mock('@/api', () => {
 
 vi.mock('@/auth', async () => {
   const { computed, reactive } = await vi.importActual<typeof import('vue')>('vue')
-  const state = reactive({ authenticated: true, admin: false, user: { authenticated: true, sessionBinding: 'first' } })
+  const state = reactive({ authenticated: true, admin: false, role: 'user', user: { authenticated: true, sessionBinding: 'first' } })
   viewMocks.authState = state
   return { authState: state, isAdmin: computed(() => state.admin) }
 })
@@ -62,8 +66,9 @@ const RouterLinkStub = {
   template: '<a href="#"><slot /></a>',
 }
 
-async function mountView() {
+async function mountView(attachTo?: HTMLElement) {
   const wrapper = mount(FilesView, {
+    attachTo,
     global: { stubs: { RouterLink: RouterLinkStub } },
   })
   await flushPromises()
@@ -72,6 +77,7 @@ async function mountView() {
 
 describe('FilesView file actions', () => {
   afterEach(() => {
+    vi.useRealTimers()
     setCurrentSessionBinding(undefined)
     vi.unstubAllGlobals()
     localStorage.removeItem('ft-file-layout')
@@ -85,6 +91,7 @@ describe('FilesView file actions', () => {
       if (name === 'files') viewMocks.route.query = query
     })
     viewMocks.authState!.admin = false
+    viewMocks.authState!.role = 'user'
     viewMocks.authState!.user = { authenticated: true, sessionBinding: 'first' }
     viewMocks.shareOrigins.mockReset().mockResolvedValue([{ origin: 'https://desk.test', label: '测试地址' }])
     viewMocks.createToken.mockReset().mockResolvedValue({ token: 'token-one' })
@@ -230,6 +237,162 @@ describe('FilesView file actions', () => {
     wrapper.unmount()
   })
 
+  describe('file selection gestures', () => {
+    function point(target: Element, type: string, init: PointerEventInit = {}) {
+      const event = new PointerEvent(type, {
+        bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 7, button: 0,
+        isPrimary: true, clientX: 48, clientY: 80, ...init,
+      })
+      target.dispatchEvent(event)
+      return event
+    }
+
+    async function mountFiles() {
+      viewMocks.authState!.user.authMethod = 'visitor'
+      viewMocks.listFiles.mockResolvedValueOnce({ entries: [
+        { name: 'note.txt', size: 12 }, { name: 'data.zip', size: 120 },
+        { name: 'private', downloadable: false }, { name: 'child', isDir: true },
+      ], canDownload: true, hasMore: true })
+      const wrapper = await mountView(document.body)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      return wrapper
+    }
+
+    it.each(['touch', 'pen'])('selects once on %s hold and preserves ordinary activation after cancelling selection', async (pointerType) => {
+      const wrapper = await mountFiles()
+      const first = wrapper.get('[aria-label="预览 note.txt"]')
+      const other = wrapper.get('[aria-label="查看详情 data.zip"]')
+      point(first.element, 'pointerdown', { pointerType })
+      point(first.element, 'pointermove', { pointerType, clientX: 52 })
+      await vi.advanceTimersByTimeAsync(450)
+      expect(wrapper.find('.file-selection').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(point(first.element, 'contextmenu', { pointerType }).defaultPrevented).toBe(true)
+      point(first.element, 'pointerup', { pointerType })
+      point(first.element, 'click', { pointerType, detail: 1 })
+      await flushPromises()
+      expect(wrapper.get('.file-selection [role=status]').text()).toBe('已选 1 个文件')
+      expect(first.attributes('aria-pressed')).toBe('true')
+      expect(wrapper.get<HTMLInputElement>('[aria-label="选择 note.txt"]').element.checked).toBe(true)
+      expect(other.attributes('aria-pressed')).toBe('false')
+      await other.trigger('click')
+      expect(wrapper.get('.file-selection').text()).toContain('已选 2 个文件')
+      await first.trigger('click')
+      expect(first.attributes('aria-pressed')).toBe('false')
+      expect(wrapper.find('dialog').exists()).toBe(false)
+      expect(viewMocks.createDownloadLease).not.toHaveBeenCalled()
+      await wrapper.get('.file-select').trigger('click')
+      expect(wrapper.find('.file-selection').exists()).toBe(false)
+      expect(first.attributes('aria-pressed')).toBeUndefined()
+      point(first.element, 'pointerdown', { pointerType })
+      point(first.element, 'pointerup', { pointerType })
+      point(first.element, 'click', { pointerType, detail: 1 })
+      await flushPromises()
+      expect(wrapper.get('dialog h2').text()).toBe('文件预览')
+      expect(viewMocks.createDownloadLease).toHaveBeenCalledOnce()
+      await wrapper.get('dialog [aria-label="关闭"]').trigger('click')
+      await other.trigger('click')
+      expect(wrapper.get('dialog h2').text()).toBe('文件详情')
+      wrapper.unmount()
+    })
+
+    it('never treats a mouse, secondary button, folder, locked item or download button as a selection hold', async () => {
+      const wrapper = await mountFiles()
+      const first = wrapper.get('[aria-label="预览 note.txt"]').element
+      for (const [target, init] of [
+        [first, { pointerType: 'mouse' }], [first, { pointerType: 'pen', button: 2 }], [first, { isPrimary: false }],
+        [wrapper.get('[aria-label="打开 child"]').element, {}], [wrapper.get('div.file-info').element, {}],
+        [wrapper.get('[aria-label="下载 note.txt"]').element, {}],
+      ] as const) {
+        point(target, 'pointerdown', init)
+        await vi.advanceTimersByTimeAsync(600)
+        point(target, 'pointerup', init)
+        expect(wrapper.find('.file-selection').exists()).toBe(false)
+      }
+      expect(viewMocks.createDownloadLease).not.toHaveBeenCalled()
+      await wrapper.get('.file-select').trigger('click')
+      await wrapper.get('.file-info').trigger('click')
+      expect(wrapper.get('.file-selection').text()).toContain('已选 1 个文件')
+      await wrapper.get('[aria-label="选择 note.txt"]').setValue(false)
+      expect(wrapper.get('.file-selection').text()).toContain('已选 0 个文件')
+      await wrapper.get('[aria-label="打开 child"]').trigger('click')
+      expect(viewMocks.push).toHaveBeenCalledWith({ name: 'files', query: { dirId: 'shared', path: 'child' } })
+      wrapper.unmount()
+    })
+
+    it.each(['move', 'scroll', 'pointercancel', 'lostpointercapture', 'second-touch', 'blur'])('abandons a pending hold on %s', async (reason) => {
+      const wrapper = await mountFiles()
+      const first = wrapper.get('.file-info').element
+      point(first, 'pointerdown')
+      if (reason === 'move') point(first, 'pointermove', { clientY: 95 })
+      else if (reason === 'scroll') wrapper.get('.files-table-scroll').element.dispatchEvent(new Event('scroll'))
+      else if (reason === 'second-touch') point(first, 'pointerdown', { isPrimary: false, pointerId: 8 })
+      else if (reason === 'blur') window.dispatchEvent(new Event('blur'))
+      else point(first, reason)
+      await vi.advanceTimersByTimeAsync(600)
+      point(first, 'pointerup')
+      point(first, 'click', { detail: 1 })
+      await flushPromises()
+      expect(wrapper.find('.file-selection, dialog').exists()).toBe(false)
+      expect(viewMocks.createDownloadLease).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('suppresses a retargeted release click, but not the next deliberate download', async () => {
+      const wrapper = await mountFiles()
+      const first = wrapper.get('.file-info').element
+      const download = wrapper.get('[aria-label="下载 note.txt"]').element
+      const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+      point(first, 'pointerdown')
+      await vi.advanceTimersByTimeAsync(600)
+      point(first, 'pointerup')
+      point(download, 'click', { detail: 1 })
+      expect(viewMocks.createDownloadLease).not.toHaveBeenCalled()
+      point(download, 'pointerdown')
+      point(download, 'pointerup')
+      point(download, 'click', { detail: 1 })
+      await flushPromises()
+      expect(viewMocks.createDownloadLease).toHaveBeenCalledOnce()
+      expect(assign).toHaveBeenCalledOnce()
+      wrapper.unmount()
+    })
+
+    it('allows keyboard activation and the next tap when the browser omits the release click', async () => {
+      const wrapper = await mountFiles()
+      const [first, second] = wrapper.findAll('button.file-info')
+      point(first.element, 'pointerdown')
+      await vi.advanceTimersByTimeAsync(600)
+      point(first.element, 'pointerup')
+      await second.trigger('click', { detail: 0 })
+      expect(second.attributes('aria-pressed')).toBe('true')
+      point(first.element, 'pointerdown')
+      point(first.element, 'pointerup')
+      point(first.element, 'click', { detail: 1 })
+      await flushPromises()
+      expect(first.attributes('aria-pressed')).toBe('false')
+      expect(viewMocks.createDownloadLease).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it.each(['folder', 'permission', 'unmount'])('clears the hold timer on %s change', async (reason) => {
+      const wrapper = await mountFiles()
+      const timers = vi.getTimerCount()
+      point(wrapper.get('.file-info').element, 'pointerdown')
+      expect(vi.getTimerCount()).toBe(timers + 1)
+      if (reason === 'folder') viewMocks.route.query = { dirId: 'shared', path: 'child' }
+      else if (reason === 'permission') {
+        viewMocks.listFiles.mockResolvedValueOnce({ entries: [], canDownload: false, canUpload: true })
+        await wrapper.get('.load-more-actions button').trigger('click')
+      } else wrapper.unmount()
+      await flushPromises()
+      expect(vi.getTimerCount()).toBe(timers)
+      if (reason !== 'unmount') {
+        expect(wrapper.find('.file-selection').exists()).toBe(false)
+        wrapper.unmount()
+      }
+    })
+  })
+
   it('stages dropped files and creates an inbox for the exact current folder', async () => {
     viewMocks.authState!.admin = true
     viewMocks.dirs.mockResolvedValue([{ id: 'shared', name: 'Shared', type: 'directory', canUpload: true, resourceVersion: 'original' }])
@@ -265,6 +428,7 @@ describe('FilesView file actions', () => {
     const wrapper = await mountView()
     expect(wrapper.text()).not.toContain(visitor.name)
     expect(wrapper.get('.file-destination h2').text()).toBe('收件箱')
+    expect(wrapper.get('.workspace-tabs').text()).toContain('共享文件')
     expect(wrapper.get('#files-list-table').text()).not.toContain('收件箱')
     expect(viewMocks.listFiles).not.toHaveBeenCalled()
     await wrapper.get('[aria-label="打开 行程.txt"]').trigger('click')
@@ -316,7 +480,7 @@ describe('FilesView file actions', () => {
     wrapper.unmount()
   })
 
-  it('shows only the send action for a drop box, even with a stale path and conflicting listing metadata', async () => {
+  it('hides the file tab and all drop box contents even with a stale path and conflicting listing metadata', async () => {
     viewMocks.authState!.user.authMethod = 'visitor'
     viewMocks.dirs.mockResolvedValue([{ id: 'drop', name: '收件箱', allowUpload: true, allowDownload: false }])
     viewMocks.route.query = { dirId: 'drop', path: 'hidden-folder' }
@@ -327,9 +491,40 @@ describe('FilesView file actions', () => {
     const wrapper = await mountView()
     expect(viewMocks.listFiles).toHaveBeenCalledWith('drop', '', 1, 100)
     expect(wrapper.get('.inbox-only .file-send').text()).toBe('发送文件')
+    expect(wrapper.get('nav.workspace-tabs[aria-label="主导航"]').text()).toBe('查看上传')
+    expect(wrapper.getComponent(RouterLinkStub).props('to')).toBe('/upload')
     expect(wrapper.text()).not.toMatch(/secret|private|hidden-folder|123|加载更多|共享内容/)
     expect(wrapper.find('#files-list-table, input[type=search], .file-select, .workspace-tabs small').exists()).toBe(false)
     expect(viewMocks.createDownloadLease).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('offers chat only with the visitor grant and keeps normal navigation outside the inbox root', async () => {
+    const auth = viewMocks.authState!
+    auth.user.authMethod = 'visitor'
+    auth.user.visitorChat = true
+    viewMocks.dirs.mockResolvedValue(['first', 'second'].map((id) => ({ id, name: id, canUpload: true, canDownload: false })))
+    const wrapper = await mountView()
+    const links = () => wrapper.findAllComponents(RouterLinkStub).map((link) => link.props('to'))
+    expect(links()).toEqual(['/upload', '/chat'])
+    expect(wrapper.get('.workspace-tabs').text()).toBe('查看上传交流')
+    expect(wrapper.find('.workspace-tabs small').exists()).toBe(false)
+    auth.role = 'admin'
+    await flushPromises()
+    expect(links()).toEqual(['/upload'])
+    auth.role = 'user'
+    auth.user.visitorChat = false
+    await flushPromises()
+    expect(links()).toEqual(['/upload'])
+    viewMocks.route.query = { dirId: 'second' }
+    await flushPromises()
+    expect(wrapper.get('.workspace-tabs').text()).toContain('共享文件')
+    await wrapper.get('[aria-label="返回上级"]').trigger('click')
+    await flushPromises()
+    expect(links()).toEqual(['/upload'])
+    auth.user.authMethod = 'account'
+    await flushPromises()
+    expect(links()).toEqual(['/files', '/upload', '/chat'])
     wrapper.unmount()
   })
 

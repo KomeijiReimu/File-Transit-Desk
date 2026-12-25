@@ -181,7 +181,7 @@ watch(() => route.query, () => {
 <template>
   <section class="page-stack upload-page">
     <header class="page-header split">
-      <h1>我的传输</h1>
+      <h1>上传</h1>
       <div class="header-actions">
         <button v-if="hasBlockedTarget" class="ghost-btn" type="button" :disabled="loading || uploadBusy" @click="loadDirs">刷新共享位置</button>
         <RouterLink class="ghost-btn" :to="filesRoute"><AppIcon name="folder" :size="18" />查看文件</RouterLink>

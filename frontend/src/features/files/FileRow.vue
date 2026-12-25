@@ -10,8 +10,11 @@ defineProps<{
   modified?: string
   action?: string
   forward?: boolean
+  selectable?: boolean
+  selecting?: boolean
+  checked?: boolean
 }>()
-defineEmits<{ open: [] }>()
+defineEmits<{ open: []; press: [event: PointerEvent] }>()
 const captionId = useId()
 </script>
 
@@ -20,7 +23,10 @@ const captionId = useId()
     <td class="file-main">
       <slot name="choice" />
       <component :is="action ? 'button' : 'div'" :type="action ? 'button' : undefined" class="file-info"
-        :aria-label="action" :aria-describedby="action ? captionId : undefined" :title="name" @click="action && $emit('open')">
+        :class="{ 'can-select': selectable }" :title="name"
+        :aria-label="selectable && selecting ? name : action" :aria-pressed="selectable && selecting ? checked : undefined"
+        :aria-describedby="action ? captionId : undefined" @pointerdown="selectable && $emit('press', $event)"
+        @click="action && $emit('open')">
         <FileGlyph :name="name" :directory="directory" />
         <span class="file-copy">
           <bdi class="file-name">{{ name }}</bdi>

@@ -100,6 +100,8 @@ const visibleLocations = computed(() => {
   return (filterAndSort(rows, search.value, order.value) as typeof rows).map((row) => row.dir)
 })
 const inboxOnly = computed(() => !!recipient.value && (selectedDir.value ? !canDownload.value : !locations.value.length))
+const hasParent = computed(() => !!selectedDir.value && (!!currentPath.value || dirs.value.length > 1))
+const visitorInboxRoot = computed(() => authState.user?.authMethod === 'visitor' && inboxOnly.value && !hasParent.value)
 const displayedCount = computed(() => selectedDir.value ? entries.value.length : locations.value.length)
 const itemCount = computed(() => {
   if (loading.value || listError.value || inboxOnly.value || (selectedDir.value && !canDownload.value)) return
@@ -149,9 +151,69 @@ function toggleSelection() {
   checked.value.clear()
 }
 
+// 只在文件主体上跟踪一次触摸。保留原生滚动，长按与滚动都不应再触发松手时的点击。
+let press: AbortController | undefined
+let suppressTap = false
+
+function cancelPress() {
+  if (!press) return
+  suppressTap = true
+  press.abort()
+  press = undefined
+}
+
+function startPress(entry: FileEntry, event: PointerEvent) {
+  if (!event.isPrimary || event.button !== 0 || (event.pointerType !== 'touch' && event.pointerType !== 'pen')) return
+  if (selecting.value || !entryCanDownload(entry)) return
+  const { pointerId, clientX, clientY } = event
+  const controller = new AbortController()
+  press = controller
+  const options = { capture: true, signal: controller.signal }
+  const timer = window.setTimeout(() => {
+    cancelPress()
+    if (binding !== currentSessionBinding() || loading.value || !selectableFiles.value.includes(entry)) return
+    selecting.value = true
+    checked.value.add(entryPath(entry))
+  }, 500)
+  controller.signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true })
+
+  window.addEventListener('pointermove', (move) => {
+    if (move.pointerId === pointerId && Math.hypot(move.clientX - clientX, move.clientY - clientY) > 10) cancelPress()
+  }, options)
+  window.addEventListener('pointerup', (up) => {
+    if (up.pointerId !== pointerId) return
+    controller.abort()
+    press = undefined
+  }, options)
+  window.addEventListener('pointerdown', cancelPress, options)
+  window.addEventListener('pointercancel', cancelPress, options)
+  window.addEventListener('lostpointercapture', cancelPress, options)
+  window.addEventListener('scroll', cancelPress, options)
+  window.addEventListener('blur', cancelPress, { signal: controller.signal })
+  document.addEventListener('visibilitychange', cancelPress, options)
+}
+
+function guardTap(event: MouseEvent) {
+  // 多选栏出现后行可能已经移位，兼容点击也可能落在另一行的下载按钮上。
+  if (!suppressTap || (event.detail === 0 && !(event as PointerEvent).pointerType)) return
+  suppressTap = false
+  event.preventDefault()
+  event.stopPropagation()
+}
+
+function guardContextMenu(event: MouseEvent) {
+  const type = (event as PointerEvent).pointerType
+  if (press || (suppressTap && (type === 'touch' || type === 'pen'))) event.preventDefault()
+}
+
 function inspectEntry(entry: FileEntry) {
   if (entryIsSafeDir(entry)) return openDir(entry)
-  if (loading.value || !entryCanDownload(entry)) return
+  if (binding !== currentSessionBinding() || loading.value || !entryCanDownload(entry)) return
+  if (selecting.value) {
+    const path = entryPath(entry)
+    if (!checked.value.delete(path)) checked.value.add(path)
+    return
+  }
   details.value = entry
   if (canPreview(entry)) void openPreview(entry)
 }
@@ -528,7 +590,9 @@ async function startDownload(files: FileEntry[]) {
 }
 
 watch(() => route.query, restoreLocation)
+watch([selectableFiles, selecting, layout, currentPath, selectedDir, () => authState.user?.sessionBinding], cancelPress)
 watch([isAdmin, canDownload, uploadReady], () => {
+  cancelPress()
   if (!canDownload.value) {
     checked.value.clear()
     selecting.value = false
@@ -538,6 +602,7 @@ watch([isAdmin, canDownload, uploadReady], () => {
 })
 onMounted(loadDirs)
 onBeforeUnmount(() => {
+  cancelPress()
   rememberLocation()
   locationId++
   dirsRequestId += 1
@@ -548,7 +613,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="files-page" @drop.prevent @dragover.prevent>
+  <section class="files-page" @drop.prevent @dragover.prevent
+    @pointerdown.capture="$event.isPrimary && (suppressTap = false)" @click.capture="guardTap" @contextmenu="guardContextMenu">
     <h1 class="visually-hidden">文件</h1>
     <p class="visually-hidden" aria-live="polite">{{ liveMessage }}</p>
     <div class="files-pane" :class="{ 'is-dragging': dragging }" @dragover="dragOver" @dragleave="dragLeave" @drop.prevent="dropFiles">
@@ -577,9 +643,15 @@ onBeforeUnmount(() => {
         </template>
       </header>
 
-      <WorkspaceTabs :count="itemCount" />
+      <nav v-if="visitorInboxRoot" class="workspace-tabs file-inbox-nav" aria-label="主导航">
+        <RouterLink to="/upload"><AppIcon name="transmit" :size="18" />查看上传</RouterLink>
+        <RouterLink v-if="authState.role === 'user' && authState.user?.visitorChat === true" to="/chat">
+          <AppIcon name="message-circle" :size="18" />交流
+        </RouterLink>
+      </nav>
+      <WorkspaceTabs v-else :count="itemCount" />
 
-      <div v-if="selectedDir && (currentPath || dirs.length > 1)" class="file-trail">
+      <div v-if="hasParent" class="file-trail">
         <div class="toolbar-actions">
           <button class="file-tool file-back" type="button" aria-label="返回上级" :disabled="loading"
             @click="currentPath ? navigateToPath(parentPath(currentPath)) : navigateToPath('', '')">
@@ -619,7 +691,8 @@ onBeforeUnmount(() => {
           <button class="file-tool" type="button" :aria-label="changeLayoutLabel" :title="changeLayoutLabel" @click="layout = layout === 'list' ? 'grid' : 'list'">
             <FileToolIcon :name="layout === 'list' ? 'grid' : 'list'" :size="18" />
           </button>
-          <button v-if="canSelect" type="button" class="file-tool file-select" :aria-pressed="selecting" @click="toggleSelection">{{ selecting ? '取消' : '选择' }}</button>
+          <button v-if="canSelect" type="button" class="file-tool file-select" :aria-pressed="selecting"
+            :aria-description="selecting ? '退出多选并清除选择' : '也可以用手指或笔长按文件进入多选'" @click="toggleSelection">{{ selecting ? '取消' : '选择' }}</button>
         </div>
         <p v-if="hasMore || truncated" class="file-browser-scope">搜索和排序仅限已加载的 {{ entries.length }} 项</p>
         <div v-if="selecting" class="file-selection">
@@ -628,7 +701,7 @@ onBeforeUnmount(() => {
               :checked="!!selectableFiles.length && visibleChecked === selectableFiles.length"
               :indeterminate="visibleChecked > 0 && visibleChecked < selectableFiles.length" @change="toggleVisible" />全选
           </label>
-          <span>已选 {{ selectedFiles.length }} 个文件{{ selectedFiles.length > visibleChecked ? `（含 ${selectedFiles.length - visibleChecked} 个未显示的文件）` : '' }}</span>
+          <span role="status">已选 {{ selectedFiles.length }} 个文件{{ selectedFiles.length > visibleChecked ? `（含 ${selectedFiles.length - visibleChecked} 个未显示的文件）` : '' }}</span>
           <button class="ghost-btn" type="button" :disabled="!selectedFiles.length || !!downloadingPath" @click="startDownload(selectedFiles)">下载所选</button>
           <button v-if="isAdmin" class="ghost-btn" type="button" :disabled="!selectedFiles.length || !!share" @click="shareDownloads(selectedFiles)">分享所选</button>
         </div>
@@ -643,8 +716,9 @@ onBeforeUnmount(() => {
             <tbody v-else>
               <FileRow v-for="entry in visibleEntries" :key="entryPath(entry)" :name="displayName(entry)" :directory="entryIsDir(entry)"
                 :action="entryAction(entry)" :forward="entryIsSafeDir(entry)" :caption="entryCaption(entry)"
+                :selectable="entryCanDownload(entry)" :selecting="selecting" :checked="checked.has(entryPath(entry))"
                 :modified="entry.metadataKnown !== false && (entry.modifiedAt || entry.mtime) ? formatDate(entry.modifiedAt || entry.mtime) : undefined"
-                @open="inspectEntry(entry)">
+                @press="startPress(entry, $event)" @open="inspectEntry(entry)">
                 <template #choice>
                   <label v-if="selecting && entryCanDownload(entry)" class="file-check">
                     <input v-model="checked" type="checkbox" :value="entryPath(entry)" :aria-label="`选择 ${displayName(entry)}`" />

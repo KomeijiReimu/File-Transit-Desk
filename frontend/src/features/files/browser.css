@@ -24,6 +24,14 @@
 .file-send { flex: none; }
 .file-recipient.inbox-only { flex-wrap: wrap; max-width: 460px; margin-inline: auto; padding-block: 34px 18px; }
 .inbox-only .file-send { flex-basis: 100%; margin-top: 8px; min-height: 54px; border-radius: 17px; font-size: 1rem; }
+.workspace-tabs.file-inbox-nav { max-width: 460px; margin-inline: auto; gap: 12px; border: 0; }
+.workspace-tabs.file-inbox-nav a {
+  flex: 1 1 7rem; padding: 8px 12px; border: 1px solid var(--rim); border-radius: 14px;
+  background: var(--textured); color: var(--brand); font-size: .925rem; font-weight: 590;
+}
+@media (hover: hover) {
+  .workspace-tabs.file-inbox-nav a:hover { background: var(--raised); border-color: var(--accent-line); }
+}
 
 /* Place actions next to the item they affect. No second sidebar or table headings. */
 .file-tool, .file-crumbs button, .file-info {
@@ -86,6 +94,7 @@
 .file-entry td { padding: 0; }
 .file-entry + .file-entry { border-top: 1px solid var(--border); }
 .file-info { flex: 1; gap: 15px; min-height: 54px; text-align: left; }
+.file-info.can-select { touch-action: manipulation; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 .file-info:focus-visible, .file-row-actions .file-tool:focus-visible { outline-offset: -3px; }
 .file-copy { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 3px; }
 .file-copy :is(.file-name, small) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

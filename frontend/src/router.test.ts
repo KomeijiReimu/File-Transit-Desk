@@ -235,7 +235,7 @@ describe('router authentication guard', () => {
     expect(control.meta.public).toBe(true)
     await expect(authNavigationGuard(target({ name: control.name ?? undefined, meta: control.meta, fullPath: control.fullPath }))).resolves.toBe(true)
     expect(routerApiMocks.me).not.toHaveBeenCalled()
-    expect(router.resolve('/upload').meta.title).toBe('我的传输')
+    expect(router.resolve('/upload').meta.title).toBe('上传')
   })
 
   it('keeps the password change notice instead of issuing a second generic login redirect', async () => {

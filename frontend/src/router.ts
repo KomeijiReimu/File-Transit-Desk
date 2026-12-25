@@ -24,7 +24,7 @@ const router = createRouter({
     },
     { path: '/', redirect: '/files' },
     { path: '/files', name: 'files', component: () => import('@/views/FilesView.vue'), meta: { title: '文件浏览' } },
-    { path: '/upload', name: 'upload', component: () => import('@/views/UploadView.vue'), meta: { title: '我的传输' } },
+    { path: '/upload', name: 'upload', component: () => import('@/views/UploadView.vue'), meta: { title: '上传' } },
     { path: '/chat', name: 'chat', component: () => import('@/views/ChatView.vue'), meta: { title: '在线交流' } },
     { path: '/account', name: 'account', component: () => import('@/views/AccountView.vue'), meta: { title: '账号设置' } },
     { path: '/users', name: 'users', component: () => import('@/views/UsersView.vue'), meta: { adminOnly: true, title: '用户管理' } },

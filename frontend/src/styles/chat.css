@@ -67,6 +67,10 @@
 .chat-capability-error { display: flex; align-items: center; gap: 10px; color: var(--danger); font-size: .88rem; }
 .chat-capability-error span { flex: 1; }
 
+@media (hover: none) and (pointer: coarse) {
+  .chat-compose-guidance .chat-key-hint { display: none; }
+}
+
 @media (max-width: 860px) {
   .content .chat-page.page-stack { gap: 8px; padding-top: 5px; }
   .chat-composer { padding: 11px; }
