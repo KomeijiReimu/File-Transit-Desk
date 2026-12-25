@@ -40,6 +40,7 @@ watchEffect(() => {
     </div>
     <bdi v-if="currentUpload" class="dock-filename" aria-live="polite" aria-atomic="true">{{ currentUpload.file.name }}</bdi>
     <div class="dock-row">
+      <span class="dock-progress-label" aria-hidden="true">总进度</span>
       <div class="dock-track" role="progressbar" aria-label="总上传进度" :aria-valuenow="progress">
         <span :class="{ complete }" :style="{ width: `${progress}%` }" />
       </div>
@@ -116,6 +117,7 @@ watchEffect(() => {
 .dock-row .dock-cancel { color: var(--danger); }
 .dock-link:hover, .dock-row button:hover { background: var(--surface-soft); }
 
+.dock-progress-label { color: var(--muted); white-space: nowrap; }
 .dock-track {
   flex: 1;
   height: 6px;

@@ -38,6 +38,8 @@ describe('TransferDock', () => {
     const { wrapper, transfers, first, second } = mountDock(longName, '第二份.txt')
     const progress = wrapper.get('[role="progressbar"][aria-label="总上传进度"]')
     const expectProgress = (percent: number) => {
+      expect(wrapper.get('.dock-progress-label[aria-hidden="true"]').text()).toBe('总进度')
+      expect(wrapper.get('.dock-percent[aria-hidden="true"]').text()).toBe(`${percent}%`)
       expect(progress.attributes('aria-valuenow')).toBe(String(percent))
       expect(wrapper.text().match(/\d+%/g)).toEqual([`${percent}%`])
     }
