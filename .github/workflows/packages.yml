@@ -113,6 +113,11 @@ jobs:
           path: backend/web/dist
       - name: Build native desktop with embedded Web
         run: '"$PY" packaging/desktop.py build'
+      - name: Check native staging, no-replace publication and host recovery
+        working-directory: backend
+        run: |
+          go test -count=1 -v ./internal/server ./internal/host \
+            -run '^Test(UploadTempCleanupRequiresOwnership|UploadTempQuickModeOnlyCleansOwnHandle|UploadRejectsReplacedStagingFileAtCommit|StartupUploadTempCleanupHonorsRetention|UploadPublicationAvoidsStagingNames|RawUploadAtomicReceiptAndAudits|HostInterruptedSave|HostSaveRollbackAndExplicitEmpty)$'
       - name: Sign Windows executable and verify timestamp
         id: authenticode
         if: matrix.system == 'windows' && matrix.sign && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected
