@@ -104,6 +104,7 @@ jobs:
           name: web-dist
           path: backend/web/dist
       - name: Build native desktop with embedded Web
+        id: desktop_build
         run: '"$PY" packaging/desktop.py build'
       - name: Check native staging, no-replace publication and host recovery
         working-directory: backend
@@ -165,17 +166,23 @@ jobs:
         working-directory: backend
         run: go test -count=1 -v ./cmd/desktop -run '^Test(Windows|Window|Control)'
       - name: Smoke release Windows control window and tray without debugging
-        if: matrix.system == 'windows' && matrix.arch == 'amd64'
+        # A failed transfer probe must still fail packaging, but should not
+        # prevent independent window diagnostics on an unsigned candidate.
+        if: >-
+          matrix.system == 'windows' && matrix.arch == 'amd64' && !cancelled() &&
+          (success() || (startsWith(github.ref, 'refs/heads/candidate/') && steps.desktop_build.outcome == 'success'))
         timeout-minutes: 6
         run: |
           python -m pip install --only-binary=:all: psutil==7.2.2
           python scripts/smoke-window.py "$EXE"
       - name: Verify WebView2 rendering and emulated scales in a separate test build
-        if: matrix.system == 'windows' && matrix.arch == 'amd64'
+        if: >-
+          matrix.system == 'windows' && matrix.arch == 'amd64' && !cancelled() &&
+          (success() || (startsWith(github.ref, 'refs/heads/candidate/') && steps.desktop_build.outcome == 'success'))
         timeout-minutes: 6
         run: |
           go build -C backend -mod=readonly -trimpath -buildvcs=false -tags 'embedweb windows_smoke' -ldflags '-H=windowsgui' -o "$RUNNER_TEMP/window-smoke.exe" ./cmd/desktop
-          python -m pip install --only-binary=:all: playwright==1.58.0 Pillow==12.1.1
+          python -m pip install --only-binary=:all: playwright==1.58.0 Pillow==12.1.1 psutil==7.2.2
           python scripts/smoke-window.py "$RUNNER_TEMP/window-smoke.exe" --render
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         if: always() && matrix.system == 'windows' && matrix.arch == 'amd64'

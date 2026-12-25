@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 if not (sys.platform == 'win32' and os.getenv('GITHUB_ACTIONS') == 'true'
         and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and os.getenv('RUNNER_ARCH') == 'X64'):
@@ -577,4 +578,5 @@ if __name__ == '__main__':
         main()
     except Exception as exc:
         # Tool errors may include the launch URL, DOM text, or a profile path.
-        raise SystemExit(f'Window smoke failed: {type(exc).__name__}') from None
+        lines = [frame.lineno for frame in traceback.extract_tb(exc.__traceback__) if frame.filename == __file__]
+        raise SystemExit(f'Window smoke failed: {type(exc).__name__}, script lines {lines}') from None
