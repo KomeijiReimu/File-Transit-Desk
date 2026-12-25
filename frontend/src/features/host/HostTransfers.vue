@@ -5,6 +5,7 @@ import { formatBytes } from '@/utils'
 import HostDialog from './HostDialog.vue'
 import { control, messageFor, type HostTransfer } from './control'
 
+const props = defineProps<{ waitingForExit: boolean }>()
 const emit = defineEmits<{ close: []; refresh: [] }>()
 const items = ref<HostTransfer[]>()
 const loadError = ref('')
@@ -43,7 +44,7 @@ async function cancel(id: string) {
   try {
     await control.cancel(id)
     confirming.value = ''
-    emit('refresh')
+    if (!lifetime.signal.aborted && !props.waitingForExit) emit('refresh')
     await refresh()
   } catch (reason) {
     cancelError.value = messageFor(reason)
@@ -60,7 +61,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <HostDialog title="正在传输" :pending="!!cancelling" @close="emit('close')">
+  <HostDialog title="正在传输" :pending="!!cancelling && !waitingForExit" @close="emit('close')">
+    <p v-if="waitingForExit" class="hd-tip" role="status">传输结束后将退出。关闭列表不会中断传输。</p>
     <p v-if="loadError || cancelError" class="hd-error" role="alert">{{ loadError || cancelError }}</p>
     <p v-else-if="!items" class="hd-tip" role="status">正在读取传输列表…</p>
     <div v-else-if="!items.length" class="hd-empty" role="status">

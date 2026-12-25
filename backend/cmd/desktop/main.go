@@ -122,28 +122,33 @@ func run() error {
 			log.Print("无法打开窗口，请使用 -no-open 在本机浏览器中打开控制中心。")
 		}
 	}
-	wait := func() error { return waitControl(ctx, httpd, done) }
+	wait := func() error { return waitControl(ctx, engine, httpd, done) }
 	if !*noOpen {
 		_ = os.Remove(filepath.Join(private, "reopen"))
 		cleanup := startTray(open, quit)
 		defer cleanup()
-		go watchReopen(ctx, private, desk, open)
+		// A tray or system quit can spend a long time waiting for transfers.
+		// Keep the local reopen path alive until the control listener closes.
+		watchCtx, stopWatch := context.WithCancel(context.Background())
+		defer stopWatch()
+		go watchReopen(watchCtx, private, desk, open)
 		return runControlApp(open, quit, wait)
 	}
 	go open()
 	return wait()
 }
 
-func waitControl(ctx context.Context, httpd *http.Server, done <-chan error) error {
+func waitControl(ctx context.Context, engine *host.Controller, httpd *http.Server, done <-chan error) error {
 	select {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		// Only the local UI is bounded here. The engine drains separately,
-		// without a total deadline on admitted uploads or downloads.
+		// Close stops admission immediately, but leaves Transfers and Cancel
+		// available until the last request finishes. Only UI shutdown is timed.
+		drainErr := engine.Close()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return httpd.Shutdown(shutdown)
+		return errors.Join(drainErr, httpd.Shutdown(shutdown))
 	}
 }
 

@@ -18,11 +18,19 @@ let saveError = ''
 let afterSave: (() => void) | undefined
 let afterStart: (() => void) | undefined
 let afterLink: (() => void) | undefined
+let delayed: Partial<Record<string, Promise<Response>>>
 const requests = (name: string) => calls.filter(call => call.endpoint === name)
 const payload = (name: string) => JSON.parse(requests(name)[0].request.body as string)
 
+function holdRequest(endpoint: 'quit' | 'cancel') {
+  let resolve!: (response: Response) => void
+  delayed[endpoint] = new Promise<Response>(done => { resolve = done })
+  return resolve
+}
+
 function fixture(endpoint: string, request: RequestInit) {
   calls.push({ endpoint, request })
+  if (delayed[endpoint]) return delayed[endpoint]
   switch (endpoint) {
     case 'exchange': return Response.json({ session: 'session-for-tab' })
     case 'state': return Response.json(state)
@@ -70,6 +78,7 @@ beforeEach(() => {
   calls = []
   saveError = ''
   afterSave = afterStart = afterLink = undefined
+  delayed = {}
   vi.stubGlobal('fetch', vi.fn(async (url: string, request: RequestInit) => fixture(url.replace('/control/api/', ''), request)))
 })
 
@@ -100,6 +109,12 @@ async function addDirectory(path: string) {
   await wrapper.get('dialog form').trigger('submit')
 }
 
+async function confirmQuit() {
+  await click('退出程序')
+  await wrapper.get('dialog .hd-stop').trigger('click')
+  await flushPromises()
+}
+
 function selectedPath() {
   return wrapper.find('.hd-resource[aria-pressed="true"]').attributes('title')
 }
@@ -127,11 +142,95 @@ describe('本机控制中心', () => {
     expect(requests('exchange')).toHaveLength(1)
     expect(requests('state')).toHaveLength(2)
     expect(requests('update')).toHaveLength(0)
-    await click('退出程序')
-    await wrapper.get('dialog .hd-stop').trigger('click')
-    await flushPromises()
+    await confirmQuit()
     expect(sessionStorage.length).toBe(0)
     expect(wrapper.text()).toContain('程序已退出')
+  })
+
+  it('确认退出后即使缓存传输数为零也撤下二维码，保留会话和可重新打开的传输列表', async () => {
+    const finishQuit = holdRequest('quit')
+    const finishCancel = holdRequest('cancel')
+    await openDesk()
+    await click('开始共享')
+    expect(wrapper.find('.hd-code').exists()).toBe(true)
+    expect(wrapper.get('.hd-activity strong').text()).toBe('0')
+    await confirmQuit()
+    expect(requests('quit')).toHaveLength(1)
+    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    expect(wrapper.find('.hd-access-tools').exists()).toBe(false)
+    expect(wrapper.find('.hd-make-link').exists()).toBe(false)
+    expect(wrapper.get('dialog').text()).toContain('传输结束后将退出')
+    expect(wrapper.get('dialog').text()).toContain('a.txt')
+    expect(wrapper.text()).not.toContain('程序已退出')
+    expect(sessionStorage.length).toBe(1)
+    await wrapper.get('dialog').trigger('cancel')
+    await flushPromises()
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('.hd-activity').element)
+    expect(wrapper.get('.hd-caption').text()).toContain('传输结束后将退出')
+    expect(wrapper.get('.hd-power').attributes('disabled')).toBeDefined()
+    await click('查看传输')
+    await click('取消传输')
+    expect(requests('cancel')).toHaveLength(0)
+    await click('确认取消')
+    expect(payload('cancel')).toEqual({ id: 't' })
+    expect(new Headers(requests('cancel')[0].request.headers).get('Authorization')).toBe('Bearer session-for-tab')
+    await wrapper.get('dialog button[aria-label="关闭"]').trigger('click')
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    finishCancel(Response.json({ ok: true }))
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(6100)
+    expect(requests('transfers')).toHaveLength(2)
+    expect(sessionStorage.length).toBe(1)
+    expect(wrapper.text()).not.toContain('程序已退出')
+    await click('查看传输')
+    finishQuit(Response.json({ ok: true }))
+    await flushPromises()
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(wrapper.text()).toContain('程序已退出')
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('长期服务退出等待期间隐藏管理入口，退出失败后刷新状态并恢复操作', async () => {
+    const finishQuit = holdRequest('quit')
+    state.settings = server
+    state.running = true
+    state.active = 1
+    await openDesk()
+    expect(wrapper.get('.hd-url-actions a').attributes('href')).toBe(origin)
+    await confirmQuit()
+    expect(wrapper.find('.hd-access-tools').exists()).toBe(false)
+    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(requests('transfers')).toHaveLength(2)
+    state.active = 2
+    finishQuit(Response.json({ error: '退出失败，请重试。' }, { status: 500 }))
+    await flushPromises()
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('退出失败，请重试。')
+    expect(wrapper.text()).not.toContain('程序已退出')
+    expect(wrapper.get('.hd-url-actions a').attributes('href')).toBe(origin)
+    expect(wrapper.get('.hd-activity strong').text()).toBe('2')
+    expect(wrapper.get('.hd-power').attributes('disabled')).toBeUndefined()
+    expect(sessionStorage.length).toBe(1)
+    delete delayed.quit
+    await confirmQuit()
+    expect(wrapper.text()).toContain('程序已退出')
+  })
+
+  it('退出失败后不恢复旧的快速共享链接，允许重新生成', async () => {
+    const finishQuit = holdRequest('quit')
+    await openDesk()
+    await click('开始共享')
+    await confirmQuit()
+    await wrapper.get('dialog').trigger('cancel')
+    finishQuit(Response.json({ error: '程序仍在运行。' }, { status: 409 }))
+    await flushPromises()
+    expect(wrapper.find('.hd-code').exists()).toBe(false)
+    expect(requests('link')).toHaveLength(1)
+    await click('生成收件链接')
+    expect(requests('link')).toHaveLength(2)
+    expect(wrapper.find('.hd-code').exists()).toBe(true)
   })
 
   it('启动后只为当前项生成一次链接；切换和停服立即撤下二维码', async () => {

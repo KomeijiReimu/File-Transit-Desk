@@ -20,7 +20,8 @@ defineEmits<{ generate: []; host: [value: string] }>()
 const quick = computed(() => props.settings.mode === 'quick')
 const kind = computed(() => shareKind(props.item))
 const upload = computed(() => kind.value === 'upload')
-const active = computed(() => props.state.running && !props.state.stopping && !props.disconnected && props.pending !== 'stop')
+const quitting = computed(() => props.pending === 'quit')
+const active = computed(() => props.state.running && !props.state.stopping && !props.disconnected && props.pending !== 'stop' && !quitting.value)
 const addresses = computed(() => [...new Set(props.state.addresses.map(localOrigin).filter(Boolean))])
 const preference = ref('')
 const bound = computed(() => boundOrigin(props.settings, addresses.value))
@@ -84,6 +85,7 @@ async function copyLink() {
 onBeforeUnmount(() => window.clearTimeout(copyTimer))
 
 const status = computed(() => {
+  if (quitting.value) return '正在退出'
   if (props.disconnected) return '连接中断'
   if (props.state.stopping || props.pending === 'stop') return '正在停止'
   if (props.pending === 'start') return '正在启动'
@@ -91,6 +93,7 @@ const status = computed(() => {
 })
 
 const title = computed(() => {
+  if (quitting.value) return props.state.running || props.state.stopping ? '传输结束后将退出' : '正在退出文件传输台'
   if (props.disconnected) return '正在重新连接本机'
   if (props.state.stopping || props.pending === 'stop') return '正在停止共享'
   if (active.value && !origin.value) return addresses.value.length ? '选择本机地址' : '暂无可用地址'
@@ -110,6 +113,7 @@ const title = computed(() => {
 })
 
 const hint = computed(() => {
+  if (quitting.value) return props.state.running || props.state.stopping ? '可在「查看传输」中查看进度或取消传输。' : ''
   if (props.disconnected || props.state.stopping || props.pending === 'stop') return ''
   if (active.value && !origin.value) return addresses.value.length ? '请选择其他设备能访问的地址。' : '请检查本机的网络连接。'
   if (localOnly.value) return active.value
@@ -157,7 +161,7 @@ const hint = computed(() => {
         </div>
         <p v-if="hint">{{ hint }}</p>
       </div>
-      <select v-if="!active && !state.stopping && localOnly && localIPs.length" class="hd-lan-pick" aria-label="选择局域网 IP"
+      <select v-if="!active && !quitting && !state.stopping && localOnly && localIPs.length" class="hd-lan-pick" aria-label="选择局域网 IP"
         :disabled="!!pending || disconnected" value="" @change="$emit('host', ($event.target as HTMLSelectElement).value)">
         <option value="" disabled>选择局域网 IP</option>
         <option v-for="ip in localIPs" :key="ip" :value="ip">{{ ip }}</option>

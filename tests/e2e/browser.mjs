@@ -166,12 +166,12 @@ async function checkQuickTarget(browser, root, { page, origin, inbox }) {
   assert.deepEqual(await readdir(source), [sample.name])
   assert.deepEqual(await readFile(join(source, sample.name)), sample.buffer)
   await visitor.close()
-  await page.close()
+  return { path, destination }
 }
 
-async function cancelInboxTransfer(page, origin, path, inbox) {
+async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false } = {}) {
   const before = await readdir(inbox)
-  const fileName = 'cancel-me.txt'
+  const fileName = quitting ? 'cancel-during-quit.txt' : 'cancel-me.txt'
   const fileSize = 1024 * 1024
   const ticket = await fetch(`${origin}/t/${path.split('/').at(-1)}/upload-lease`, {
     method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
@@ -183,29 +183,62 @@ async function cancelInboxTransfer(page, origin, path, inbox) {
 
   // Send only half the declared body. The server has real bytes in its staging
   // file, but cannot finish before the operator clicks both cancel buttons.
+  const deadline = AbortSignal.timeout(30_000)
   const upload = request(origin + rawUploadUrl, {
-    method: 'POST', signal: AbortSignal.timeout(30_000),
+    method: 'POST', signal: deadline,
     headers: { Origin: origin, Authorization: `Bearer ${lease}`, 'Content-Length': fileSize },
   })
-  // Host cancellation closes the socket. The durable receipt, not a transport
-  // error or a disappearing row, determines whether cancellation succeeded.
+  // A socket error alone never proves cancellation. Check the receipt normally,
+  // or the pending quit and successful cancellation when the service drains.
   upload.on('error', () => {})
   const closed = new Promise(resolve => upload.once('close', resolve))
   try {
     upload.write(Buffer.alloc(fileSize / 2, 65))
     await page.getByRole('button', { name: /正在传输/ }).click()
-    const panel = page.getByRole('dialog', { name: '正在传输' })
-    await text(panel, fileName).waitFor()
-    await panel.locator('progress[value]:not([value="0"])').waitFor()
-    await shot(page, 'control-transfer-active')
-    await button(panel, '取消传输').click()
-    const [response] = await Promise.all([
-      page.waitForResponse(new URL('/control/api/cancel', page.url()).href),
-      button(panel, '确认取消').click(),
+    const panel = page.getByRole('dialog')
+    const transfer = panel.getByRole('listitem').filter({ has: text(page, fileName) })
+    const progress = transfer.locator('progress[value]:not([value="0"])')
+    await progress.waitFor()
+    let quitResponse
+    let quitSettled = false
+    if (quitting) {
+      await button(panel, '关闭').click()
+      await button(page, '退出程序').click()
+      const quitUrl = new URL('/control/api/quit', page.url()).href
+      quitResponse = page.waitForResponse(quitUrl, { timeout: 25_000 })
+        .catch(() => null)
+        .finally(() => { quitSettled = true })
+      const [quit] = await Promise.all([
+        page.waitForRequest(quitUrl),
+        button(panel, '退出程序').click(),
+      ])
+      assert.equal(quit.method(), 'POST')
+      // The quit flow must reopen the live transfer list without another click.
+      await text(panel, '传输结束后将退出。关闭列表不会中断传输。').waitFor()
+      await progress.waitFor()
+    } else {
+      await shot(page, 'control-transfer-active')
+    }
+    await button(transfer, '取消传输').click()
+    const cancelUrl = new URL('/control/api/cancel', page.url()).href
+    assert(!upload.destroyed && !quitSettled)
+    const [pendingAtCancel, response] = await Promise.all([
+      page.waitForRequest(cancelUrl).then(req => req.method() === 'POST' && !quitSettled),
+      page.waitForResponse(cancelUrl),
+      button(transfer, '确认取消').click(),
     ])
+    assert(pendingAtCancel)
     assert(response.ok())
-    await text(panel, '当前没有传输任务').waitFor()
+    if (!quitting) await text(panel, '当前没有传输任务').waitFor()
     await closed
+    assert(!deadline.aborted)
+    if (quitting) {
+      const result = await quitResponse
+      assert(result?.ok())
+      assert.equal(await result.finished(), null)
+      assert.deepEqual(await readdir(inbox), before)
+      return
+    }
     const receipt = await fetch(`${origin}/t/upload-operation`, {
       headers: { Origin: origin, Authorization: `Bearer ${operationToken}` },
       redirect: 'error', signal: AbortSignal.timeout(10_000),
@@ -527,7 +560,10 @@ async function run() {
     await step('Offline QR fixture: keyboard, motion and theme', () => qrPreview(browser))
     await withDesktop(async (control, root) => {
       const quick = await step('Quick mode: loopback inbox, upload and cancel from desktop', () => quickInbox(browser, control))
-      await step('Quick mode: keep the selected inbox after saving mixed resources', () => checkQuickTarget(browser, root, quick))
+      const target = await step('Quick mode: keep the selected inbox after saving mixed resources', () => checkQuickTarget(browser, root, quick))
+      await step('Quick mode: cancel an active upload while quit is draining', () =>
+        cancelInboxTransfer(quick.page, quick.origin, target.path, target.destination, { quitting: true }))
+      await quick.page.close()
     })
     await withDesktop(async (control, root) => {
       const service = await step('Save settings and start the embedded service', () => startService(control, root))

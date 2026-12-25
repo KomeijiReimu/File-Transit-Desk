@@ -53,6 +53,7 @@ export function useHost(launchKey: string | null) {
   const notice = ref('')
   const locked = computed(() => Boolean(state.value?.running || state.value?.stopping))
   const busy = computed(() => Boolean(pending.value || connectionError.value))
+  const waitingForExit = computed(() => pending.value === 'quit' && locked.value)
 
   // Each profile owns its edits. Polling updates the live service, not the working copies.
   const preview = shallowRef<Settings>()
@@ -195,8 +196,9 @@ export function useHost(launchKey: string | null) {
     try {
       await operation()
     } catch (reason) {
+      if (action === 'quit') panel.value = undefined
       fail(reason)
-      if (!expired.value && (action === 'start' || action === 'stop' || action === 'link')) await refresh()
+      if (!expired.value && (action === 'start' || action === 'stop' || action === 'link' || action === 'quit')) await refresh()
     } finally {
       pending.value = undefined
       schedule()
@@ -204,7 +206,7 @@ export function useHost(launchKey: string | null) {
   }
 
   function open(next?: Panel, index = -1) {
-    if (pending.value) return
+    if (pending.value && !(waitingForExit.value && (!next || next === 'transfers'))) return
     if (locked.value && next && !['stop', 'quit', 'transfers', 'update'].includes(next)) return
     const profile = settings.value
     const resource = profile?.resources[index]
@@ -386,10 +388,13 @@ export function useHost(launchKey: string | null) {
 
   function quit() {
     return run('quit', async () => {
+      // The active count is only a snapshot. Keep transfer controls available
+      // until the server acknowledges that it has finished draining.
+      link.value = undefined
+      panel.value = locked.value ? 'transfers' : undefined
       await control.command('quit')
       exited.value = true
       panel.value = undefined
-      link.value = undefined
       state.value = undefined
       clearSession()
     })
@@ -418,7 +423,7 @@ export function useHost(launchKey: string | null) {
 
   return {
     state, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError, expired, exited,
-    selected, item, sharePath, panel, editing, startAfterSave,
+    selected, item, sharePath, panel, editing, startAfterSave, waitingForExit,
     acceptPending, ignorePending, offerImport, importCopy, importFile, importedPath, notice,
     refresh, open, switchMode, selectResource, editResource, setHost, save, generateLink, stop, quit, toggleIntegration,
   }

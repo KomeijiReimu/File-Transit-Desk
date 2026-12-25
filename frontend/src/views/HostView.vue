@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, ref } from 'vue'
+import { computed, inject, nextTick, ref } from 'vue'
 import { routerKey } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
 import ThemeSwitch from '@/design-system/ThemeSwitch.vue'
@@ -18,7 +18,7 @@ import '@/features/host/host.css'
 
 const {
   state, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError, expired, exited,
-  selected, item, sharePath, panel, editing, startAfterSave,
+  selected, item, sharePath, panel, editing, startAfterSave, waitingForExit,
   acceptPending, ignorePending, offerImport, importCopy, importFile, importedPath, notice,
   refresh, open, switchMode, selectResource, editResource, setHost, save, generateLink, stop, quit, toggleIntegration,
 } = useHost(takeLaunchKey())
@@ -28,6 +28,15 @@ if (router?.currentRoute.value.hash.startsWith('#key=')) void router.replace({ h
 
 const quick = computed(() => settings.value?.mode === 'quick')
 const fileInput = ref<HTMLInputElement>()
+const transferButton = ref<HTMLButtonElement>()
+async function closeTransfers() {
+  open()
+  // The original quit button is disabled while the server drains.
+  if (waitingForExit.value) {
+    await nextTick()
+    transferButton.value?.focus({ preventScroll: true })
+  }
+}
 const dragging = ref(false)
 function dragOver(event: DragEvent) {
   if (!event.dataTransfer?.types.includes('Files')) return
@@ -50,6 +59,7 @@ const blocked = computed(() => connectionError.value || (locked.value ? '请先�
 const hosts = computed(() => [...new Set(['127.0.0.1', ...state.value?.interfaces ?? [], '0.0.0.0', settings.value?.host || '127.0.0.1'])])
 const canStart = computed(() => !quick.value || settings.value?.resources.some(resource => shareKind(resource)))
 const actionLabel = computed(() => {
+  if (pending.value === 'quit') return '正在退出…'
   if (pending.value === 'start') return '正在启动…'
   if (pending.value === 'stop' || state.value?.stopping) return '正在停止…'
   if (locked.value) return quick.value ? '停止共享' : '停止服务'
@@ -157,7 +167,8 @@ const confirmation = computed(() => {
               </button>
             </template>
             <div class="hd-launcher">
-              <p v-if="locked" class="hd-lock"><HostIcon name="lock" :size="15" />请先停止服务，再修改设置。</p>
+              <p v-if="waitingForExit" class="hd-lock"><HostIcon name="power" :size="15" />正在等待当前传输完成。</p>
+              <p v-else-if="locked" class="hd-lock"><HostIcon name="lock" :size="15" />请先停止服务，再修改设置。</p>
               <div v-else-if="!quick && !state.adminConfigured" class="hd-row hd-setup">
                 <span>首次启动需设置管理员密码</span>
                 <button class="hd-inline" type="button" :disabled="busy" @click="open('settings')">去设置</button>
@@ -192,8 +203,9 @@ const confirmation = computed(() => {
         </div>
 
         <footer class="hd-bottom hd-row">
-          <button class="hd-activity" type="button" :disabled="busy" @click="open('transfers')">
-            <AppIcon name="pulse" />正在传输 <strong aria-live="polite">{{ connectionError ? '—' : state.active }}</strong>
+          <button ref="transferButton" class="hd-activity" type="button" :disabled="busy && !waitingForExit" @click="open('transfers')">
+            <AppIcon name="pulse" />{{ waitingForExit ? '查看传输' : '正在传输' }}
+            <strong v-if="!waitingForExit" aria-live="polite">{{ connectionError ? '—' : state.active }}</strong>
             <AppIcon name="chevron-down" :size="14" />
           </button>
           <div class="hd-bottom-actions">
@@ -207,7 +219,7 @@ const confirmation = computed(() => {
           :inbox="settings.mode === state.settings.mode ? state.inbox : ''" :blocked="blocked" @close="open()" @apply="editResource" />
         <ServiceSettings v-else-if="panel === 'settings'" :settings="settings" :state="state" :system="system" :pending="pending" :blocked="blocked"
           :error="error" :start="startAfterSave" :commit="value => save(startAfterSave, value)" @close="open()" @toggle="toggleIntegration" />
-        <HostTransfers v-else-if="panel === 'transfers'" @close="open()" @refresh="refresh" />
+        <HostTransfers v-else-if="panel === 'transfers'" :waiting-for-exit="waitingForExit" @close="closeTransfers" @refresh="refresh" />
         <ReleaseCheck v-else-if="panel === 'update'" :version="system?.version" @close="open()" />
         <HostDialog v-else-if="panel === 'import' && importFile" title="导入文件副本？" :pending="!!pending" @close="open()">
           <div class="hd-confirm">

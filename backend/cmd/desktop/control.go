@@ -259,7 +259,10 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 			return
 		}
 	case "quit":
+		// Do not acknowledge exit or tear down the control plane while a
+		// pending upload may still need the operator's cancellation.
 		defer c.quit()
+		err = c.engine.Close()
 	default:
 		reject(w, 404, "没有此操作。")
 		return
