@@ -36,7 +36,7 @@ func localizedHTTPError(status int, message string) string {
 	case 411:
 		return "请求缺少内容长度。"
 	case 413:
-		return "上传内容超出大小限制。"
+		return "请求内容超过大小限制。"
 	case 415:
 		return "不支持此内容类型。"
 	case 416:
@@ -45,14 +45,12 @@ func localizedHTTPError(status int, message string) string {
 		return "请求内容无法处理。"
 	case 429:
 		return "请求过于频繁，请稍后重试。"
-	case 500:
+	case 500, 502:
 		return "服务暂时不可用，请稍后重试。"
-	case 502:
-		return "上游服务响应异常。"
 	case 503:
 		return "服务暂时繁忙，请稍后重试。"
 	case 504:
-		return "上游服务响应超时。"
+		return "服务响应超时，请稍后重试。"
 	default:
 		return "请求无法完成，请稍后重试。"
 	}

@@ -72,7 +72,7 @@ func (s *Server) finishUploadLease(id int64, name string) {
 
 func (s *Server) completeRawUpload(c *fiber.Ctx, id int64, name, dirID, safeRel string) {
 	uploadDetail := fmt.Sprintf("目录 %s，路径 %s，上传 1 个文件", dirID, displayPath(safeRel))
-	useDetail := fmt.Sprintf("票据 #%d", id)
+	useDetail := fmt.Sprintf("上传授权 #%d", id)
 	if err := s.store.CompleteRawUpload(id, name, s.clientIP(c), uploadDetail, useDetail); err != nil {
 		// The no-replace publication already succeeded. Keep the successful raw
 		// response even if SQLite cannot confirm the receipt and audit transaction.

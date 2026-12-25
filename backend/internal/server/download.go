@@ -115,7 +115,7 @@ func (s *Server) downloadByLease(c *fiber.Ctx) error {
 		return fiber.ErrForbidden
 	}
 	if !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
-		s.criticalAudit("download_lease_resource_changed", s.clientIP(c), fmt.Sprintf("票据 #%d，目录 %s", lease.ID, lease.DirID))
+		s.criticalAudit("download_lease_resource_changed", s.clientIP(c), fmt.Sprintf("下载授权 #%d，目录 %s", lease.ID, lease.DirID))
 		return fiber.NewError(fiber.StatusForbidden, "共享内容已更改，请重新获取下载链接。")
 	}
 	if !dir.AllowDownload {
@@ -149,7 +149,11 @@ func (s *Server) downloadByLease(c *fiber.Ctx) error {
 		return fiber.ErrUnauthorized
 	}
 	if firstUse {
-		_ = s.store.Audit("download_lease_use", s.clientIP(c), fmt.Sprintf("首次使用%s下载票据，目录 %s，文件 %s", lease.Source, lease.DirID, displayPath(lease.Path)))
+		source := "登录后下载"
+		if lease.Source == "public_token" {
+			source = "通过分享链接下载"
+		}
+		_ = s.store.Audit("download_lease_use", s.clientIP(c), fmt.Sprintf("%s，目录 %s，文件 %s", source, lease.DirID, displayPath(lease.Path)))
 	}
 	if err := c.Download(full); err != nil {
 		return err

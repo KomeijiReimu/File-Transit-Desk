@@ -145,7 +145,7 @@ func (s *Server) verifyDownloadLeaseContent(c *fiber.Ctx, lease store.DownloadLe
 		s.afterDownloadFileHash()
 	}
 	if currentHash != lease.FileSHA256.String {
-		s.criticalAudit("download_lease_file_changed", s.clientIP(c), "下载票据内容哈希不匹配")
+		s.criticalAudit("download_lease_file_changed", s.clientIP(c), "文件内容与准备下载时不一致")
 		return nil, newCodedAPIError(fiber.StatusConflict, "download_file_changed", "文件内容已变化，请重新获取下载链接。")
 	}
 	return checkedInfo, nil

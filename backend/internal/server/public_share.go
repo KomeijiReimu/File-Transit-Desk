@@ -179,7 +179,7 @@ func (s *Server) createPublicUploadLease(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	s.criticalAudit("upload_lease_create", s.clientIP(c), fmt.Sprintf("公开令牌 #%d，目录 %s，路径 %s，文件 %s", t.ID, dir.ID, displayPath(safeRel), name))
+	s.criticalAudit("upload_lease_create", s.clientIP(c), fmt.Sprintf("分享链接 #%d，目录 %s，路径 %s，文件 %s", t.ID, dir.ID, displayPath(safeRel), name))
 	return c.JSON(resp)
 }
 
@@ -277,7 +277,7 @@ func (s *Server) createPublicDownloadLeaseRecord(c *fiber.Ctx) (store.DownloadLe
 		return lease, "", err
 	}
 	// 公开下载令牌在兑换下载票据时消耗一次次数；后续 Range 续传只校验票据，不重复扣次数。
-	s.criticalAudit("public_download_lease_create", s.clientIP(c), fmt.Sprintf("令牌 #%d，文件 %s", reserved.ID, displayPath(safePath)))
+	s.criticalAudit("public_download_lease_create", s.clientIP(c), fmt.Sprintf("分享链接 #%d，文件 %s", reserved.ID, displayPath(safePath)))
 	return lease, plain, nil
 }
 
@@ -301,9 +301,9 @@ func (s *Server) publicUpload(c *fiber.Ctx) error {
 	defer s.transfers.releaseUploadPermit(permitID)
 	t := initialToken
 	if err := s.store.ReserveMultipartUpload(permitID, t, contentLength, s.tokenUploadMaxBytes()); err != nil {
-		s.criticalAudit("token_denied", s.clientIP(c), "公开令牌不可用或已超出限制")
+		s.criticalAudit("token_denied", s.clientIP(c), "分享链接不可用或已超出限制")
 		if errors.Is(err, store.ErrTokenUploadLimitExceeded) {
-			s.criticalAudit("token_upload_denied", s.clientIP(c), fmt.Sprintf("公开令牌 #%d 容量不足", t.ID))
+			s.criticalAudit("token_upload_denied", s.clientIP(c), fmt.Sprintf("分享链接 #%d 剩余容量不足", t.ID))
 			return fiber.NewError(fiber.StatusRequestEntityTooLarge, "此上传链接的剩余容量不足。")
 		}
 		if errors.Is(err, store.ErrTokenNotUsable) {
@@ -331,14 +331,14 @@ func (s *Server) publicUpload(c *fiber.Ctx) error {
 	if errors.Is(err, errUploadRollbackUncertain) {
 		// Release only the transient reservation pin (deferred above). A
 		// possibly delivered upload must still consume the use and byte budget.
-		s.criticalAudit("token_upload_failed", s.clientIP(c), fmt.Sprintf("令牌 #%d：无法确认所有文件均已清除，保留本次用量。", t.ID))
+		s.criticalAudit("token_upload_failed", s.clientIP(c), fmt.Sprintf("分享链接 #%d：无法确认所有文件均已清除，保留本次用量。", t.ID))
 		return err
 	}
 	if err != nil {
 		s.releaseTokenUse(t.ID, contentLength, "public multipart upload")
 		s.criticalAudit("token_upload_failed", s.clientIP(c), fmt.Sprint(t.ID))
 		if errors.Is(err, store.ErrTokenUploadLimitExceeded) {
-			s.criticalAudit("token_upload_denied", s.clientIP(c), fmt.Sprintf("公开令牌 #%d 容量不足", t.ID))
+			s.criticalAudit("token_upload_denied", s.clientIP(c), fmt.Sprintf("分享链接 #%d 剩余容量不足", t.ID))
 			return fiber.NewError(fiber.StatusRequestEntityTooLarge, "此上传链接的剩余容量不足。")
 		}
 		return err
@@ -370,9 +370,9 @@ func (s *Server) reservePublicToken(c *fiber.Ctx, tokenType string, uploadBytes 
 	}
 	t, err := s.store.ReserveTokenUse(hash, tokenType, time.Now(), uploadBytes, s.tokenUploadMaxBytes())
 	if err != nil {
-		s.criticalAudit("token_denied", s.clientIP(c), "公开令牌不可用或已超出限制")
+		s.criticalAudit("token_denied", s.clientIP(c), "分享链接不可用或已超出限制")
 		if errors.Is(err, store.ErrTokenUploadLimitExceeded) {
-			s.criticalAudit("token_upload_denied", s.clientIP(c), fmt.Sprintf("公开令牌 #%d 容量不足", t.ID))
+			s.criticalAudit("token_upload_denied", s.clientIP(c), fmt.Sprintf("分享链接 #%d 剩余容量不足", t.ID))
 			return t, config.Dir{}, fiber.NewError(fiber.StatusRequestEntityTooLarge, "此上传链接的剩余容量不足。")
 		}
 		if errors.Is(err, store.ErrTokenNotUsable) {

@@ -147,10 +147,11 @@ func DeskChangeAccount(st *store.Store, admin string, in DeskAccountChange) erro
 }
 
 type DeskEvent struct {
-	Action    string    `json:"action"`
-	IP        string    `json:"ip"`
-	CreatedAt time.Time `json:"createdAt"`
-	Detail    string    `json:"detail"`
+	Action      string    `json:"action"`
+	ActionLabel string    `json:"actionLabel"`
+	IP          string    `json:"ip"`
+	CreatedAt   time.Time `json:"createdAt"`
+	Detail      string    `json:"detail"`
 }
 
 type DeskActivity struct {
@@ -169,7 +170,7 @@ func (r *Runtime) DeskActivity() (DeskActivity, error) {
 	}
 	events := make([]DeskEvent, 0, len(logs))
 	for _, entry := range logs {
-		events = append(events, DeskEvent{entry.Action, entry.IP, entry.CreatedAt, entry.Detail})
+		events = append(events, DeskEvent{Action: entry.Action, ActionLabel: actionLabel(entry.Action), IP: entry.IP, CreatedAt: entry.CreatedAt, Detail: entry.Detail})
 	}
 	return DeskActivity{sessions, events}, nil
 }
@@ -234,27 +235,24 @@ type DeskLink struct {
 	MaxUses   int        `json:"maxUses"`
 	Uses      int        `json:"uses"`
 	Valid     bool       `json:"valid"`
+	Revoked   bool       `json:"revoked"`
+	Reason    string     `json:"reason"`
 }
 
 func (r *Runtime) DeskLinks() ([]DeskLink, error) {
 	s := r.server
 	s.transferGateMu.RLock()
 	defer s.transferGateMu.RUnlock()
-	tokens, err := s.store.Tokens()
+	tokens, err := s.managedTokens()
 	if err != nil {
 		return nil, errors.New("无法读取分享链接。")
 	}
-	cfg, now := s.cfg(), time.Now()
 	out := make([]DeskLink, 0, len(tokens))
 	for _, t := range tokens {
-		if s.hostPausedID(t.DirID) {
-			continue
-		}
-		dto := tokenToDTO(t, now, mbToBytes(cfg.Tokens.UploadMaxMB))
-		dir, ok := cfg.Dir(t.DirID)
-		valid := dto.Valid && ok && s.matchesResourceBinding(t.ResourceFingerprint, dir) &&
-			(t.Type == "upload" && dir.AllowUpload || t.Type == "download" && dir.AllowDownload)
-		out = append(out, DeskLink{t.ID, t.Type, t.DirID, dto.ExpiresAt, t.MaxUses, t.Uses, valid})
+		out = append(out, DeskLink{
+			ID: t.ID, Type: t.Type, DirID: t.DirID, ExpiresAt: t.ExpiresAt,
+			MaxUses: t.MaxUses, Uses: t.Uses, Valid: t.Valid, Revoked: t.Revoked, Reason: t.Reason,
+		})
 	}
 	return out, nil
 }
@@ -273,6 +271,6 @@ func (r *Runtime) DeskRevoke(id int64) error {
 		}
 		return errors.New("无法撤销分享链接。")
 	}
-	s.criticalAudit("token_revoke", deskIP, "本机撤销令牌 #"+key)
+	s.criticalAudit("token_revoke", deskIP, "本机撤销分享链接 #"+key)
 	return nil
 }

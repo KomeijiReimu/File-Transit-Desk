@@ -81,13 +81,24 @@ func (s *Server) shareOrigins(c *fiber.Ctx) error {
 }
 
 func (s *Server) listTokens(c *fiber.Ctx) error {
-	tokens, err := s.store.Tokens()
+	tokens, err := s.managedTokens()
 	if err != nil {
 		return err
 	}
+	return c.JSON(tokens)
+}
+
+// Both management surfaces distinguish an exhausted link from one the
+// operator has revoked. The former can still have outstanding download URLs.
+func (s *Server) managedTokens() ([]tokenDTO, error) {
+	tokens, err := s.store.Tokens()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]tokenDTO, 0, len(tokens))
 	now := time.Now()
-	uploadMaxBytes := s.tokenUploadMaxBytes()
+	cfg := s.cfg()
+	uploadMaxBytes := mbToBytes(cfg.Tokens.UploadMaxMB)
 	for _, t := range tokens {
 		if s.hostPausedID(t.DirID) {
 			continue
@@ -98,14 +109,14 @@ func (s *Server) listTokens(c *fiber.Ctx) error {
 				dto.Valid = false
 				dto.Reason = "resource_binding_invalid"
 			} else {
-				dir, ok := s.cfg().Dir(t.DirID)
+				dir, ok := cfg.Dir(t.DirID)
 				if !ok {
 					dto.Valid = false
 					dto.Reason = "resource_unavailable"
 				} else if !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
 					dto.Valid = false
 					dto.Reason = "resource_binding_invalid"
-				} else if t.Type == "download" && !dir.AllowDownload || t.Type == "upload" && !dir.AllowUpload {
+				} else if !(t.Type == "download" && dir.AllowDownload || t.Type == "upload" && dir.AllowUpload) {
 					dto.Valid = false
 					dto.Reason = "permission_disabled"
 				}
@@ -113,7 +124,7 @@ func (s *Server) listTokens(c *fiber.Ctx) error {
 		}
 		out = append(out, dto)
 	}
-	return c.JSON(out)
+	return out, nil
 }
 
 func (s *Server) createToken(c *fiber.Ctx) error {
@@ -179,7 +190,7 @@ func (s *Server) createToken(c *fiber.Ctx) error {
 	if in.Type == "upload" {
 		publicURL = base + "/upload"
 	}
-	s.criticalAudit("token_create", s.clientIP(c), fmt.Sprintf("创建%s令牌 #%d", tokenTypeLabel(t.Type), t.ID))
+	s.criticalAudit("token_create", s.clientIP(c), fmt.Sprintf("创建%s链接 #%d", tokenTypeLabel(t.Type), t.ID))
 	return c.JSON(fiber.Map{"id": t.ID, "token": plain, "url": publicURL, "infoUrl": base + "/info"})
 }
 
@@ -243,7 +254,7 @@ func (s *Server) revokeToken(c *fiber.Ctx) error {
 		}
 		return err
 	}
-	s.criticalAudit("token_revoke", s.clientIP(c), "撤销令牌 #"+c.Params("id"))
+	s.criticalAudit("token_revoke", s.clientIP(c), "撤销分享链接 #"+c.Params("id"))
 	return c.JSON(fiber.Map{"ok": true})
 }
 
@@ -256,7 +267,7 @@ func (s *Server) deleteToken(c *fiber.Ctx) error {
 		}
 		return err
 	}
-	s.criticalAudit("token_delete", s.clientIP(c), "删除令牌 #"+c.Params("id"))
+	s.criticalAudit("token_delete", s.clientIP(c), "删除分享链接 #"+c.Params("id"))
 	return c.JSON(fiber.Map{"ok": true})
 }
 

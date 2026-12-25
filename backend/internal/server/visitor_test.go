@@ -322,6 +322,19 @@ func TestVisitorSelectivePublicLinkAndLimits(t *testing.T) {
 			if !strings.Contains(body, `"valid":false`) {
 				t.Fatalf("one-use link still active: %s", body)
 			}
+			links, err := rt.DeskLinks()
+			if err != nil || len(links) != 2 || links[0].Valid || links[0].Revoked || links[0].Reason != "exhausted" {
+				t.Fatalf("exhausted link must remain revocable: %+v, %v", links, err)
+			}
+			visitorRequest(t, rt, "GET", lease.URL, "", nil, http.StatusOK)
+			if err := rt.DeskRevoke(links[0].ID); err != nil {
+				t.Fatal(err)
+			}
+			visitorRequest(t, rt, "GET", lease.URL, "", nil, http.StatusUnauthorized)
+			links, err = rt.DeskLinks()
+			if err != nil || len(links) != 2 || links[0].Valid || !links[0].Revoked || links[0].Reason != "revoked" || !links[1].Valid {
+				t.Fatalf("expected only the selected link to be revoked: %+v, %v", links, err)
+			}
 		}
 	}
 	cookie, _ := visitTestSession(t, rt, "secret")

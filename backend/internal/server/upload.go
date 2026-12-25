@@ -116,7 +116,7 @@ func (s *Server) createUploadLease(c *fiber.Ctx) error {
 	}
 	_, safeRel, err := fsutil.ResolveForCreate(dir.Path, in.Path)
 	if err != nil {
-		s.criticalAudit("illegal_access", s.clientIP(c), fmt.Sprintf("目录 %s 上传票据路径校验失败", dir.ID))
+		s.criticalAudit("illegal_access", s.clientIP(c), fmt.Sprintf("目录 %s 的上传路径校验失败", dir.ID))
 		return fiber.ErrBadRequest
 	}
 	if err := s.checkUploadDiskReserve(c, dir.Path, in.FileSize); err != nil {
@@ -168,7 +168,7 @@ func (s *Server) uploadByLease(c *fiber.Ctx) error {
 		return fiber.ErrForbidden
 	}
 	if !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
-		s.criticalAudit("upload_lease_resource_changed", s.clientIP(c), fmt.Sprintf("票据 #%d，目录 %s", lease.ID, lease.DirID))
+		s.criticalAudit("upload_lease_resource_changed", s.clientIP(c), fmt.Sprintf("上传授权 #%d，目录 %s", lease.ID, lease.DirID))
 		return fiber.NewError(fiber.StatusForbidden, "上传目标已变化，请重新开始上传。")
 	}
 	ownerType, ownerID := uploadLeaseOwner(lease)
@@ -199,7 +199,7 @@ func (s *Server) uploadByLease(c *fiber.Ctx) error {
 		return err
 	}
 	savedName = resp.Files[0].Name
-	_ = s.store.Audit("upload_lease_use", s.clientIP(c), fmt.Sprintf("票据 #%d", lease.ID))
+	_ = s.store.Audit("upload_lease_use", s.clientIP(c), fmt.Sprintf("上传授权 #%d", lease.ID))
 	return c.JSON(resp)
 }
 
@@ -236,7 +236,7 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 		return uploadResponse{}, fiber.ErrForbidden
 	}
 	if !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
-		s.criticalAudit("upload_lease_resource_changed", s.clientIP(c), fmt.Sprintf("票据 #%d，目录 %s", lease.ID, lease.DirID))
+		s.criticalAudit("upload_lease_resource_changed", s.clientIP(c), fmt.Sprintf("上传授权 #%d，目录 %s", lease.ID, lease.DirID))
 		return uploadResponse{}, fiber.NewError(fiber.StatusForbidden, "上传目标已变化，请重新开始上传。")
 	}
 	contentLength := int64(c.Request().Header.ContentLength())
@@ -280,7 +280,7 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 		reservedToken, err := s.store.ReserveUploadQuota(lease, s.tokenUploadMaxBytes())
 		if err != nil {
 			if errors.Is(err, store.ErrTokenUploadLimitExceeded) {
-				s.criticalAudit("token_upload_denied", s.clientIP(c), fmt.Sprintf("上传票据 #%d 公开令牌容量不足", lease.ID))
+				s.criticalAudit("token_upload_denied", s.clientIP(c), fmt.Sprintf("上传授权 #%d 对应的分享链接剩余容量不足", lease.ID))
 				return uploadResponse{}, fiber.NewError(fiber.StatusRequestEntityTooLarge, "此上传链接的剩余容量不足。")
 			}
 			return uploadResponse{}, fiber.ErrForbidden

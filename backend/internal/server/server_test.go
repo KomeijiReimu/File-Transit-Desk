@@ -1082,7 +1082,7 @@ func TestAuditDTOStatusMatchesExactFailureClassificationAcrossRoutes(t *testing.
 		if entry.Success != (entry.Status == "ok") {
 			t.Fatalf("action %s success=%v status=%s", entry.Action, entry.Success, entry.Status)
 		}
-		if entry.Action == "token_download_failed" && entry.ActionLabel != "令牌下载失败" {
+		if entry.Action == "token_download_failed" && entry.ActionLabel != "通过分享链接下载失败" {
 			t.Fatalf("historical action label changed: %+v", entry)
 		}
 	}
@@ -2177,7 +2177,7 @@ func TestDownloadRangeAndLeaseSurviveSessionExpiry(t *testing.T) {
 	}
 	foundHashMismatch := false
 	for _, log := range logs {
-		if log.Action == "download_lease_file_changed" && strings.Contains(log.Detail, "内容哈希不匹配") {
+		if log.Action == "download_lease_file_changed" && strings.Contains(log.Detail, "文件内容与准备下载时不一致") {
 			foundHashMismatch = true
 		}
 	}
