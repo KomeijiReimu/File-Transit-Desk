@@ -127,6 +127,7 @@ describe('LoginView unavailable session state', () => {
     await wrapper.vm.$nextTick()
     expect(reconnect.attributes('disabled')).toBeDefined()
     expect(reconnect.attributes('aria-busy')).toBe('true')
+    expect(wrapper.get('[aria-live="polite"]').text()).toBe('正在重新连接。')
 
     await reconnect.trigger('click')
     expect(apiMocks.me).toHaveBeenCalledTimes(1)
@@ -139,7 +140,34 @@ describe('LoginView unavailable session state', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(true)
     expect(reconnect.attributes('disabled')).toBeUndefined()
     expect(document.activeElement).toBe(reconnect.element)
+    expect(wrapper.get('[aria-live="polite"]').text()).toBe('')
     wrapper.unmount()
+  })
+
+  it('preserves retry focus if the login navigation frame runs after a failed reconnect', async () => {
+    const destination = router.currentRoute.value.fullPath
+    const frames: FrameRequestCallback[] = []
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => frames.push(callback))
+    const wrapper = mountLogin()
+    try {
+      await router.replace('/share/focus-test')
+      for (const frame of frames.splice(0)) frame(0)
+      expect(document.activeElement).toBe(wrapper.get('[data-route-focus]').element)
+      await router.replace(destination)
+      await flushPromises()
+      expect(frames.length).toBeGreaterThan(0)
+      apiMocks.me.mockRejectedValueOnce(new ApiError('maintenance', 503))
+      const reconnect = wrapper.get('button')
+      await reconnect.trigger('click')
+      await flushPromises()
+      expect(document.activeElement).toBe(reconnect.element)
+      for (const frame of frames.splice(0)) frame(0)
+      expect(document.activeElement).toBe(reconnect.element)
+      expect(router.currentRoute.value.fullPath).toBe(destination)
+    } finally {
+      raf.mockRestore()
+      wrapper.unmount()
+    }
   })
 
   it('switches naturally to the normal login form when the service explicitly returns 401', async () => {

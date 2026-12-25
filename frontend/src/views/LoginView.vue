@@ -101,6 +101,7 @@ async function reconnect() {
     reconnectError.value = err instanceof ApiError ? err.message : '连接失败，请重试。'
   } finally {
     reconnecting.value = false
+    if (reconnectError.value) reconnectAnnouncement.value = ''
     if (authState.status === 'unavailable') {
       await nextTick()
       reconnectButton.value?.focus()

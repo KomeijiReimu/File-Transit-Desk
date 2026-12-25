@@ -36,13 +36,21 @@ const router = createRouter({
   ],
 })
 
-router.afterEach(async (to, from) => {
+router.afterEach(async (to, from, failure) => {
+  if (failure) return
   const title = typeof to.meta.title === 'string' ? to.meta.title : '文件传输台'
   document.title = title === '文件传输台' ? title : `${title} · 文件传输台`
   if (to.name === from.name) return
+  const previousFocus = document.activeElement
   await nextTick()
+  const main = document.querySelector<HTMLElement>('[data-route-focus]')
+  if (!main) return
   window.requestAnimationFrame(() => {
-    document.querySelector<HTMLElement>('[data-route-focus]')?.focus({ preventScroll: true })
+    // 仅在当前页面尚未接管焦点时兜底，不覆盖重连按钮、输入框或用户的新选择。
+    const active = document.activeElement
+    if (router.currentRoute.value !== to || !main.isConnected || main.contains(active)) return
+    if (active && active !== document.body && active !== previousFocus) return
+    main.focus({ preventScroll: true })
   })
 })
 
