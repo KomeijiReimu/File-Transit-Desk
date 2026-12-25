@@ -161,8 +161,23 @@ async function visitorMessages(browser, control, root) {
     const question = '请确认收到文件。'
     const answer = '文件已收到。'
     const field = { name: '消息内容', exact: true }
-    await room.getByRole('textbox', field).fill(question)
-    await tap(button(room, '发送消息'))
+    const composer = room.getByRole('textbox', field)
+    const send = button(room, '发送消息')
+    await tap(composer)
+    // Exercise a reduced editing viewport, not a physical phone keyboard.
+    await visitor.setViewportSize({ width: phone.width, height: 510 })
+    await composer.fill(question)
+    await shot(visitor, 'visitor-chat-compose', { fullPage: false })
+    assert(await composer.evaluate(el => el === document.activeElement))
+    for (const control of [composer, send]) {
+      assert(await control.evaluate(el => {
+        const r = el.getBoundingClientRect()
+        return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth
+          && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+      }))
+    }
+    await tap(send)
+    await visitor.setViewportSize(phone)
     await text(room, question).waitFor()
     await button(host, '消息').click()
     await text(panel, question).waitFor()

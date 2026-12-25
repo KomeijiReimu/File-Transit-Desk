@@ -162,8 +162,11 @@ export async function mobileWorkspace(page, desk, root, shot) {
   assert.equal(await recipients.inputValue(), target.id)
   assert.equal(await page.getByText('hidden.txt').count(), 0)
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), tap(send)])
-  // Keep the wrapping filename above the fold in both review screenshots.
-  const items = ['跨设备传输与收件位置核对-超长文件名自动换行-東京-Δοκιμή-café-📎-2026.txt', 'first.txt', 'second.txt']
+  const items = [
+    '跨设备传输与收件位置核对-超长文件名自动换行-東京-Δοκιμή-café-📎-2026.txt',
+    'photo-album-2026-12-25-family-holiday-trip-to-the-mountains-original.txt',
+    '收件清单-第三个文件-在窄屏上滚动到队尾后移除这条记录-20261225.txt',
+  ]
     .map(name => ({ name, mimeType: 'text/plain', buffer: Buffer.from(name) }))
   await chooser.setFiles(items)
   await page.waitForURL(url => url.pathname === '/upload' && (url.searchParams.get('dir') || url.searchParams.get('dirId')) === target.id)
@@ -187,8 +190,11 @@ export async function mobileWorkspace(page, desk, root, shot) {
   await shot(page, 'mobile-upload-batch-complete', { fullPage: false })
   await checkUploadViewport(page)
   await checkQueue('success')
+  // Reach the last action while every long name is still in the queue.
+  await button(record(items.at(-1)), '移除记录').scrollIntoViewIfNeeded()
+  await shot(page, 'mobile-upload-batch-end', { fullPage: false })
   // Removing a receipt is a local action, not deletion of the delivered file.
-  for (const [index, item] of items.entries()) {
+  for (const [index, item] of [...items].reverse().entries()) {
     assert.deepEqual(await readFile(join(drop, item.name)), item.buffer)
     const row = record(item)
     await tap(button(row, '移除记录'))
