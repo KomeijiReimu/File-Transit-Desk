@@ -4,7 +4,7 @@ import { request } from 'node:http'
 import { join } from 'node:path'
 import { chromium } from 'playwright'
 import { password, scratch, withDesktop } from './desktop.mjs'
-import { adminUsername, button, configure, confirmDelivery, connectDesk, dialog, importCopy, inboxLink, resource, setResource, startSharing, stopSharing } from './control.mjs'
+import { adminUsername, button, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, setResource, startSharing, stopSharing } from './control.mjs'
 import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
 import { mobileWorkspace } from './mobile.mjs'
 import { observeDirectory, observeUpload } from './timings.mjs'
@@ -627,16 +627,14 @@ async function exerciseQr(page, recording) {
   await previewDrop(page)
 }
 
-// Supply real files to Chromium's drag pipeline. The offline fixture never
-// imports them and the recording contains only these synthetic names.
-async function previewDrop(page) {
-  const folder = await mkdtemp(join(scratch, 'drag-'))
+// Exercise Chromium's file drag pipeline in both the offline recording and
+// the live desktop. Keep the source files until the dialog is resolved.
+async function dropFiles(page, files, { recording = false } = {}) {
   const session = await page.context().newCDPSession(page)
   try {
-    const names = ['行程安排.txt', 'packing-list.txt']
-    const files = names.map(name => join(folder, name))
-    for (const file of files) await writeFile(file, 'demo', { flag: 'wx' })
-    const box = await page.locator('.hd-dropzone').boundingBox()
+    const target = page.locator('.hd-dropzone')
+    await target.scrollIntoViewIfNeeded()
+    const box = await target.boundingBox()
     const drag = type => session.send('Input.dispatchDragEvent', {
       type, x: box.x + box.width / 2, y: box.y + box.height / 2,
       data: { items: [], files, dragOperationsMask: 1 },
@@ -644,33 +642,55 @@ async function previewDrop(page) {
     await drag('dragEnter')
     await drag('dragOver')
     await page.locator('.hd-library.is-dragging').waitFor()
-    await page.waitForTimeout(700)
+    if (recording) await page.waitForTimeout(700)
     await drag('drop')
+    await dialog(page, '导入文件').waitFor()
+  } finally {
+    await session.detach()
+  }
+}
+
+async function previewDrop(page) {
+  const folder = await mkdtemp(join(scratch, 'drag-'))
+  try {
+    const names = ['行程安排.txt', 'packing-list.txt']
+    const files = names.map(name => join(folder, name))
+    for (const file of files) await writeFile(file, 'demo', { flag: 'wx' })
+    await dropFiles(page, files, { recording: true })
     const modal = dialog(page, '导入文件')
-    await modal.waitFor()
     for (const name of names) await modal.getByText(name, { exact: false }).waitFor()
     await page.waitForTimeout(900)
     await button(modal, '取消').click()
     await modal.waitFor({ state: 'hidden' })
     assert.equal(await page.locator('.hd-item').count(), 1)
   } finally {
-    await session.detach()
     await rm(folder, { recursive: true, force: true })
   }
 }
 
-async function importedDownload(browser, desk) {
-  // The mobile workspace has stopped. Use its existing loopback binding and
-  // visitor profile without changing the mixed-resource/quit fixture.
+async function importedDownload(browser, desk, { dropRoot } = {}) {
   const item = file('outgoing.txt', 'Desktop to visitor — 文件副本\n')
   await configure(desk, 'password')
-  const id = await importCopy(desk, item)
+  const { page } = desk
+  if (dropRoot) {
+    const source = join(dropRoot, item.name)
+    await writeFile(source, item.buffer, { flag: 'wx' })
+    await dropFiles(page, [source])
+  } else {
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser'), button(page, '拖入文件，或点此导入副本').click(),
+    ])
+    await chooser.setFiles(item)
+  }
+  const id = await confirmImportCopy(desk, item)
+  if (dropRoot) await rm(join(dropRoot, item.name)) // Download must come from the saved copy.
   const issued = desk.issued
   await startSharing(desk)
   const visitor = await newPage(browser, phone)
   try {
     await downloadCopy(visitor, desk.origin, item, id)
     assert.equal(desk.issued, issued)
+    if (dropRoot) report.at(-1).dragImport = { sourceRemoved: true, matchedBytes: item.buffer.length }
   } finally {
     await visitor.close()
   }
@@ -829,6 +849,7 @@ async function uploadAcrossNavigation(page, service) {
     await text(dock, batch[0].name).waitFor()
     assert.equal(await cancel.getAttribute('aria-description'), batch[0].name)
     const bar = dock.getByRole('progressbar', { name: '总上传进度' })
+    await text(dock, '总进度').waitFor()
     assert.deepEqual((await dock.innerText()).match(/\d+%/g), [`${await bar.getAttribute('aria-valuenow')}%`])
     await shot(page, 'tasks-active')
     // Hold a native pointer press across the queue transition. Releasing at
@@ -990,10 +1011,13 @@ async function oneTimeShare(browser, admin, service, kind) {
   const panel = admin.locator('.file-share-panel')
   await panel.locator('select').selectOption(service.origin)
   await panel.getByLabel(/可用次数/).fill('1')
+  const localOnly = text(panel, '这个地址只能在本机打开。')
+  await localOnly.waitFor()
   if (kind === 'download') await shot(admin, 'share-settings')
   await panel.locator('button[type=submit]').click()
   const share = new URL(await panel.locator('input[readonly]').inputValue())
   assert(share.origin === service.origin && /^\/share\/[^/]+$/.test(share.pathname))
+  assert(await localOnly.isVisible())
   await button(panel, '关闭').click()
   await panel.waitFor({ state: 'hidden' })
   const page = await newPage(browser, phone, 'dark')
@@ -1089,6 +1113,16 @@ async function run() {
       })
       await admin.close()
     })
+    await step('Desktop: drop a file, confirm import and download the copy after removing the source', () =>
+      withDesktop(async (control, root) => {
+        const page = await newPage(browser)
+        try {
+          const desk = await connectDesk(page, control, root)
+          await importedDownload(browser, desk, { dropRoot: root })
+        } finally {
+          await page.close()
+        }
+      }))
     await step('Visitor: opt-in chat, two-way messages without IPs and restart cleanup', () =>
       withDesktop((control, root) => visitorMessages(browser, control, root)))
     await step('Desktop: touch target sizes, label edges and reduced motion', () =>

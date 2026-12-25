@@ -159,12 +159,8 @@ export async function confirmDelivery({ page, inbox }, name) {
   await panel.waitFor({ state: 'hidden' })
 }
 
-export async function importCopy(desk, item) {
+export async function confirmImportCopy(desk, item) {
   const { page, api } = desk
-  const [chooser] = await Promise.all([
-    page.waitForEvent('filechooser'), button(page, '拖入文件，或点此导入副本').click(),
-  ])
-  await chooser.setFiles(item)
   const form = dialog(page, '导入文件')
   await form.getByRole('listitem').filter({ hasText: item.name }).waitFor()
   const matches = entry => entry.id && entry.type === 'file' && entry.name === item.name && entry.allowDownload && !entry.allowUpload
