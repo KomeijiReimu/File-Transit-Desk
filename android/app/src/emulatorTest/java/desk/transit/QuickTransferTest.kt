@@ -93,7 +93,7 @@ class QuickTransferTest {
     private enum class Failure {
         HTTP_400_FORMAT, HTTP_400_STREAM, HTTP_400_READ, HTTP_400_SIZE, HTTP_400,
         HTTP_401, HTTP_403, HTTP_404, HTTP_409, HTTP_411, HTTP_413, HTTP_429, HTTP_5XX, HTTP_OTHER,
-        NETWORK_TIMEOUT, IO, PERMISSION, JSON, ASSERTION, UNEXPECTED,
+        NETWORK_TIMEOUT, UI_TIMEOUT, IO, PERMISSION, JSON, ASSERTION, UNEXPECTED,
     }
 
     private class HttpFailure(val category: Failure) : Exception()
@@ -173,6 +173,7 @@ class QuickTransferTest {
             val category = when (error) {
                 is HttpFailure -> error.category
                 is java.net.SocketTimeoutException -> Failure.NETWORK_TIMEOUT
+                is ComposeTimeoutException -> Failure.UI_TIMEOUT
                 is java.io.IOException -> Failure.IO
                 is SecurityException -> Failure.PERMISSION
                 is org.json.JSONException -> Failure.JSON
@@ -230,6 +231,14 @@ class QuickTransferTest {
         ui.waitForIdle()
     }
 
+    private enum class CaptureStep {
+        WAIT_CARD, CARD, OBSERVE, WAIT_IDLE, WAIT_WINDOW, FIXTURE, FRAME, PIXELS, ENCODE, RECEIPT,
+    }
+
+    private fun captureStep(part: CaptureStep) {
+        report.appendText("cycle=$cycle phase=$currentPhase captureStep=$part\n")
+    }
+
     private fun assertLoopbackCard() {
         check(state.running && !state.stopping && state.host == "127.0.0.1" && state.addresses == listOf(base))
         ui.onNodeWithText("共享中").assertIsDisplayed()
@@ -240,23 +249,29 @@ class QuickTransferTest {
         ui.onNodeWithText("网络设置").assertIsEnabled().assertHasClickAction()
     }
 
-    private fun assertNoQr() {
-        ui.onNodeWithContentDescription("局域网共享二维码", useUnmergedTree = true).assertDoesNotExist()
-        ui.onNodeWithContentDescription("临时链接二维码", useUnmergedTree = true).assertDoesNotExist()
-        ui.onNodeWithText("同一网络下扫码连接", useUnmergedTree = true).assertDoesNotExist()
-    }
+    private val qr = hasContentDescription("局域网共享二维码") or hasContentDescription("临时链接二维码") or
+        hasText("同一网络下扫码连接")
 
-    private fun checkNoQrWhileVisible(anchor: () -> Unit) {
-        // QrTile generates the bitmap on Dispatchers.Default, outside Compose's
-        // test clock. Require the expected screen across several real frames.
+    private fun assertNoQr() = ui.onAllNodes(qr, useUnmergedTree = true).assertCountEquals(0)
+
+    private fun checkNoQrWhileVisible(anchor: SemanticsMatcher, assertScreen: () -> Unit) {
+        // Never retry a failed assertion. Check all controls before and after
+        // observation; sample the anchor and forbidden nodes in ONE tree per
+        // frame instead of repeatedly synchronizing every control in waitUntil.
+        assertScreen()
+        assertNoQr()
+        if (currentPhase == Phase.SCREENSHOT) captureStep(CaptureStep.OBSERVE)
         val begin = SystemClock.elapsedRealtime()
         var observations = 0
+        val sample = ui.onAllNodes(anchor or qr, useUnmergedTree = true)
         ui.waitUntil(timeoutMillis = 10_000) {
-            anchor()
-            assertNoQr()
+            val nodes = sample.fetchSemanticsNodes()
+            check(nodes.size == 1 && anchor.matches(nodes.first()) && !qr.matches(nodes.first()))
             observations += 1
             observations >= 3 && SystemClock.elapsedRealtime() - begin >= 1_500
         }
+        assertScreen()
+        assertNoQr()
     }
 
     private fun copyLoopbackAddress() {
@@ -340,25 +355,32 @@ class QuickTransferTest {
     // Include the actual settings dialog and app window, but only on an
     // emulator with our app in front, synthetic data and a loopback listener.
     private fun screenshot(name: String) {
+        captureStep(CaptureStep.WAIT_IDLE)
         ui.waitForIdle()
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         check(Build.HARDWARE in setOf("ranchu", "goldfish"))
-        ui.waitUntil(timeoutMillis = 5_000) {
-            automation.rootInActiveWindow?.packageName?.toString() == app.packageName
-        }
+        captureStep(CaptureStep.WAIT_WINDOW)
+        fun appInFront() = automation.rootInActiveWindow?.packageName?.toString() == app.packageName
+        ui.waitUntil(timeoutMillis = 10_000) { appInFront() }
+        captureStep(CaptureStep.FIXTURE)
         check(state.host == "127.0.0.1" && !state.autoHost && state.link == null && !state.passwordRequired)
         check(state.addresses.all { it == base } && state.interfaces.all { it == "127.0.0.1" || it.startsWith("10.0.2.") })
         check(state.exportFolder == null && state.importFolder == null && state.error == null)
-        check(state.files.single().name == "fixture.txt" && state.sessions.isEmpty() && state.messages.isEmpty())
+        check(state.files.singleOrNull()?.name == "fixture.txt" && state.sessions.isEmpty() && state.messages.isEmpty())
         when (name) {
             "compose", "visitor" -> check(cycle == 1 && state.running && state.incoming.isEmpty())
             "inbox" -> check(cycle == 5 && state.canStart && darkPreference() == true &&
                 state.incoming.sorted() == List(5) { "inbound-$it.txt" })
             else -> error("Unexpected capture")
         }
+        captureStep(CaptureStep.FRAME)
+        check(appInFront())
         val image = checkNotNull(automation.takeScreenshot())
         try {
+            check(appInFront())
+            captureStep(CaptureStep.PIXELS)
             if (name == "inbox") checkDarkPixels(image)
+            captureStep(CaptureStep.ENCODE)
             val digest = MessageDigest.getInstance("SHA-256")
             val file = File(app.filesDir, "acceptance-$runId-$name.png")
             check(file.createNewFile())
@@ -367,6 +389,7 @@ class QuickTransferTest {
             }
             // Only attest the bytes after all fixture checks and a successful
             // close. This private receipt is not part of the uploaded log.
+            captureStep(CaptureStep.RECEIPT)
             val hash = digest.digest().joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
             report.appendText("capture=$runId:$cycle:$name:$hash\n")
         } finally {
@@ -639,7 +662,7 @@ class QuickTransferTest {
         val link = checkNotNull(state.link)
         if (cycle == 1 && currentPhase == Phase.UPLOAD_TOKEN) step(Phase.LOCAL_LINK) {
             ui.waitUntil(timeoutMillis = 5_000) { ui.onAllNodesWithText("复制链接").fetchSemanticsNodes().isNotEmpty() }
-            checkNoQrWhileVisible {
+            checkNoQrWhileVisible(hasText("复制链接")) {
                 check(state.link == link && state.host == "127.0.0.1")
                 ui.onNodeWithText("复制链接").assertIsDisplayed().assertIsEnabled().assertHasClickAction()
             }
@@ -872,7 +895,7 @@ class QuickTransferTest {
             await { state.canStart && state.autoHost && state.port == 17879 && state.host != "127.0.0.1" }
             desk.setNetwork("127.0.0.1", 17878)
             await { state.canStart && state.host == "127.0.0.1" && !state.autoHost && state.port == 17878 }
-            checkNoQrWhileVisible {
+            checkNoQrWhileVisible(hasText("开启后仅本机可访问")) {
                 ui.onNodeWithText("开启共享").assertIsDisplayed().assertIsEnabled()
                 ui.onNodeWithText("开启后仅本机可访问").assertIsDisplayed()
                 ui.onNodeWithTag("copy-address").assertDoesNotExist()
@@ -914,7 +937,12 @@ class QuickTransferTest {
             }
             if (round == 0) {
                 step(Phase.SCREENSHOT) {
-                    checkNoQrWhileVisible(::assertLoopbackCard)
+                    captureStep(CaptureStep.WAIT_CARD)
+                    ui.waitUntil(timeoutMillis = 10_000) {
+                        ui.onAllNodesWithTag("copy-address").fetchSemanticsNodes().isNotEmpty()
+                    }
+                    captureStep(CaptureStep.CARD)
+                    checkNoQrWhileVisible(hasTestTag("copy-address"), ::assertLoopbackCard)
                     screenshot("compose")
                 }
                 step(Phase.VISITOR_SCREEN) {
