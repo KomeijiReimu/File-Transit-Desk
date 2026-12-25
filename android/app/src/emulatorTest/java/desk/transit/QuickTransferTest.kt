@@ -8,7 +8,11 @@ import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.graphics.Bitmap
+import android.os.StatFs
 import android.provider.MediaStore
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -16,8 +20,12 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.channels.SocketChannel
+import java.nio.file.Files
 import mobile.Mobile
 import org.json.JSONObject
 import org.junit.Rule
@@ -39,11 +47,13 @@ class QuickTransferTest {
     private val base = "http://127.0.0.1:17878"
     private val report get() = File(app.filesDir, "acceptance-checks.txt")
     private var cycle = 0
+    private var currentPhase = Phase.READY
 
     private enum class Phase {
         READY, SCREENSHOT, IMPORT, START, HEALTH, QUICK_GUARD, OLD_TOKEN, UPLOAD_TOKEN,
-        RAW_LEASE, RAW_UPLOAD, RAW_RECEIPT, MULTIPART, INBOX, DOWNLOAD_TOKEN, DOWNLOAD_LEASE,
+        RAW_LEASE, RAW_UPLOAD, RAW_VALIDATE, RAW_RECEIPT, RAW_FAILURE_RECEIPT, MULTIPART, INBOX, DOWNLOAD_TOKEN, DOWNLOAD_LEASE,
         DOWNLOAD, INBOX_UI, STOP_UI, STOP_NOTIFICATION, STOPPED, GOROUTINES,
+        PAUSE_OPEN, PAUSE_LEASE, PAUSE_SEND, PAUSE_REGISTER, DRAIN, CONFIRM_CANCEL,
     }
 
     private enum class Failure {
@@ -54,9 +64,71 @@ class QuickTransferTest {
 
     private class HttpFailure(val category: Failure) : Exception()
 
+    private enum class Probe {
+        SPACE_BYTES, DIRECTORY, CREATE, WRITE, CHMOD, HARDLINK, CLOSE, REMOVE_LINK, REMOVE_FILE, REMOVE_DIR,
+    }
+
+    // Diagnostic only. Never touch the real inbox, and never make the transfer
+    // test conditional on storage features (including hard-link support).
+    private fun probeStorage() {
+        val results = mutableListOf<String>()
+        fun <T : Any> probe(name: Probe, action: () -> T): T? {
+            return try {
+                val value = action()
+                val suffix = if (value is Long) " value=$value" else ""
+                results.add("probe=$name ok$suffix")
+                value
+            } catch (e: Exception) {
+                val errno = (e as? ErrnoException)?.errno ?: (e.cause as? ErrnoException)?.errno ?: 0
+                results.add("probe=$name failed errno=$errno")
+                null
+            }
+        }
+        probe(Probe.SPACE_BYTES) { StatFs(app.filesDir.path).availableBytes }
+        val directory = probe(Probe.DIRECTORY) { Files.createTempDirectory(app.filesDir.toPath(), "probe-") }
+        if (directory != null) {
+            val staged = directory.resolve("staged")
+            val sibling = directory.resolve("sibling")
+            try {
+                val fd = probe(Probe.CREATE) {
+                    Os.open(staged.toString(), OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL, 0x180)
+                }
+                if (fd != null) {
+                    var linked = false
+                    try {
+                        probe(Probe.WRITE) {
+                            check(Os.write(fd, payload, 0, payload.size) == payload.size)
+                            check(Os.fstat(fd).st_size == payload.size.toLong())
+                        }
+                        probe(Probe.CHMOD) {
+                            Os.fchmod(fd, 0x180) // 0600, as in the host's staging path.
+                            check((Os.fstat(fd).st_mode and 0x1ff) == 0x180)
+                        }
+                        probe(Probe.HARDLINK) {
+                            Os.link(staged.toString(), sibling.toString())
+                            linked = true
+                            check(Files.isSameFile(staged, sibling))
+                        }
+                    } finally {
+                        probe(Probe.CLOSE) { Os.close(fd) }
+                        if (linked) probe(Probe.REMOVE_LINK) { Files.delete(sibling) }
+                        probe(Probe.REMOVE_FILE) { Files.delete(staged) }
+                    }
+                }
+            } finally {
+                probe(Probe.REMOVE_DIR) { Files.delete(directory) }
+            }
+        }
+        for (name in listOf(Probe.WRITE, Probe.CHMOD, Probe.HARDLINK)) {
+            if (results.none { it.startsWith("probe=$name ") }) results.add("probe=$name skipped")
+        }
+        runCatching { report.appendText(results.joinToString("\n", postfix = "\n")) }
+    }
+
     // Never attach raw failures as causes: HTTP, JSON and Compose exceptions can
     // include credentials, private paths or a complete semantics tree.
     private fun <T> step(phase: Phase, action: () -> T): T {
+        currentPhase = phase
         val label = "cycle=$cycle phase=$phase"
         report.appendText("$label started\n")
         return try {
@@ -118,7 +190,7 @@ class QuickTransferTest {
 
     private fun request(
         path: String, body: ByteArray? = null, type: String = "application/json",
-        status: Int = 200, bearer: String? = null,
+        status: Int = 200, bearer: String? = null, phase: Phase = currentPhase,
     ): ByteArray {
         check(path.startsWith('/') && !path.startsWith("//"))
         val connection = URL(base + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection
@@ -135,11 +207,29 @@ class QuickTransferTest {
                 connection.setRequestProperty("Content-Type", type)
                 connection.outputStream.use { it.write(body) }
             }
-            if (connection.responseCode != status) throw HttpFailure(classify(connection))
+            val code = connection.responseCode
+            report.appendText("cycle=$cycle phase=$phase http=${code.takeIf { it in 100..599 } ?: 0}\n")
+            if (code != status) throw HttpFailure(classify(connection))
             return if (status >= 400) byteArrayOf() else connection.inputStream.use { it.readBytes() }
         } finally {
             connection.disconnect()
         }
+    }
+
+    private fun receipt(ticket: JSONObject, phase: Phase): JSONObject {
+        val bytes = request("/t/upload-operation", bearer = ticket.getString("operationToken"), phase = phase)
+        val receipt = JSONObject(bytes.decodeToString())
+        val state = when (receipt.optString("state")) {
+            "ready" -> "READY"
+            "uploading" -> "UPLOADING"
+            "committing" -> "COMMITTING"
+            "completed" -> "COMPLETED"
+            "failed" -> "FAILED"
+            "cancelled" -> "CANCELLED"
+            else -> "UNKNOWN"
+        }
+        report.appendText("cycle=$cycle phase=$phase state=$state\n")
+        return receipt
     }
 
     private fun verifyUpload(response: JSONObject, name: String) {
@@ -161,15 +251,28 @@ class QuickTransferTest {
                 check(it.getString("lease").isNotBlank() && it.getString("operationToken").isNotBlank())
             }
         }
-        val finalName = step(Phase.RAW_UPLOAD) {
-            val bytes = request(ticket.getString("rawUploadUrl"), payload, "application/octet-stream",
-                bearer = ticket.getString("lease"))
+        val bytes = step(Phase.RAW_UPLOAD) {
+            try {
+                request(ticket.getString("rawUploadUrl"), payload, "application/octet-stream",
+                    bearer = ticket.getString("lease"))
+            } catch (original: Exception) {
+                // A read-only receipt can distinguish a failure before redemption
+                // from a failed/uncertain commit. Never retry or mask the POST.
+                try {
+                    receipt(ticket, Phase.RAW_FAILURE_RECEIPT)
+                } catch (_: Exception) {
+                    runCatching { report.appendText("cycle=$cycle phase=RAW_FAILURE_RECEIPT state=UNAVAILABLE\n") }
+                }
+                throw original
+            }
+        }
+        val finalName = step(Phase.RAW_VALIDATE) {
             val response = JSONObject(bytes.decodeToString())
             verifyUpload(response, name)
             response.getString("fileName").also { check(it == name) }
         }
         step(Phase.RAW_RECEIPT) {
-            val receipt = JSONObject(request("/t/upload-operation", bearer = ticket.getString("operationToken")).decodeToString())
+            val receipt = receipt(ticket, Phase.RAW_RECEIPT)
             check(receipt.getString("state") == "completed" && receipt.getString("fileName") == finalName)
         }
     }
@@ -179,6 +282,50 @@ class QuickTransferTest {
             "Content-Type: text/plain\r\n\r\n").toByteArray() + payload + "\r\n--fixture--\r\n".toByteArray()
         val bytes = request("$upload/upload", multipart, "multipart/form-data; boundary=fixture")
         verifyUpload(JSONObject(bytes.decodeToString()), name)
+    }
+
+    private val pausedName = "paused.txt"
+
+    private fun pauseUpload(socket: SocketChannel, upload: String) {
+        val size = 8 * 1024 * 1024
+        val lease = step(Phase.PAUSE_LEASE) {
+            val body = JSONObject().put("fileName", pausedName).put("fileSize", size)
+                .put("operationId", "paused-$cycle").toString().toByteArray()
+            val ticket = JSONObject(request("$upload/upload-lease", body).decodeToString())
+            check(ticket.getString("rawUploadUrl") == "/t/upload-raw-by-lease")
+            ticket.getString("lease").also { check(it.matches(Regex("[A-Za-z0-9_-]+"))) }
+        }
+        step(Phase.PAUSE_SEND) {
+            socket.socket().connect(InetSocketAddress("127.0.0.1", 17878), 5000)
+            socket.configureBlocking(false)
+            val headers = "POST /t/upload-raw-by-lease HTTP/1.1\r\nHost: 127.0.0.1:17878\r\n" +
+                "Content-Type: application/octet-stream\r\nContent-Length: $size\r\n" +
+                "Authorization: Bearer $lease\r\nConnection: close\r\n\r\n"
+            val bytes = ByteBuffer.wrap(headers.toByteArray(Charsets.US_ASCII) + ByteArray(128 * 1024))
+            ui.waitUntil(timeoutMillis = 10_000) {
+                socket.write(bytes)
+                !bytes.hasRemaining()
+            }
+        }
+        step(Phase.PAUSE_REGISTER) {
+            await { state.running && state.transfers.any { it.fileName == pausedName && it.canCancel && it.total == size.toLong() } }
+            ui.onNodeWithContentDescription("取消上传：$pausedName").assertIsEnabled()
+        }
+    }
+
+    private fun cancelDuringDrain() {
+        step(Phase.DRAIN) {
+            await { state.draining && !state.busy && state.transfers.any { it.fileName == pausedName && it.canCancel } }
+            check(!state.running && !state.canStart && state.serviceId != null)
+            ui.onNodeWithText("停止服务").assertIsNotEnabled()
+            ui.onNodeWithText("生成收件链接").assertIsNotEnabled()
+            ui.onNodeWithContentDescription("取消上传：$pausedName").assertIsEnabled().performClick()
+        }
+        step(Phase.CONFIRM_CANCEL) {
+            ui.onNodeWithText("取消上传？").assertIsDisplayed()
+            check(state.draining && state.transfers.any { it.fileName == pausedName && it.canCancel })
+            ui.onNodeWithText("取消上传").assertIsEnabled().performClick()
+        }
     }
 
     private fun token(id: String, kind: String): String {
@@ -228,6 +375,7 @@ class QuickTransferTest {
                 check(image.compress(Bitmap.CompressFormat.PNG, 100, it))
             }
         }
+        probeStorage()
         step(Phase.IMPORT) { importFixture() }
         var previous: String? = null
         var previousStop: PendingIntent? = null
@@ -272,21 +420,32 @@ class QuickTransferTest {
             }
             step(Phase.DOWNLOAD) { check(url.startsWith("/t/") && request(url).contentEquals(payload)) }
             step(Phase.INBOX_UI) { await { name in state.incoming && state.link == null } }
-            if (round % 2 == 0) step(Phase.STOP_UI) {
-                ui.onNodeWithText("停止服务").assertIsEnabled().performClick()
-            } else step(Phase.STOP_NOTIFICATION) {
-                checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent).send()
-            }
-            step(Phase.STOPPED) {
-                await {
-                    val snapshot = state
-                    if (snapshot.serviceId != null) check(!snapshot.canStart)
-                    !snapshot.running && !snapshot.stopping && !snapshot.busy && snapshot.serviceId == null &&
-                        foreground == null && serviceGone()
+            // Keep the third cycle's incomplete request open until destruction:
+            // closing the client first would mask a host-side cancellation failure.
+            val paused = if (round == 2) step(Phase.PAUSE_OPEN) { SocketChannel.open() } else null
+            paused.use { socket ->
+                if (socket != null) pauseUpload(socket, upload)
+                if (round % 2 == 0) step(Phase.STOP_UI) {
+                    ui.onNodeWithText("停止服务").assertIsEnabled().performClick()
+                } else step(Phase.STOP_NOTIFICATION) {
+                    checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent).send()
                 }
-                check(state.canStart)
-                ui.onNodeWithText("启动服务").assertIsEnabled()
-                check(state.error == null && state.addresses.isEmpty() && state.active == 0 && state.transfers.isEmpty())
+                if (socket != null) cancelDuringDrain()
+                step(Phase.STOPPED) {
+                    await {
+                        val snapshot = state
+                        if (snapshot.serviceId != null) check(!snapshot.canStart)
+                        !snapshot.running && !snapshot.stopping && !snapshot.busy && snapshot.serviceId == null &&
+                            foreground == null && serviceGone()
+                    }
+                    check(state.canStart)
+                    ui.onNodeWithText("启动服务").assertIsEnabled()
+                    check(state.error == null && state.addresses.isEmpty() && state.active == 0 && state.transfers.isEmpty())
+                    if (socket != null) {
+                        check(socket.isOpen && pausedName !in state.incoming)
+                        check(!File(app.filesDir, "transit/inbox/$pausedName").exists())
+                    }
+                }
             }
             step(Phase.GOROUTINES) {
                 // Allow one-time runtime workers to warm up, then bound any residual growth.
