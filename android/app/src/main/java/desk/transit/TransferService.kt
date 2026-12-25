@@ -63,12 +63,17 @@ class TransferService : Service() {
             while (isActive) {
                 val state = desk.state.value
                 if (state.serviceId != id || !state.ready || (!state.running && !state.draining)) break
-                val address = state.addresses.firstOrNull { it.isNotBlank() } ?: "共享已开启"
+                val address = state.addresses.firstOrNull { it.isNotBlank() }
+                val access = when {
+                    state.host != Loopback -> address ?: "共享已开启"
+                    address == null -> "仅本机可访问"
+                    else -> "仅本机可访问 · $address"
+                }
                 val status = when {
                     state.draining && state.active > 0 -> "正在等待 ${state.active} 项传输完成"
                     state.stopping -> "正在停止共享…"
-                    state.active == 0 -> address
-                    else -> "$address · ${state.active} 项传输中"
+                    state.active == 0 -> access
+                    else -> "$access · ${state.active} 项传输中"
                 }
                 if (previous != status) {
                     runCatching { notifications.notify(NOTIFICATION, notification(status)) }
