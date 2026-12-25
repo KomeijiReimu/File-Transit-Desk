@@ -71,6 +71,29 @@ describe('ChatMessageList', () => {
     wrapper.unmount()
   })
 
+  it('only marks the start of history after fetching the last older page', async () => {
+    const wrapper = mount(ChatMessageList, {
+      props: { messages: [message(3)], admin: false },
+    })
+    const list = wrapper.vm as unknown as ListHandle
+    expect(wrapper.find('.chat-history-control').exists()).toBe(false)
+
+    await wrapper.setProps({ hasMore: true })
+    await list.loadOlderPreservingPosition(async () => false)
+    expect(wrapper.find('.chat-history-start').exists()).toBe(false)
+    expect(wrapper.get('.chat-load-older').text()).toBe('加载更早的消息')
+    await list.loadOlderPreservingPosition(async () => {
+      await wrapper.setProps({ hasMore: false, messages: [message(2), message(3)] })
+      return true
+    })
+    expect(wrapper.get('.chat-history-start').text()).toBe('没有更早的消息了')
+
+    await wrapper.setProps({ messages: [] })
+    await wrapper.setProps({ messages: [message(4)] })
+    expect(wrapper.find('.chat-history-control').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('offers a keyboard-sized new-message control without forcing the log to move', async () => {
     const wrapper = mount(ChatMessageList, {
       props: { messages: [message(1)], admin: false, newMessageCount: 3 },

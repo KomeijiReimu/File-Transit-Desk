@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import ChatMessageCard from '@/components/ChatMessage.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -39,7 +39,12 @@ const emit = defineEmits<{
 
 const scrollRef = ref<HTMLElement | null>(null)
 const liveReady = ref(false)
+const loadedOlder = ref(false)
 const selectedSet = computed(() => new Set(props.selectedIds))
+
+watch(() => props.messages.length, count => {
+  if (!count) loadedOlder.value = false
+})
 
 function reducedMotion() {
   return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -75,6 +80,7 @@ async function loadOlderPreservingPosition(load: () => Promise<boolean>) {
   const focused = document.activeElement instanceof HTMLElement ? document.activeElement : null
   const loaded = await load()
   if (!loaded) return false
+  loadedOlder.value = true
   await nextTick()
   element.scrollTop = previousTop + (element.scrollHeight - previousHeight)
   if (focused?.isConnected) focused.focus({ preventScroll: true })
@@ -114,13 +120,13 @@ defineExpose({ isNearBottom, scrollToBottom, loadOlderPreservingPosition, focusL
       tabindex="0"
       @scroll.passive="onScroll"
     >
-      <div class="chat-history-control">
+      <div v-if="hasMore || olderError || (loadedOlder && messages.length)" class="chat-history-control">
         <button v-if="hasMore" class="chat-load-older" type="button" :disabled="loadingOlder" @click="emit('load-older')">
           <span v-if="loadingOlder" class="loader" aria-hidden="true" />
           <AppIcon v-else name="arrow-up" :size="17" />
-          {{ loadingOlder ? '正在加载更早消息…' : '加载更早消息' }}
+          {{ loadingOlder ? '正在加载更早的消息…' : '加载更早的消息' }}
         </button>
-        <span v-else-if="messages.length" class="chat-history-start">已到达聊天记录起点</span>
+        <span v-else-if="!olderError" class="chat-history-start">没有更早的消息了</span>
         <div v-if="olderError" class="chat-inline-error" role="alert">{{ olderError }}</div>
       </div>
 
