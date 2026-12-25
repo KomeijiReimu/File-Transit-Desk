@@ -39,6 +39,9 @@ user.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
 user.SetWindowPos.argtypes = [W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT]
 user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
 user.SendMessageTimeoutW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, C.c_void_p]
+user.GetMenuItemID.argtypes = [W.HMENU, C.c_int]
+user.GetMenuStringW.argtypes = [W.HMENU, W.UINT, W.LPWSTR, C.c_int, W.UINT]
+user.GetMenuState.argtypes = [W.HMENU, W.UINT, W.UINT]
 user.SetThreadDpiAwarenessContext.argtypes = [C.c_void_p]
 user.SetThreadDpiAwarenessContext.restype = C.c_void_p
 for fn in (user.GetDpiForWindow, user.IsIconic, user.IsZoomed, user.IsWindowVisible, user.IsWindow):
@@ -48,6 +51,7 @@ WM_CLOSE = 0x10
 WM_SYSCOMMAND, SC_MINIMIZE = 0x112, 0xF020
 SC_MAXIMIZE, SC_RESTORE = 0xF030, 0xF120
 TRAY_CLICK = (0x8001, 1, 0x202)  # windows_tray_windows.go: icon 1, WM_LBUTTONUP
+TRAY_CONTEXT = (0x8001, 1, 0x205)  # WM_RBUTTONUP enters the production TrackPopupMenu loop
 
 
 def require(ok, message):
@@ -102,6 +106,63 @@ def windows(proc):
 
 def post(proc, hwnd, message, w=0, l=0):
     require(owned(proc, hwnd) and user.PostMessageW(hwnd, message, w, l), 'Window message failed.')
+
+
+def open_from_tray_menu(proc, tray):
+    # TrackPopupMenu(TPM_RETURNCMD) returns the selected ID to trayPopup. Drive
+    # that loop, not WM_COMMAND, and never send input to the desktop or Explorer.
+    pid = W.DWORD()
+    thread = user.GetWindowThreadProcessId(tray, C.byref(pid))
+    require(thread and pid.value == proc.pid, 'Cannot identify the tray thread.')
+
+    def popup():
+        handles = []
+
+        @callback
+        def collect(hwnd, _):
+            handles.append(hwnd)
+            return True
+
+        require(user.EnumThreadWindows(thread, collect, 0) and tray in handles and owned(proc, tray),
+                'Cannot verify the target tray thread on this desktop.')
+        menus = []
+        for hwnd in handles:
+            name = C.create_unicode_buffer(32)
+            if owned(proc, hwnd) and user.IsWindowVisible(hwnd):
+                user.GetClassNameW(hwnd, name, len(name))
+                if name.value == '#32768':
+                    menus.append(hwnd)
+        require(len(menus) <= 1, 'Ambiguous native tray menu.')
+        return menus[0] if menus else None
+
+    require(not popup(), 'Unexpected existing tray menu.')
+    post(proc, tray, *TRAY_CONTEXT)
+    try:
+        hwnd = wait_for(proc, popup, 'visible native tray menu on the tray thread', timeout=5, interval=0.02)
+        menu = C.c_size_t()
+        require(user.SendMessageTimeoutW(hwnd, 0x01E1, 0, 0, 2, 1000, C.byref(menu)) and menu.value,
+                'Cannot inspect native popup HMENU.')  # MN_GETHMENU
+        by_position = 0x400  # MF_BYPOSITION
+        text = C.create_unicode_buffer(64)
+        require(user.GetMenuItemID(menu.value, 0) == 1
+                and user.GetMenuStringW(menu.value, 0, text, len(text), by_position)
+                and text.value == '打开控制中心', 'Unexpected first tray item; refusing selection.')
+
+        def open_highlighted():
+            require(popup() == hwnd, 'Tray menu disappeared before selection.')
+            flags = user.GetMenuState(menu.value, 0, by_position)
+            require(flags != -1 and not flags & 3, 'Open menu item unavailable or disabled.')
+            return flags & 0x80  # MF_HILITE
+
+        # HOME always targets the first row, regardless of pointer position or DPI.
+        post(proc, hwnd, 0x100, 0x24, 0x01470001)  # WM_KEYDOWN, VK_HOME
+        wait_for(proc, open_highlighted, 'highlighted Open menu item', timeout=3, interval=0.02)
+        post(proc, hwnd, 0x100, 0x0D, 0x001C0001)  # WM_KEYDOWN, VK_RETURN
+        wait_for(proc, lambda: not popup(), 'native menu dismissal', timeout=5, interval=0.02)
+    except BaseException:
+        if owned(proc, tray):
+            user.SendMessageTimeoutW(tray, 0x1F, 0, 0, 2, 500, None)  # WM_CANCELMODE; outer finally reaps owner
+        raise
 
 
 def listeners(process):
@@ -532,6 +593,48 @@ def exercise(proc, launch, profile, output, playwright):
             second.kill()
             second.wait()
     check('second-launch')
+
+    menu_checks = evidence['trayContextMenu'] = []
+    if render:
+        document = page.evaluate_handle('document')
+        original_url = page.url
+        requests = {'navigation': 0, 'exchange': 0}
+
+        def observe(request):
+            if request.is_navigation_request():
+                requests['navigation'] += 1
+            if request.url == origin + '/control/api/exchange':
+                requests['exchange'] += 1
+
+        page.on('request', observe)
+    try:
+        # Three independent hidden-to-visible transitions plus an already-open selection.
+        for index, initial in enumerate(('hidden', 'visible', 'hidden', 'hidden'), 1):
+            label = f'tray-menu-{index}'
+            print(f'Checking native tray menu: {index} from {initial}', flush=True)
+            result = {'from': initial, 'verified': False}
+            menu_checks.append(result)
+            (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+            if initial == 'hidden':
+                post(proc, main, WM_CLOSE)
+            wait_for(proc, lambda: state(initial), label + ' initial state')
+            open_from_tray_menu(proc, tray)
+            result.update(openHighlighted=True, dismissed=True)
+            check(label)
+            require(state('visible'), 'Tray selection changed the control or tray HWND.')
+            if render:
+                require(document.evaluate('previous => previous === document') and page.url == original_url
+                        and not any(requests.values()), 'Tray menu reloaded or reauthorized the control page.')
+                result.update(documentCheck='same document', **requests)
+            else:
+                result.update(documentCheck='not available without CDP')
+            result.update(verified=True, sameOwnerAndWindows=True)
+            (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+            print('Native tray menu Open:', json.dumps(result), flush=True)
+    finally:
+        if render:
+            page.remove_listener('request', observe)
+            document.dispose()
 
     def resize(width, height, label):
         require(state('visible') and user.SetWindowPos(main, None, 0, 0, width, height, 0x16),
