@@ -1470,12 +1470,64 @@ describe('本机控制中心', () => {
     expect(sessionStorage.length).toBe(1)
   })
 
+  it.each([
+    ['请求超时', 408, { error: '请求超时，请重新生成。' }],
+    ['连接提前关闭', 499, { error: '连接已关闭，请重新生成。' }],
+    ['服务端异常', 503, { error: '操作失败，请重新生成。' }],
+    ['缺少路径', 200, {}],
+    ['不是字符串', 200, { path: ['/share/share-token'] }],
+    ['无效路径', 200, { path: '/share/..' }],
+  ] as const)('签发后%s：关闭生成表单，引导到实际的链接管理入口', async (_, status, result) => {
+    state.running = true
+    delayed.link = Promise.resolve(Response.json(result, { status }))
+    await openDesk()
+    await issue('notes.txt', '下载')
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expectNoTemporaryLink()
+    const alert = wrapper.get('[role="alert"]').text()
+    expect(alert).toContain('未能确认临时链接是否已创建')
+    expect(alert).toContain('「链接」')
+    expect(alert).not.toMatch(/重新生成|创建失败/)
+    await poll()
+    expect(wrapper.get('[role="alert"]').text()).toBe(alert)
+    await click('链接')
+    expect(dialog('链接').exists()).toBe(true)
+    expect(requests('links?managementId=generation-1')).toHaveLength(1)
+    expect(requests('link')).toHaveLength(1)
+  })
+
+  it('收到有效路径后核对状态时断线，恢复连接后也不展示未确认的链接', async () => {
+    state.running = true
+    await openDesk()
+    afterLink = () => { delayed.state = Promise.resolve(Response.json({}, { status: 503 })) }
+    await issue('收件箱', '收件')
+    expectNoTemporaryLink()
+    expect(wrapper.get('[role="alert"]').text()).toContain('未能确认临时链接是否已创建')
+    delete delayed.state
+    await poll()
+    expect(wrapper.get('[role="alert"]').text()).toContain('「链接」')
+    expectNoTemporaryLink()
+    expect(toDataURL).not.toHaveBeenCalledWith(`${origin}/share/share-token`, expect.anything())
+    expect(requests('link')).toHaveLength(1)
+  })
+
+  it('明确拒绝签发时保留原错误和表单，不提示检查已创建的链接', async () => {
+    state.running = true
+    delayed.link = Promise.resolve(Response.json({ error: '可用次数超出上限。' }, { status: 409 }))
+    await openDesk()
+    await issue('notes.txt', '下载')
+    expect(dialog('临时下载链接').get('[role="alert"]').text()).toBe('可用次数超出上限。')
+    expectNoTemporaryLink()
+    expect(requests('link')).toHaveLength(1)
+  })
+
   it('签发过程中服务代际更替，即使资源和地址相同也拒绝展示旧链接', async () => {
     state.running = true
     await openDesk()
     afterLink = () => { state.managementId = 'generation-2' }
     await issue('notes.txt', '下载')
     expect(payload('link').managementId).toBe('generation-1')
+    expect(wrapper.get('[role="alert"]').text()).toContain('未能确认临时链接是否已创建')
     expectNoTemporaryLink()
     expect(selectedName()).toBeNull()
     await issue('notes.txt', '下载')

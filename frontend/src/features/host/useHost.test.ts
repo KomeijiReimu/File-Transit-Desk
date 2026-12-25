@@ -414,6 +414,40 @@ describe('本机控制状态', () => {
     expect(requests('save')).toHaveLength(2)
   })
 
+  it('签发前未能读取状态，不发送创建请求，也不提示可能已创建', async () => {
+    await connect()
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError('offline'))
+    await host.generateLink()
+    expect(requests('link')).toHaveLength(0)
+    expect(host.connectionError.value).toContain('无法连接')
+    expect(host.error.value).toBe('')
+    expect(host.sharePath.value).toBe('')
+  })
+
+  it('发出请求后连接中断不自动重发，恢复轮询后仍保留核对提醒', async () => {
+    await connect()
+    onLink = () => { throw new TypeError('offline') }
+    await host.generateLink()
+    expect(host.error.value).toContain('未能确认临时链接是否已创建')
+    expect(host.sharePath.value).toBe('')
+    await host.refresh()
+    expect(host.error.value).toContain('「链接」')
+    expect(requests('link')).toHaveLength(1)
+  })
+
+  it.each(['创建请求', '签发后核对'])('%s时会话失效，只提示重新打开主控', async phase => {
+    await connect()
+    const denied = new Response(null, { status: 401 })
+    if (phase === '创建请求') vi.mocked(fetch).mockResolvedValueOnce(Response.json(live)).mockResolvedValueOnce(denied)
+    else onLink = () => { vi.mocked(fetch).mockResolvedValueOnce(denied) }
+    await host.generateLink()
+    expect(host.expired.value).toBe(true)
+    expect(sessionStorage.length).toBe(0)
+    expect(host.connectionError.value).toContain('重新打开控制中心')
+    expect(host.error.value).toBe('')
+    expect(host.sharePath.value).toBe('')
+  })
+
   it('省略 disabled 等同 false，但签发过程中被暂停就撤下选择和链接', async () => {
     await connect()
     live.settings.resources[0].disabled = false
@@ -422,6 +456,7 @@ describe('本机控制状态', () => {
     onLink = () => { live.settings.resources[0].disabled = true }
     await host.generateLink()
     expect(requests('link')).toHaveLength(1)
+    expect(host.error.value).toContain('未能确认临时链接是否已创建')
     expect(host.selected.value).toBe(-1)
     expect(host.sharePath.value).toBe('')
   })

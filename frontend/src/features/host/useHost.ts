@@ -15,6 +15,7 @@ type DropItem = { webkitGetAsEntry?: () => { isDirectory: boolean } | null }
 
 const drainDelays = [60, 120, 250, 500]
 const staleForm = '设置已更改，请关闭后重新打开再保存。'
+const unconfirmedLink = '未能确认临时链接是否已创建。请先到主界面底部的「链接」中查看，以免重复创建。'
 
 function sameContent(a: Resource, b: Resource) {
   return a.type === b.type && a.path === b.path && a.name === b.name
@@ -51,6 +52,9 @@ export function useHost(launchKey: string | null) {
   const pending = ref<Action>()
   const error = ref('')
   const connectionError = ref('')
+  // The connection banner takes precedence over action errors during an outage.
+  const connectionAlert = computed(() => connectionError.value && error.value === unconfirmedLink
+    ? `连接中断。${unconfirmedLink}` : connectionError.value)
   const expired = ref(false)
   const exited = ref(false)
   const panel = ref<Panel>()
@@ -555,11 +559,27 @@ export function useHost(launchKey: string | null) {
       if (!connectionError.value) error.value = '请重新选择可分享的文件或文件夹。'
       return
     }
-    const { path } = await control.link(target, kind, intent.managementId, options, lifetime.signal)
-    if (!/^\/share\/[\w.~-]+$/.test(path)) throw new ControlError('临时链接无效，请重新生成。')
+    // Only an explicit rejection is definitive after sending the request.
+    // The service may already have created a link before losing its response.
+    let path: unknown
+    try {
+      const result = await control.link(target, kind, intent.managementId, options, lifetime.signal)
+      path = result?.path
+    } catch (reason) {
+      if (reason instanceof ControlError) {
+        const { status } = reason
+        if (status === undefined || (status < 500 && status !== 408 && status !== 499)) throw reason
+      }
+    }
     const verified = await readState()
-    if (confirmedTarget(intent, verified)) link.value = { ...intent, path }
-    else if (!connectionError.value) error.value = '共享内容已更改，请重新生成链接。'
+    if (lifetime.signal.aborted) return
+    if (typeof path === 'string' && /^\/share\/(?!\.{1,2}$)[\w.~-]+$/.test(path) && confirmedTarget(intent, verified)) {
+      link.value = { ...intent, path }
+      return
+    }
+    if (panel.value === 'link') closePanel()
+    notice.value = ''
+    error.value = unconfirmedLink
   }
 
   function generateLink(options?: LinkOptions) {
@@ -644,7 +664,7 @@ export function useHost(launchKey: string | null) {
   })
 
   return {
-    state, storage, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError, expired, exited,
+    state, storage, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError: connectionAlert, expired, exited,
     selected, item, sharePath, panel, editing, waitingForExit,
     acceptPending, ignorePending, offerImport, importCopy, importFiles, importFile, importedPath, notice,
     refresh, open, discard, fail, switchAccess, selectResource, editResource, saveResource, setHost, setStorage,

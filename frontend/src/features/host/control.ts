@@ -161,7 +161,13 @@ export interface Release {
   current: boolean
 }
 
-export class ControlError extends Error {}
+export class ControlError extends Error {
+  readonly status?: number
+  constructor(message: string, status?: number) {
+    super(message)
+    this.status = status
+  }
+}
 export class SessionError extends ControlError {
   constructor() {
     super('请从本机的文件传输台重新打开控制中心。')
@@ -214,7 +220,7 @@ async function request<T>(endpoint: string, payload?: object, signal?: AbortSign
     const message = typeof data?.error === 'string' ? data.error : ''
     const { password, guestPassword, accessPassword } = (payload ?? {}) as Partial<SaveRequest>
     const sensitive = [session, password, guestPassword, accessPassword].some(value => value && message.includes(value))
-    throw new ControlError(!sensitive && message || '操作未完成，请重试。')
+    throw new ControlError(!sensitive && message || '操作未完成，请重试。', response.status)
   }
   return data as T
 }
