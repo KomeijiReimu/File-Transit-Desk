@@ -359,7 +359,7 @@ class Desk(private val app: Application) {
         val result = folders.select(uri, flags)
         selection = result
         current.update { it.copy(importFolder = result.name, folderFiles = result.files) }
-        if (result.truncated) message("仅列出本层前 200 项中的可读文件。其他文件请用文件选择器导入。")
+        if (result.truncated) message("此文件夹项目较多，只检查了前 200 项。")
     }
 
     fun dismissFolder() {

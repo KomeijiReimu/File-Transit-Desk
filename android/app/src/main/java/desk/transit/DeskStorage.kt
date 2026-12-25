@@ -55,7 +55,8 @@ internal fun AddFiles(state: DeskState, actions: DeskActions, dismiss: () -> Uni
 internal fun ImportSelection(state: DeskState, actions: DeskActions) {
     val folder = state.importFolder ?: return
     DeskSheet("选择要导入的文件", dismiss = actions::dismissFolder) {
-        Hint("只显示“$folder”本层可读取的文件。勾选的文件会复制到应用内，原件会保留。")
+        Hint("这里只列出“$folder”本层可导入的文件。找不到文件时，可返回并改用“选择文件”。")
+        Hint("勾选的文件会复制到应用内，原件会保留。")
         state.message?.let { Hint(it) }
         if (state.stopping) Hint("共享停止后即可导入。")
         key(folder, state.folderFiles) {
