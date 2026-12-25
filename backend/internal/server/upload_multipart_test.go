@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"database/sql"
 	"errors"
+	"io"
 	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -15,6 +17,97 @@ import (
 	"filetrans-backend/internal/security"
 	"filetrans-backend/internal/store"
 )
+
+func TestPublicMultipartFixedLengthListener(t *testing.T) {
+	// Exercise production Fiber configuration, not app.Test's body fallback.
+	fallback := testMultipartBodyFallback
+	testMultipartBodyFallback = nil
+	defer func() { testMultipartBodyFallback = fallback }()
+	root := t.TempDir()
+	cfg := testConfig(root)
+	st, err := store.Open(filepath.Join(t.TempDir(), "listener.db"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := NewRuntimeWithOptions(cfg, st, "", Options{DevFrontendPort: 5173})
+	if err != nil {
+		st.DB.Close()
+		t.Fatal(err)
+	}
+	base, done := startRuntimeListener(t, runtime)
+	defer func() {
+		if err := runtime.Shutdown(); err != nil {
+			t.Error(err)
+		}
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	client := &http.Client{Timeout: 8 * time.Second}
+	defer client.CloseIdleConnections()
+	for _, size := range []string{"small", "large"} {
+		t.Run(size, func(t *testing.T) {
+			token := store.Token{Hash: security.HashToken(size), Type: "upload", DirID: "default", MaxUses: 1,
+				ResourceFingerprint: testResourceFingerprint(t, cfg, "default"), ExpiresAt: sqlNullTime(time.Now().Add(time.Hour))}
+			if err := st.CreateToken(&token); err != nil {
+				t.Fatal(err)
+			}
+			name := size + ".txt"
+			payload := []byte("File Transit Desk · 你好\n")
+			if size == "large" {
+				payload = bytes.Repeat(payload, 32*1024)
+			}
+			prefix := "--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + name + "\"\r\nContent-Type: text/plain\r\n\r\n"
+			body := append(append([]byte(prefix), payload...), "\r\n--fixture--\r\n"...)
+			req, err := http.NewRequest("POST", base+"/t/"+size+"/upload", bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "multipart/form-data; boundary=fixture")
+			var resp *http.Response
+			if size == "large" {
+				// Keep Content-Length, but withhold the tail until the server has
+				// admitted the file. A whole-body parser cannot reach this point.
+				r, w := io.Pipe()
+				defer w.Close()
+				req.Body = r
+				requestDone := make(chan struct{})
+				go func() {
+					defer close(requestDone)
+					resp, err = client.Do(req)
+				}()
+				const split = 128 << 10
+				if _, writeErr := w.Write(body[:split]); writeErr != nil {
+					t.Fatal(writeErr)
+				}
+				waitForRegisteredUpload(t, runtime.server, name)
+				if _, writeErr := w.Write(body[split:]); writeErr != nil {
+					t.Fatal(writeErr)
+				}
+				w.Close()
+				<-requestDone
+			} else {
+				resp, err = client.Do(req)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			response, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("Content-Length=%d: HTTP %d %s (read error: %v)", req.ContentLength, resp.StatusCode, response, err)
+			}
+			data, err := os.ReadFile(filepath.Join(root, name))
+			if err != nil || !bytes.Equal(data, payload) {
+				t.Fatalf("stored file size=%d, want %d, err=%v", len(data), len(payload), err)
+			}
+			current, err := st.TokenByID(token.ID)
+			if err != nil || current.Uses != 1 || current.UploadedBytes != int64(len(payload)) {
+				t.Fatalf("uses=%d, uploaded=%d, err=%v", current.Uses, current.UploadedBytes, err)
+			}
+		})
+	}
+}
 
 func TestPublicMultipartFixedTargetAndCommitAuthorization(t *testing.T) {
 	for _, action := range []string{"path", "dirId", "revoke", "delete", "retarget", "expire"} {

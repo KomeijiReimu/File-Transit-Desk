@@ -174,9 +174,11 @@ func NewWithOptions(cfg *config.Config, st *store.Store, configPath string, opti
 	app := fiber.New(fiber.Config{
 		BodyLimit:         bodyLimit,
 		StreamRequestBody: true,
-		ErrorHandler:      jsonErrorHandler,
-		IdleTimeout:       time.Duration(cfg.Server.KeepaliveIdleTimeoutSeconds) * time.Second,
-		Network:           listenEndpoint.Network,
+		// Keep fixed-length multipart bodies available to the authorized streaming handler.
+		DisablePreParseMultipartForm: true,
+		ErrorHandler:                 jsonErrorHandler,
+		IdleTimeout:                  time.Duration(cfg.Server.KeepaliveIdleTimeoutSeconds) * time.Second,
+		Network:                      listenEndpoint.Network,
 	})
 	app.Use(capabilityResponseHeaders)
 	app.Use(runtime.requestAdmission)
