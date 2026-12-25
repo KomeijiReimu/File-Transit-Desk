@@ -23,6 +23,9 @@ uploads/
 bin/
 build/
 dist/
+web/dist/
+desktop
+desktop.exe
 server
 coverage.out
 *.test

@@ -63,6 +63,7 @@ type transferRegistry struct {
 
 type uploadPermit struct {
 	ID                  string
+	leaseID             int64
 	DirID               string
 	ResourceFingerprint string
 	OwnerType           string
@@ -175,10 +176,58 @@ func (r *transferRegistry) uploadPermitCount() int {
 }
 
 func (r *transferRegistry) hasBoundUploadPermit(id, dirID, fingerprint string) bool {
+	_, ok := r.boundUploadPermit(id, dirID, fingerprint)
+	return ok
+}
+
+func (r *transferRegistry) boundUploadPermit(id, dirID, fingerprint string) (uploadPermit, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	permit := r.permits[id]
-	return permit != nil && !permit.canceling && permit.DirID == dirID && permit.ResourceFingerprint == fingerprint
+	if permit == nil || permit.canceling || permit.DirID != dirID || permit.ResourceFingerprint != fingerprint {
+		return uploadPermit{}, false
+	}
+	return *permit, true
+}
+
+func (r *transferRegistry) attachUploadLease(permitID string, leaseID int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if permit := r.permits[permitID]; permit != nil {
+		permit.leaseID = leaseID
+	}
+}
+
+func (r *transferRegistry) cancelableUploadLease(id string) int64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if rec := r.records[id]; rec != nil && rec.Cancelable && rec.Status == transferActive {
+		if permit := r.permits[rec.PermitID]; permit != nil {
+			return permit.leaseID
+		}
+	}
+	return 0
+}
+
+func (r *transferRegistry) cancelUploadLease(leaseID int64) {
+	if r.cancel(uploadLeaseTransferID(leaseID)) {
+		return
+	}
+	// The request may be waiting for its first multipart header or the
+	// pre-registration gate. Interrupt the permit without fabricating progress.
+	var cancel context.CancelFunc
+	r.mu.Lock()
+	for _, permit := range r.permits {
+		if permit.leaseID == leaseID && !permit.canceling {
+			permit.canceling = true
+			cancel = permit.cancel
+			break
+		}
+	}
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (r *transferRegistry) update(id string, fn func(*transferRecord)) {
@@ -231,6 +280,9 @@ func (r *transferRegistry) cancel(id string) bool {
 		return false
 	}
 	rec.Status = transferCanceling
+	if permit := r.permits[rec.PermitID]; permit != nil {
+		permit.canceling = true
+	}
 	rec.UpdatedAt = time.Now()
 	cancel := rec.cancel
 	r.mu.Unlock()

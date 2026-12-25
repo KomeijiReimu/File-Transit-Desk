@@ -19,6 +19,57 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
+func TestHostGuestManagementBoundary(t *testing.T) {
+	s, app, st, _, _ := newTransferGateTestServer(t)
+	s.hostPrivateDir = t.TempDir()
+	s.config.Accounts.RegistrationEnabled = true
+	expires := time.Now().Add(time.Hour)
+	if err := st.CreateSession("owner", expires, "admin", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, route, sid, body string, want int) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(method, route, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: "sid", Value: sid})
+		resp, err := app.Test(req, 5000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s got %d, want %d", method, route, resp.StatusCode, want)
+		}
+		var data map[string]any
+		decodeJSON(t, resp, &data)
+		return data
+	}
+	const create = `{"username":"Guest","password":"example-pass"}`
+	call("POST", "/api/auth/register", "", create, 409)
+	call("POST", "/api/admin/users", "owner", create, 409)
+	if _, err := st.ApplyHostChange(store.HostChange{ID: "initial", GuestHash: "unused"}, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	u, err := st.AccountByUsername("guest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateAccountSession("visitor", expires, expires, u); err != nil {
+		t.Fatal(err)
+	}
+	if call("GET", "/api/auth/me", "visitor", "", 200)["hostGuest"] != true {
+		t.Fatal("missing managed identity")
+	}
+	if call("GET", "/api/admin/users", "owner", "", 200)["hostGuestId"] != float64(u.ID) {
+		t.Fatal("missing managed user in administrator view")
+	}
+	call("POST", "/api/auth/change-password", "visitor", `{"currentPassword":"wrongpass","newPassword":"longpassword"}`, 403)
+	userPath := fmt.Sprintf("/api/admin/users/%d", u.ID)
+	call("DELETE", userPath, "owner", "", 409)
+	call("PUT", userPath, "owner", `{"status":"disabled"}`, 200)
+	call("GET", "/api/auth/me", "visitor", "", 401)
+}
+
 func TestAccountAPIApprovalStablePrincipalAndRevocation(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "file.txt"), []byte("hello-world"), 0600); err != nil {

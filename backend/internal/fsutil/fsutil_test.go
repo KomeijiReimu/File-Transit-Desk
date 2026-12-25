@@ -199,6 +199,20 @@ func TestSafeNameTrimsWindowsEquivalentSuffixes(t *testing.T) {
 	}
 }
 
+func TestSafeNameReservesUploadStagingNamespace(t *testing.T) {
+	for input, want := range map[string]string{
+		".upload-report.tmp": "upload-report.tmp",
+		".UPLOAD-.TMP. ":     "UPLOAD-.TMP",
+		"dir/.upload-1.tmp":  "upload-1.tmp",
+		".upload.tmp":        ".upload.tmp",
+		".upload-1.tmp.txt":  ".upload-1.tmp.txt",
+	} {
+		if got := SafeName(input); got != want || IsUploadTempName(got) {
+			t.Errorf("SafeName(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
 func TestResolveBlocksSymlinkEscape(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink permissions vary on Windows")

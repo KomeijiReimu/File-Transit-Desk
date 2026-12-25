@@ -185,7 +185,7 @@ try {
     if ($Response) { $Response.Dispose(); throw "[启动] 地址已被占用：$Url；请修改端口或自行停止旧服务。" }
   }
   Write-Host "[后端启动] 配置：$BackendConfigPath；代理目标：$BackendOrigin"
-  $BackendProcess = Start-OwnedProcess backend $Binary @('-config', $BackendConfigPath, '-dev', '-dev-frontend-port', [string]$FrontendPort) (Join-Path $RootDir 'backend')
+  $BackendProcess = Start-OwnedProcess backend $Binary @('-config', $BackendConfigPath, '-dev', '-dev-frontend-port', [string]$FrontendPort, '-dev-port', [string]$BackendPort) (Join-Path $RootDir 'backend')
   Wait-Ready 后端 "$BackendOrigin/api/health" $BackendReadyTimeoutSeconds
   $env:BACKEND_ORIGIN = $BackendOrigin
   $env:VITE_BACKEND_ORIGIN = $BackendOrigin

@@ -1896,7 +1896,7 @@ func TestUploadTokenRequiresDirectoryWhenPathExists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upload token request: %v", err)
 	}
-	assertErrorContains(t, resp, http.StatusBadRequest, "上传令牌需要指向目录")
+	assertErrorContains(t, resp, http.StatusBadRequest, "请选择文件夹")
 }
 
 func TestIdleSessionHeartbeatAndExpiry(t *testing.T) {
@@ -3548,19 +3548,12 @@ func TestUploadLeaseInvalidatedWhenResourceChanges(t *testing.T) {
 	if err := os.MkdirAll(newRoot, 0755); err != nil {
 		t.Fatalf("mkdir new root: %v", err)
 	}
-	oldTmp := filepath.Join(oldRoot, ".upload-stale.tmp")
-	if err := os.WriteFile(oldTmp, []byte("stale"), 0600); err != nil {
-		t.Fatalf("write stale temp: %v", err)
-	}
-	staleTime := time.Now().Add(-48 * time.Hour)
-	if err := os.Chtimes(oldTmp, staleTime, staleTime); err != nil {
-		t.Fatalf("mark temp stale: %v", err)
-	}
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"), 100)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.DB.Close()
+	oldTmp := abandonedUploadTemp(t, uploadTempOwner(t, st), oldRoot, 48*time.Hour)
 	cfg := testConfig(base)
 	cfg.Storage.Dirs[0].Path = oldRoot
 	cfg.Auth.DevAllowFixedCode = true
@@ -4166,19 +4159,18 @@ func TestRealListenerMultipartUploadUsesBodyStreamAndCompletes(t *testing.T) {
 
 func TestStartupUploadTempCleanupHonorsRetention(t *testing.T) {
 	root := t.TempDir()
-	oldTmp := filepath.Join(root, ".upload-old.tmp")
-	newTmp := filepath.Join(root, ".upload-new.tmp")
-	if err := os.WriteFile(oldTmp, []byte("old"), 0600); err != nil {
-		t.Fatalf("write old temp: %v", err)
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	previous, err := store.Open(dbPath, 100)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := os.WriteFile(newTmp, []byte("new"), 0600); err != nil {
-		t.Fatalf("write new temp: %v", err)
+	owner := uploadTempOwner(t, previous)
+	oldTmp := abandonedUploadTemp(t, owner, root, 2*time.Hour)
+	newTmp := abandonedUploadTemp(t, owner, root, 0)
+	if err := previous.DB.Close(); err != nil {
+		t.Fatal(err)
 	}
-	oldTime := time.Now().Add(-2 * time.Hour)
-	if err := os.Chtimes(oldTmp, oldTime, oldTime); err != nil {
-		t.Fatalf("chtimes: %v", err)
-	}
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"), 100)
+	st, err := store.Open(dbPath, 100)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -5188,6 +5180,9 @@ func TestCapabilityHeadersPrecedeCORSForOptionsAndRejectedOrigins(t *testing.T) 
 	app := New(cfg, st)
 	for _, path := range []string{
 		"/t/options-token/upload",
+		"/share/private-link",
+		"/T/upload-operation/",
+		"/API/files/upload-lease/",
 		"/api/tokens",
 		"/api/files/download-lease",
 		"/api/files/download-by-lease",

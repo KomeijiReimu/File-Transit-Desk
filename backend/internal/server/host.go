@@ -1,0 +1,188 @@
+package server
+
+import (
+	"errors"
+	"net/url"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	"filetrans-backend/internal/config"
+	"filetrans-backend/internal/fsutil"
+	"filetrans-backend/internal/security"
+	"filetrans-backend/internal/store"
+	"github.com/gofiber/fiber/v2"
+)
+
+// QuickGuard is installed before all account, session and administration routes.
+// Fiber routes are case-insensitive and accept a trailing slash by default.
+func QuickGuard(c *fiber.Ctx) error {
+	path := strings.TrimSuffix(strings.ToLower(c.Path()), "/")
+	switch path {
+	case "/api/health", "/api/health/live", "/api/health/ready":
+		return c.Next()
+	}
+	if strings.HasPrefix(path, "/t/") || strings.HasPrefix(path, "/share/") || strings.HasPrefix(path, "/assets/") || path == "/appearance.js" || path == "/workbench-mark.svg" || path == "/relay-prism.svg" {
+		return c.Next()
+	}
+	return fiber.ErrNotFound
+}
+
+// Apply the same host-only boundary to native saves and web resource edits.
+func (s *Server) validateHostProtectedPath(resource config.Dir) error {
+	if s.hostPrivateDir == "" {
+		return nil
+	}
+	denied := newCodedAPIError(fiber.StatusForbidden, "resource_path_protected", "不能共享系统目录、应用配置或包含这些文件的目录。")
+	path, err := fsutil.Canonical(resource.Path)
+	if err != nil || filepath.Dir(path) == path || hostSystemPath(path) {
+		return denied
+	}
+	if inside, err := fsutil.IsInside(s.hostPrivateDir, path); err != nil || inside {
+		return denied
+	}
+	if contains, err := fsutil.IsInside(path, s.hostPrivateDir); err != nil || contains {
+		return denied
+	}
+	// Canonical names do not detect hard links. In quick mode the runtime's
+	// own database is ephemeral, but the persistent database is still private.
+	if resource.Type == config.ResourceFile {
+		for _, name := range []string{
+			"host.yaml", "server.db", "server.db-wal", "server.db-shm", "server.db-journal",
+			".host-pending.json", ".host-rollback/config.yaml", ".host-rollback/settings.yaml",
+			".host-rollback/settings.yaml.bak", ".host-rollback/host.yaml",
+		} {
+			private := filepath.Join(s.hostPrivateDir, name)
+			if same, err := fsutil.SamePath(path, private); err != nil || same {
+				return denied
+			}
+		}
+	}
+	return nil
+}
+
+func hostSystemPath(path string) bool {
+	if runtime.GOOS == "windows" {
+		volume := filepath.VolumeName(path)
+		if strings.HasPrefix(volume, `\\`) {
+			return true // Network and device namespaces are not local files.
+		}
+		path = strings.ToLower(filepath.ToSlash(strings.TrimPrefix(path, volume)))
+	}
+	top, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	switch top {
+	case "windows", "program files", "program files (x86)", "programdata", "system volume information", "$recycle.bin",
+		"etc", "proc", "dev", "sys", "boot", "bin", "sbin", "lib", "lib64", "usr", "run", "root", "System", "Library",
+		"system", "vendor", "apex", "odm", "product", "sysroot":
+		return true
+	}
+	for _, dir := range []string{"/private/etc", "/private/var/db", "/var/lib", "/var/run", "/var/log", "/data/system", "/data/misc"} {
+		if path == dir || strings.HasPrefix(path, dir+"/") {
+			return true
+		}
+	}
+	return path == "/var" || path == "/private" || path == "/data" || path == "/home" || path == "/Users"
+}
+
+func ValidateHostResources(cfg *config.Config, bootstrap string) error {
+	s := &Server{configPath: bootstrap, hostPrivateDir: filepath.Dir(bootstrap)}
+	seen := make(map[string]bool)
+	for _, d := range cfg.Resources() {
+		if !validAPIResourceID(d.ID) || seen[d.ID] {
+			return errors.New("资源 ID 无效或重复。")
+		}
+		seen[d.ID] = true
+		if !filepath.IsAbs(d.Path) || d.Type != config.ResourceDirectory && d.Type != config.ResourceFile || d.Type == config.ResourceFile && d.AllowUpload {
+			return errors.New("请选择本机目录或只供下载的普通文件。")
+		}
+		if !d.AllowUpload && !d.AllowDownload {
+			return errors.New("请至少允许上传或下载。")
+		}
+		if err := s.validateProtectedResourcePath(cfg, d); err != nil {
+			return err
+		}
+		if real, err := filepath.EvalSymlinks(d.Path); err != nil || real != d.Path {
+			return errors.New("共享路径已改变，请重新选择。")
+		}
+		if err := validateResourcePath(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ChangedHostResourceIDs(old, next *config.Config) []string {
+	return changedResourceIDs(old.Resources(), next.Resources())
+}
+
+func (r *Runtime) HostActive() int {
+	transfers := r.server.transfers
+	transfers.mu.RLock()
+	defer transfers.mu.RUnlock()
+	active := 0
+	for _, record := range transfers.records {
+		if record.Status == transferActive || record.Status == transferCanceling {
+			active++
+		}
+	}
+	return active
+}
+
+func (r *Runtime) HostResources() []config.Dir { return r.server.cfg().Resources() }
+
+// HostTransfer deliberately excludes request, client and authorization details.
+type HostTransfer struct {
+	ID          string `json:"id"`
+	FileName    string `json:"fileName"`
+	Direction   string `json:"direction"`
+	Bytes       int64  `json:"bytes"`
+	Total       int64  `json:"total"`
+	Cancellable bool   `json:"cancellable"`
+}
+
+func (r *Runtime) HostTransfers() []HostTransfer {
+	items := []HostTransfer{}
+	for _, t := range r.server.transfers.list() {
+		if t.Status == transferActive || t.Status == transferCanceling {
+			items = append(items, HostTransfer{ID: t.ID, FileName: t.FileName, Direction: t.Type, Bytes: t.TransferredBytes, Total: t.TotalBytes, Cancellable: t.Cancelable && t.Status == transferActive})
+		}
+	}
+	slices.SortFunc(items, func(a, b HostTransfer) int { return strings.Compare(a.ID, b.ID) })
+	return items
+}
+
+func (r *Runtime) HostCancel(id string) bool { return r.server.cancelActiveTransfer(id) }
+
+// HostLink issues an ordinary short-lived public token. This entry point never
+// accepts a relative path, a directory listing, or an account session.
+func (r *Runtime) HostLink(id, kind string) (string, error) {
+	s := r.server
+	s.configWriteMu.Lock()
+	defer s.configWriteMu.Unlock()
+	cfg := s.cfg()
+	dir, ok := cfg.Dir(id)
+	if !ok || !(kind == "download" && dir.Type == config.ResourceFile && dir.AllowDownload ||
+		kind == "upload" && dir.Type == config.ResourceDirectory && dir.AllowUpload) {
+		return "", errors.New("只能为可下载的单文件或可上传的目录创建链接。")
+	}
+	if err := s.validateProtectedResourcePath(cfg, dir); err != nil {
+		return "", err
+	}
+	if err := validateResourcePath(dir); err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(dir.Path); err != nil || real != dir.Path {
+		return "", errors.New("共享路径已改变，请重新选择。")
+	}
+	plain, hash, err := security.NewToken()
+	if err != nil {
+		return "", err
+	}
+	token := &store.Token{Hash: hash, Type: kind, DirID: id, ResourceFingerprint: resourceAuthorizationFingerprint(dir), ExpiresAt: tokenExpiry(cfg, tokenRequest{})}
+	if err := s.store.CreateTokenLimited(token, cfg.Abuse.Creation.MaxActiveTokens); err != nil {
+		return "", err
+	}
+	s.criticalAudit("token_create", "127.0.0.1", "本机创建"+tokenTypeLabel(kind)+"令牌")
+	return "/share/" + url.PathEscape(plain), nil
+}

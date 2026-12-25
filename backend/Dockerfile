@@ -5,6 +5,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
+COPY web/*.go ./web/
 RUN CGO_ENABLED=1 go build -o /out/filetrans ./cmd/server
 
 FROM alpine:3.22

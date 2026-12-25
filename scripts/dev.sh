@@ -158,7 +158,7 @@ for url in "$BACKEND_ORIGIN/api/health" "http://127.0.0.1:$FRONTEND_PORT/"; do
   fi
 done
 echo "[后端启动] 配置：$BACKEND_CONFIG_PATH；代理目标：$BACKEND_ORIGIN"
-(cd "$ROOT_DIR/backend" && exec "$RUN_DIR/server" -config "$BACKEND_CONFIG_PATH" -dev -dev-frontend-port "$FRONTEND_PORT") >"$RUN_DIR/backend.log" 2>&1 &
+(cd "$ROOT_DIR/backend" && exec "$RUN_DIR/server" -config "$BACKEND_CONFIG_PATH" -dev -dev-frontend-port "$FRONTEND_PORT" -dev-port "$BACKEND_PORT") >"$RUN_DIR/backend.log" 2>&1 &
 BACKEND_PID=$!
 GROUPS_STARTED+=("$BACKEND_PID")
 wait_ready 后端 "$BACKEND_ORIGIN/api/health" "$BACKEND_READY_TIMEOUT_SECONDS"

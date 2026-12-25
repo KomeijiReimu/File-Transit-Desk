@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"filetrans-backend/internal/config"
+	"filetrans-backend/internal/instance"
 	"filetrans-backend/internal/server"
 	"filetrans-backend/internal/store"
 )
@@ -29,6 +30,7 @@ func realMain() int {
 	// 配置路径默认使用当前工作目录下的 config.yaml，便于本地和容器部署共用同一入口。
 	cfgPath := flag.String("config", "config.yaml", "config path")
 	devMode := flag.Bool("dev", false, "enable explicit development mode")
+	devPort := flag.Int("dev-port", 0, "override listener port in development mode only")
 	devFrontendPort := flag.Int("dev-frontend-port", 5173, "development frontend port")
 	migrate := flag.Bool("migrate-config", false, "离线迁移旧配置到 bootstrap/settings 两文件并退出")
 	flag.Parse()
@@ -62,12 +64,25 @@ func realMain() int {
 		log.Printf("event=startup_config_failed 配置加载失败：%v", err)
 		return 1
 	}
+	if *devPort != 0 {
+		if !*devMode || *devPort < 1 || *devPort > 65535 {
+			log.Print("-dev-port 仅用于开发模式，端口范围为 1 至 65535。")
+			return 1
+		}
+		cfg.Server.Port = *devPort
+	}
 	listenEndpoint, err := server.ResolveListenEndpoint(cfg.Server.Host, cfg.Server.Port)
 	if err != nil {
 		log.Printf("event=startup_listener_config_failed 监听地址配置校验失败：%v", err)
 		return 1
 	}
 
+	owner, err := instance.Acquire(cfg.Database.Path)
+	if err != nil {
+		log.Printf("event=startup_lock_failed 无法独占数据库，请检查目录权限及其他服务实例：%v", err)
+		return 1
+	}
+	defer owner.Close()
 	st, err := store.Open(cfg.Database.Path, cfg.Audit.Retain)
 	if err != nil {
 		log.Printf("event=startup_database_failed 数据库初始化失败（路径：%s）：%v", cfg.Database.Path, err)

@@ -105,6 +105,13 @@ func accountStoreError(err error) error {
 	return err
 }
 
+func (s *Server) hostGuest(id int64, username string) (bool, error) {
+	if s.hostPrivateDir == "" || username != "guest" {
+		return false, nil
+	}
+	return s.store.IsHostGuest(id)
+}
+
 func (s *Server) registerAccount(c *fiber.Ctx) error {
 	if !s.cfg().Accounts.RegistrationEnabled {
 		return fiber.NewError(403, "当前未开放注册。")
@@ -116,7 +123,7 @@ func (s *Server) registerAccount(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	if strings.EqualFold(in.Username, s.cfg().Auth.Admin.Username) {
+	if strings.EqualFold(in.Username, s.cfg().Auth.Admin.Username) || s.hostPrivateDir != "" && in.Username == "guest" {
 		return fiber.NewError(409, "该用户名不可注册。")
 	}
 	release, err := s.acquirePasswordSlot(c)
@@ -184,6 +191,10 @@ func (s *Server) accountLogin(c *fiber.Ctx) error {
 	if u.Status != "active" {
 		return fiber.NewError(403, "账号尚未通过审核、已停用或已删除。")
 	}
+	managed, err := s.hostGuest(u.ID, u.Username)
+	if err != nil {
+		return err
+	}
 	id, _, err := security.NewToken()
 	if err != nil {
 		return err
@@ -201,7 +212,7 @@ func (s *Server) accountLogin(c *fiber.Ctx) error {
 	s.setSessionCookie(c, id, expires)
 	s.loginLimiter.reset("account:" + ip)
 	s.criticalAudit("login_success", ip, "账号登录："+u.Username)
-	return c.JSON(fiber.Map{"authenticated": true, "role": "user", "userId": u.ID, "username": u.Username, "name": u.DisplayName, "authMethod": "account", "expiresAt": expires, "idleExpiresAt": idle, "sessionBinding": sessionBindingForID(sess.ID)})
+	return c.JSON(fiber.Map{"authenticated": true, "role": "user", "userId": u.ID, "username": u.Username, "hostGuest": managed, "name": u.DisplayName, "authMethod": "account", "expiresAt": expires, "idleExpiresAt": idle, "sessionBinding": sessionBindingForID(sess.ID)})
 }
 
 func (s *Server) changePassword(c *fiber.Ctx) error {
@@ -232,6 +243,11 @@ func (s *Server) changePassword(c *fiber.Ctx) error {
 	version, _ := c.Locals("authVersion").(int64)
 	if u.AuthVersion != version || u.Status != "active" {
 		return accountStoreError(store.ErrAccountChanged)
+	}
+	if managed, err := s.hostGuest(id, u.Username); err != nil {
+		return err
+	} else if managed {
+		return fiber.NewError(403, "访客密码由管理员设置。")
 	}
 	release, err := s.acquirePasswordSlot(c)
 	if err != nil {
@@ -267,7 +283,16 @@ func (s *Server) listAccounts(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	return c.JSON(fiber.Map{"users": users, "total": total, "page": page, "pageSize": size})
+	out := fiber.Map{"users": users, "total": total, "page": page, "pageSize": size}
+	for _, u := range users {
+		if managed, err := s.hostGuest(u.ID, u.Username); err != nil {
+			return err
+		} else if managed {
+			out["hostGuestId"] = u.ID
+			break
+		}
+	}
+	return c.JSON(out)
 }
 
 func (s *Server) createAccount(c *fiber.Ctx) error {
@@ -277,6 +302,9 @@ func (s *Server) createAccount(c *fiber.Ctx) error {
 	}
 	if strings.EqualFold(in.Username, s.cfg().Auth.Admin.Username) {
 		return fiber.NewError(409, "该用户名为管理员保留。")
+	}
+	if s.hostPrivateDir != "" && in.Username == "guest" {
+		return fiber.NewError(409, "guest 是预留的访客账号，请在主控端设置访客密码。")
 	}
 	if in.Status == "" {
 		in.Status = "active"
@@ -378,6 +406,13 @@ func (s *Server) deleteAccount(c *fiber.Ctx) error {
 	id, err := accountID(c)
 	if err != nil {
 		return err
+	}
+	if s.hostPrivateDir != "" {
+		if managed, err := s.store.IsHostGuest(id); err != nil {
+			return err
+		} else if managed {
+			return fiber.NewError(409, "不能删除预留的访客账号。如需关闭访客登录，请停用此账号。")
+		}
 	}
 	status := "deleted"
 	if _, err := s.store.UpdateAccount(id, nil, &status, "", nil); err != nil {

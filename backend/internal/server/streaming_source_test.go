@@ -16,6 +16,8 @@ func TestProductionUploadEntrypointsRemainStreamingAndLegacyWrappersStayDeleted(
 	if err != nil {
 		t.Fatalf("glob Go sources: %v", err)
 	}
+	fset := token.NewFileSet()
+	functions := make(map[string]*ast.FuncDecl)
 	for _, path := range files {
 		source, err := os.ReadFile(path)
 		if err != nil {
@@ -26,17 +28,25 @@ func TestProductionUploadEntrypointsRemainStreamingAndLegacyWrappersStayDeleted(
 				t.Fatalf("deleted legacy upload wrapper %q remains in %s", name, path)
 			}
 		}
-	}
-
-	fset := token.NewFileSet()
-	parsed, err := parser.ParseFile(fset, "server.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse server.go: %v", err)
-	}
-	functions := make(map[string]*ast.FuncDecl)
-	for _, declaration := range parsed.Decls {
-		if fn, ok := declaration.(*ast.FuncDecl); ok {
-			functions[fn.Name.Name] = fn
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(fset, path, source, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, declaration := range parsed.Decls {
+			fn, ok := declaration.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil {
+				continue
+			}
+			receiver, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
+			if !ok {
+				continue
+			}
+			if name, ok := receiver.X.(*ast.Ident); ok && name.Name == "Server" {
+				functions[fn.Name.Name] = fn
+			}
 		}
 	}
 	for _, required := range []string{"saveStreamingMultipart", "saveRawUpload", "commitUploadCandidate"} {

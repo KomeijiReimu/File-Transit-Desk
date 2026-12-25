@@ -9,6 +9,7 @@ backend/*.db
 backend/*.db-*
 *.db
 *.db-*
+*.db.lock
 .env
 .env.*
 !.env.example
@@ -18,6 +19,9 @@ backend/bin/
 backend/filetrans-server
 backend/server
 backend/hash-admin-password
+backend/desktop
+backend/desktop.exe
+backend/web/dist/
 
 # 前端依赖与构建产物
 frontend/node_modules/

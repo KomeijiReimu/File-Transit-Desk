@@ -223,7 +223,8 @@ func (s *Server) readPickerDir(resolved resolvedPickerPath, page, pageSize int64
 		value := int64(len(all))
 		total = &value
 	}
-	return pickerListResult{Items: append([]filePickerItemDTO(nil), all[start:end]...), HasMore: end < int64(len(all)), Truncated: truncated, TotalKnown: !truncated, Total: total, ScannedEntries: scannedEntries, ScanLimit: scanLimit}, nil
+	// An empty page must still serialize as an array, not null.
+	return pickerListResult{Items: append([]filePickerItemDTO{}, all[start:end]...), HasMore: end < int64(len(all)), Truncated: truncated, TotalKnown: !truncated, Total: total, ScannedEntries: scannedEntries, ScanLimit: scanLimit}, nil
 }
 
 func sortPickerItems(items []filePickerItemDTO, sortBy, order string) {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -167,6 +166,9 @@ func (s *Server) runUploadTempCleanup(ctx context.Context, request uploadTempCle
 	walk := uploadTempWalkFunc(filepath.WalkDir)
 	if s.uploadTempWalker != nil {
 		walk = s.uploadTempWalker
+	} else if len(s.uploadTempKey) == 0 {
+		// Quick mode uses a transient database and has no durable ownership.
+		return uploadTempCleanupStats{Complete: true}, nil
 	}
 	started := now()
 	deadline := started.Add(maxDuration)
@@ -199,7 +201,7 @@ func (s *Server) runUploadTempCleanup(ctx context.Context, request uploadTempCle
 				stats.Skipped++
 				return nil
 			}
-			if entry.IsDir() || !strings.HasPrefix(entry.Name(), ".upload-") || !strings.HasSuffix(entry.Name(), ".tmp") {
+			if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), uploadTempPrefix) || !strings.HasSuffix(entry.Name(), ".tmp") {
 				return nil
 			}
 			if _, ok := active[canonicalTempPath(path)]; ok {
@@ -207,11 +209,11 @@ func (s *Server) runUploadTempCleanup(ctx context.Context, request uploadTempCle
 				return nil
 			}
 			info, err := entry.Info()
-			if err != nil || info.ModTime().After(cutoff) {
+			if err != nil || info == nil || !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
 				stats.Skipped++
 				return nil
 			}
-			if err := os.Remove(path); err != nil {
+			if !s.removeStaleUploadTemp(path, info, cutoff) {
 				stats.Skipped++
 			} else {
 				stats.Removed++

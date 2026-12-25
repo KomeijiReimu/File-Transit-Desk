@@ -196,7 +196,7 @@ def main():
     trace = run(31, STUB_FAIL="backend", STUB_CODE="31", STUB_CHILD="backend")
     backend = next(event for event in trace if event["role"] == "backend")
     assert Path(backend["args"][1]) == config
-    assert backend["args"][2:] == ["-dev", "-dev-frontend-port", env["FRONTEND_PORT"]]
+    assert backend["args"][2:] == ["-dev", "-dev-frontend-port", env["FRONTEND_PORT"], "-dev-port", env["BACKEND_PORT"]]
     run(1, STUB_FAIL="backend", STUB_CODE="0")
     run(124, STUB_HANG="backend", STUB_CHILD="backend")
     trace = run(29, STUB_FAIL="frontend", STUB_CODE="29", STUB_CHILD="frontend")

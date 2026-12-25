@@ -65,7 +65,17 @@ func SafeName(name string) string {
 	if name == "" || name == "." || name == ".." {
 		return "file"
 	}
+	// The staging namespace is hidden from listings. A published file must
+	// never use it, even on a case-insensitive filesystem.
+	if IsUploadTempName(name) {
+		return name[1:]
+	}
 	return name
+}
+
+func IsUploadTempName(name string) bool {
+	const prefix, suffix = ".upload-", ".tmp"
+	return len(name) >= len(prefix)+len(suffix) && strings.EqualFold(name[:len(prefix)], prefix) && strings.EqualFold(name[len(name)-len(suffix):], suffix)
 }
 
 func CleanRel(rel string) (string, error) {

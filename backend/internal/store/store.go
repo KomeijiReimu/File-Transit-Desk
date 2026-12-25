@@ -86,6 +86,9 @@ type DownloadLease struct {
 }
 
 type UploadLease struct {
+	OperationKey        string
+	OperationTokenHash  string
+	OperationTarget     string
 	UserID              sql.NullInt64
 	ID                  int64
 	Hash                string
@@ -299,6 +302,9 @@ CREATE INDEX IF NOT EXISTS idx_upload_leases_expires_at ON upload_leases(expires
 			return err
 		}
 	}
+	if _, err := tx.Exec(uploadOperationSchema); err != nil {
+		return err
+	}
 	if err := s.migrateChat(tx); err != nil {
 		return err
 	}
@@ -433,8 +439,10 @@ func (s *Store) DeleteExpiredDownloadLeases(now time.Time) error {
 }
 
 func (s *Store) DeleteExpiredUploadLeases(now time.Time) error {
-	_, err := s.DB.Exec(`DELETE FROM upload_leases WHERE datetime(expires_at) <= datetime(?) OR used_at IS NOT NULL`, now)
-	return err
+	if _, err := s.DB.Exec(`DELETE FROM upload_leases WHERE datetime(expires_at) <= datetime(?) OR used_at IS NOT NULL`, now); err != nil {
+		return err
+	}
+	return s.pruneUploadOperations(now)
 }
 
 func (s *Store) CreateUploadLease(lease *UploadLease) error {
@@ -475,28 +483,41 @@ func (s *Store) CreateUploadLeaseLimited(lease *UploadLease, maxTotal, maxOwner 
 			return err
 		}
 		lease.ID, err = res.LastInsertId()
+		if err == nil && lease.OperationKey != "" {
+			return createUploadOperation(tx, lease)
+		}
 		return err
 	})
 }
 
 func (s *Store) ReserveUploadLease(hash string, now time.Time) (UploadLease, error) {
-	res, err := s.DB.Exec(`UPDATE upload_leases SET used_at = ? WHERE lease_hash = ? AND used_at IS NULL AND datetime(expires_at) > datetime(?) AND (user_id IS NULL OR EXISTS(SELECT 1 FROM users WHERE users.id=upload_leases.user_id AND status='active'))`, now, hash, now)
+	tx, err := s.DB.Begin()
 	if err != nil {
 		return UploadLease{}, err
 	}
-	affected, err := res.RowsAffected()
+	defer tx.Rollback()
+	lease, err := scanUploadLease(tx.QueryRow(`UPDATE upload_leases SET used_at = ? WHERE lease_hash = ? AND used_at IS NULL AND datetime(expires_at) > datetime(?) AND (user_id IS NULL OR EXISTS(SELECT 1 FROM users WHERE users.id=upload_leases.user_id AND status='active')) RETURNING `+uploadLeaseFields, now, hash, now))
 	if err != nil {
 		return UploadLease{}, err
 	}
-	if affected != 1 {
-		return UploadLease{}, sql.ErrNoRows
+	// A lease from an older server has no operation credential. It still needs
+	// the same commit fence and durable public quota reservation.
+	if err := uploadChanged(tx.Exec(`INSERT INTO upload_operations(lease_id, token_id, state) VALUES(?, ?, 'uploading')
+		ON CONFLICT(lease_id) DO UPDATE SET state='uploading' WHERE state='ready'`, lease.ID, lease.TokenID)); err != nil {
+		return UploadLease{}, err
 	}
-	return s.UploadLeaseByHash(hash)
+	return lease, tx.Commit()
 }
 
+const uploadLeaseFields = `id, lease_hash, source, session_id, token_id, role, dir_id, path, file_name, file_size, resource_fingerprint, expires_at, created_at, used_at, client_ip, user_id`
+
 func (s *Store) UploadLeaseByHash(hash string) (UploadLease, error) {
+	return scanUploadLease(s.DB.QueryRow(`SELECT `+uploadLeaseFields+` FROM upload_leases WHERE lease_hash = ?`, hash))
+}
+
+func scanUploadLease(row *sql.Row) (UploadLease, error) {
 	var lease UploadLease
-	err := s.DB.QueryRow(`SELECT id, lease_hash, source, session_id, token_id, role, dir_id, path, file_name, file_size, resource_fingerprint, expires_at, created_at, used_at, client_ip,user_id FROM upload_leases WHERE lease_hash = ?`, hash).Scan(
+	err := row.Scan(
 		&lease.ID, &lease.Hash, &lease.Source, &lease.SessionID, &lease.TokenID, &lease.Role, &lease.DirID, &lease.Path, &lease.FileName, &lease.FileSize, &lease.ResourceFingerprint, &lease.ExpiresAt, &lease.CreatedAt, &lease.UsedAt, &lease.ClientIP,
 		&lease.UserID,
 	)
@@ -664,7 +685,11 @@ func (s *Store) DeleteExpiredTokens(now time.Time) error {
 	if _, err := tx.Exec(`DELETE FROM upload_leases WHERE token_id IN (SELECT id FROM tokens WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime(?))`, now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM tokens WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime(?)`, now); err != nil {
+	// Natural expiry blocks new reservations, not an already admitted stream.
+	// Keep its token for refund and explicit revocation until the next sweep.
+	if _, err := tx.Exec(`DELETE FROM tokens WHERE expires_at IS NOT NULL AND datetime(expires_at) <= datetime(?)
+		AND NOT EXISTS (SELECT 1 FROM multipart_upload_reservations WHERE token_id=tokens.id)
+		AND NOT EXISTS (SELECT 1 FROM upload_operations WHERE token_id=tokens.id AND reserved_bytes IS NOT NULL AND state IN ('uploading','committing'))`, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -838,21 +863,12 @@ func (s *Store) TokenByHash(hash string) (Token, error) {
 }
 
 func (s *Store) TokenByID(id int64) (Token, error) {
+	return loadTokenByID(s.DB, id)
+}
+
+func loadTokenByID(db tokenDB, id int64) (Token, error) {
 	var t Token
-	err := s.DB.QueryRow(`SELECT id, token_hash, type, dir_id, path, resource_fingerprint, expires_at, max_uses, uses, uploaded_bytes, revoked, created_at FROM tokens WHERE id = ?`, id).Scan(
-		&t.ID,
-		&t.Hash,
-		&t.Type,
-		&t.DirID,
-		&t.Path,
-		&t.ResourceFingerprint,
-		&t.ExpiresAt,
-		&t.MaxUses,
-		&t.Uses,
-		&t.UploadedBytes,
-		&t.Revoked,
-		&t.CreatedAt,
-	)
+	err := scanToken(db.QueryRow(`SELECT id, token_hash, type, dir_id, path, resource_fingerprint, expires_at, max_uses, uses, uploaded_bytes, revoked, created_at FROM tokens WHERE id = ?`, id), &t)
 	return t, err
 }
 
@@ -888,7 +904,16 @@ WHERE token_hash = ?
 }
 
 func (s *Store) ReserveTokenUseByID(id int64, tokenType string, now time.Time, uploadBytes, uploadMaxBytes int64) (Token, error) {
-	res, err := s.DB.Exec(`
+	return reserveTokenByID(s.DB, id, tokenType, now, uploadBytes, uploadMaxBytes)
+}
+
+type tokenDB interface {
+	Exec(string, ...any) (sql.Result, error)
+	QueryRow(string, ...any) *sql.Row
+}
+
+func reserveTokenByID(db tokenDB, id int64, tokenType string, now time.Time, uploadBytes, uploadMaxBytes int64) (Token, error) {
+	res, err := db.Exec(`
 UPDATE tokens
 SET uses = uses + 1,
     uploaded_bytes = uploaded_bytes + ?
@@ -908,13 +933,13 @@ WHERE id = ?
 	}
 	if affected != 1 {
 		if uploadBytes > 0 && uploadMaxBytes > 0 {
-			if t, loadErr := s.TokenByID(id); loadErr == nil && t.Type == tokenType && t.UploadedBytes+uploadBytes > uploadMaxBytes {
+			if t, loadErr := loadTokenByID(db, id); loadErr == nil && t.Type == tokenType && t.UploadedBytes+uploadBytes > uploadMaxBytes {
 				return Token{}, ErrTokenUploadLimitExceeded
 			}
 		}
 		return Token{}, ErrTokenNotUsable
 	}
-	return s.TokenByID(id)
+	return loadTokenByID(db, id)
 }
 
 func (s *Store) ReleaseTokenUse(id int64, uploadBytes int64) error {
