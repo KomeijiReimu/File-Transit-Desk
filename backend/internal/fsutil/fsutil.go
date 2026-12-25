@@ -294,26 +294,57 @@ func ListDirectory(base, rel string, options ListOptions) (ListResult, error) {
 		entries = entries[:options.ScanLimit]
 	}
 	scannedEntries := len(entries)
-	out := make([]Entry, 0, len(entries))
+	// Keep the scan window and metadata-based ordering intact. Lowercase each
+	// name once, and build paths, timestamps and symlink checks only for this page.
+	type listed struct {
+		name, key string
+		info      os.FileInfo
+		directory bool
+	}
+	out := make([]listed, 0, len(entries))
 	for _, de := range entries {
-		if strings.HasPrefix(de.Name(), ".upload-") && strings.HasSuffix(de.Name(), ".tmp") {
+		name := de.Name()
+		if strings.HasPrefix(name, ".upload-") && strings.HasSuffix(name, ".tmp") {
 			// 上传临时文件不属于已提交文件，避免长上传期间被列表或下载入口提前暴露。
 			continue
 		}
-		p := filepath.ToSlash(filepath.Join(safeRel, de.Name()))
-		entry := Entry{Name: de.Name(), Path: p, Type: "unknown"}
 		info, infoErr := de.Info()
-		if infoErr == nil {
+		if infoErr != nil {
+			info = nil
+		}
+		out = append(out, listed{name, strings.ToLower(name), info, info != nil && info.IsDir()})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].directory != out[j].directory {
+			return out[i].directory
+		}
+		if out[i].key == out[j].key {
+			return out[i].name < out[j].name
+		}
+		return out[i].key < out[j].key
+	})
+	totalKnown := !truncated
+	var total *int64
+	if totalKnown {
+		value := int64(len(out))
+		total = &value
+	}
+	start := min(offset, int64(len(out)))
+	end := start + min(options.PageSize, int64(len(out))-start)
+	pageEntries := make([]Entry, 0, end-start)
+	for _, item := range out[start:end] {
+		p := filepath.ToSlash(filepath.Join(safeRel, item.name))
+		entry := Entry{Name: item.name, Path: p, Type: "unknown", IsDir: item.directory}
+		if info := item.info; info != nil {
 			entry.MetadataKnown = true
 			entry.Size = info.Size()
 			entry.ModifiedAt = info.ModTime().Format(time.RFC3339)
-			entry.IsDir = info.IsDir()
 			switch {
-			case info.IsDir():
+			case item.directory:
 				entry.Type = "directory"
 			case info.Mode()&os.ModeSymlink != 0:
 				entry.Type = "symlink"
-				targetPath := filepath.Join(full, de.Name())
+				targetPath := filepath.Join(full, item.name)
 				if target, statErr := os.Stat(targetPath); statErr == nil && target.Mode().IsRegular() {
 					if inside, insideErr := IsInside(base, targetPath); insideErr == nil && inside {
 						entry.Downloadable = true
@@ -326,33 +357,8 @@ func ListDirectory(base, rel string, options ListOptions) (ListResult, error) {
 				entry.Type = "other"
 			}
 		}
-		out = append(out, entry)
+		pageEntries = append(pageEntries, entry)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].IsDir != out[j].IsDir {
-			return out[i].IsDir
-		}
-		left, right := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
-		if left == right {
-			return out[i].Name < out[j].Name
-		}
-		return left < right
-	})
-	totalKnown := !truncated
-	var total *int64
-	if totalKnown {
-		value := int64(len(out))
-		total = &value
-	}
-	start := offset
-	if start > int64(len(out)) {
-		start = int64(len(out))
-	}
-	end := start + options.PageSize
-	if end < start || end > int64(len(out)) {
-		end = int64(len(out))
-	}
-	pageEntries := append([]Entry(nil), out[start:end]...)
 	return ListResult{Entries: pageEntries, Page: options.Page, PageSize: options.PageSize, HasMore: end < int64(len(out)), Truncated: truncated, TotalKnown: totalKnown, Total: total, ScannedEntries: scannedEntries, ScanLimit: options.ScanLimit}, nil
 }
 

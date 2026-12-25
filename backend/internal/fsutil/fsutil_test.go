@@ -95,6 +95,29 @@ func TestListDirectoryBoundedPaginationAndMetadataFailure(t *testing.T) {
 	}
 }
 
+func TestListDirectoryCaseTiesAcrossPages(t *testing.T) {
+	root := t.TempDir()
+	reader := &fakeDirectoryReader{entries: []os.DirEntry{
+		fakeDirEntry{name: "ä.txt", size: 3},
+		fakeDirEntry{name: "b.txt", size: 1},
+		fakeDirEntry{name: "z", mode: os.ModeDir},
+		fakeDirEntry{name: "Ä.txt", size: 2},
+	}}
+	opts := ListOptions{ScanLimit: 12, PageSize: 1, OpenDir: func(string) (DirectoryReader, error) { return reader, nil }}
+	for i, name := range []string{"z", "b.txt", "Ä.txt", "ä.txt"} {
+		opts.Page = int64(i + 1)
+		page, err := ListDirectory(root, "", opts)
+		if err != nil || len(page.Entries) != 1 || page.Entries[0].Path != name || page.Entries[0].Size != int64(i) || page.HasMore != (i < 3) {
+			t.Fatalf("page %d: %+v, %v", i+1, page, err)
+		}
+	}
+	opts.Page = 5
+	page, err := ListDirectory(root, "", opts)
+	if err != nil || page.Entries == nil || len(page.Entries) != 0 || page.HasMore {
+		t.Fatalf("empty page: %+v, %v", page, err)
+	}
+}
+
 func TestListDirectoryPageOverflowRejectedBeforeOpen(t *testing.T) {
 	opened := false
 	_, err := ListDirectory(t.TempDir(), "", ListOptions{ScanLimit: 5000, Page: int64(^uint64(0) >> 1), PageSize: 200, OpenDir: func(string) (DirectoryReader, error) {
