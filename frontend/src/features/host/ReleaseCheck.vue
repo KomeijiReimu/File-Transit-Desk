@@ -42,12 +42,12 @@ onBeforeUnmount(() => lifetime.abort())
       <small v-if="version">当前版本 {{ version }}</small>
       <p v-if="problem" class="hd-error">{{ problem }}</p>
       <p v-else-if="!release">正在检查新版本…</p>
-      <p v-else>{{ release.current ? '已是最新版本。' : `发现新版本 ${release.version}` }}</p>
+      <p v-else>{{ release.current ? '已是最新版本。' : `最新发布版本：${release.version}` }}</p>
     </div>
     <div class="hd-actions">
       <button class="hd-button" type="button" @click="$emit('close')">关闭</button>
       <button v-if="problem" class="hd-primary" type="button" @click="check">重试</button>
-      <a v-else-if="download" :href="download" class="hd-primary" target="_blank" rel="noopener noreferrer">查看新版本<HostIcon name="external" :size="16" /></a>
+      <a v-else-if="download" :href="download" class="hd-primary" target="_blank" rel="noopener noreferrer">查看发布页<HostIcon name="external" :size="16" /></a>
     </div>
   </HostDialog>
 </template>
