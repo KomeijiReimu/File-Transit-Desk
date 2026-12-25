@@ -289,18 +289,32 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
 // Only this isolated, offline profile records video. It runs before any desktop
 // process exists and serves the built UI and fake identity entirely in memory.
 async function qrPreview(browser) {
-  const page = await browser.newPage({
+  const options = {
     viewport: desktop, locale: 'zh-CN', colorScheme: 'light', reducedMotion: 'no-preference',
-    serviceWorkers: 'block', offline: true, recordVideo: { dir: process.env.TMPDIR, size: desktop },
-  })
+    serviceWorkers: 'block', offline: true,
+  }
+  const page = await browser.newPage({ ...options, recordVideo: { dir: process.env.TMPDIR, size: desktop } })
   monitor(page)
   const video = page.video()
   try {
-    await exerciseQr(page)
+    await exerciseQr(page, true)
   } finally {
     await page.close()
     await video.saveAs(join(output, 'control-qr-fixture.webm'))
     await video.delete()
+  }
+
+  // Run sequentially, with the encoder closed. The blank-page baseline isolates
+  // headless scheduling from the idle ring, which itself paints continuously.
+  const comparison = await browser.newPage(options)
+  monitor(comparison)
+  try {
+    const record = report.at(-1)
+    record.motionViewport = desktop
+    record.idleBlank = await idleFrames(comparison, 'headless Chromium, blank page, no recording')
+    await exerciseQr(comparison, false)
+  } finally {
+    await comparison.close()
   }
 }
 
@@ -311,6 +325,30 @@ async function tabTo(page, target) {
     if (await target.evaluate(el => el.matches(':focus-visible'))) return
   }
   assert.fail('Control was not reachable by keyboard')
+}
+
+function frameStats(intervals, environment) {
+  const rounded = ms => Math.round(ms * 10) / 10
+  const sorted = [...intervals].sort((a, b) => a - b)
+  const percentile = p => sorted.length ? rounded(sorted[Math.ceil(sorted.length * p) - 1]) : null
+  return {
+    environment, rafIntervalsMs: intervals.map(rounded), medianMs: percentile(.5), p95Ms: percentile(.95), maxMs: percentile(1),
+  }
+}
+
+async function idleFrames(page, environment) {
+  const intervals = await page.evaluate(() => new Promise(resolve => {
+    const intervals = []
+    let previous, frame
+    function sample(time) {
+      if (previous !== undefined) intervals.push(time - previous)
+      previous = time
+      frame = requestAnimationFrame(sample)
+    }
+    frame = requestAnimationFrame(sample)
+    setTimeout(() => { cancelAnimationFrame(frame); resolve(intervals) }, 1500)
+  }))
+  return frameStats(intervals, environment)
 }
 
 // Sample only the synthetic page. The first frame showing changed button state
@@ -339,19 +377,15 @@ async function observeOpening(start) {
     }, { capture: true, once: true })
     return () => {
       cancelAnimationFrame(frame)
-      const rounded = ms => Number.isFinite(ms) ? Math.round(ms * 10) / 10 : null
-      const sorted = [...intervals].sort((a, b) => a - b)
-      const percentile = p => rounded(sorted[Math.ceil(sorted.length * p) - 1])
       return {
-        environment: 'headless Chromium, recording WebM', firstResponseMs: rounded(firstResponseMs),
-        rafIntervalsMs: intervals.map(rounded), medianMs: percentile(.5), p95Ms: percentile(.95), maxMs: percentile(1),
+        intervals, firstResponseMs: Number.isFinite(firstResponseMs) ? Math.round(firstResponseMs * 10) / 10 : null,
         ringAnimationStarted: started, ringAnimationEnded: ended, distinctRingTransforms: transforms.size,
       }
     }
   })
 }
 
-async function exerciseQr(page) {
+async function exerciseQr(page, recording) {
   const origin = 'http://192.0.2.9:21990'
   const ip = '192.0.2.10'
   const address = `http://${ip}:17878`
@@ -422,6 +456,7 @@ async function exerciseQr(page) {
   assert.equal(settings.host, ip)
   await tabTo(page, start)
   await page.waitForTimeout(550)
+  if (!recording) report.at(-1).idleFixture = await idleFrames(page, 'headless Chromium, sharing off, no recording')
   const opening = await observeOpening(start)
   await page.keyboard.press('Enter')
   const code = page.getByRole('img', { name: '局域网共享二维码' })
@@ -429,11 +464,14 @@ async function exerciseQr(page) {
   await code.waitFor()
   assert.equal(links, 0)
   await page.waitForTimeout(1500)
-  const motion = await opening.evaluate(stop => stop())
-  report.at(-1).motion = motion
+  const { intervals, ...events } = await opening.evaluate(stop => stop())
   await opening.dispose()
+  const environment = recording ? 'headless Chromium, recording WebM' : 'headless Chromium, no recording'
+  const motion = { ...frameStats(intervals, environment), ...events }
+  report.at(-1)[recording ? 'motion' : 'motionUnrecorded'] = motion
   assert(motion.firstResponseMs !== null && motion.rafIntervalsMs.length > 0)
   assert(motion.ringAnimationStarted && motion.ringAnimationEnded && motion.distinctRingTransforms > 1)
+  if (!recording) return // Same opening, without duplicating screenshots or testing theme changes twice.
   const mainQr = await code.getAttribute('src')
   await shot(page, 'control-qr-fixture')
   const dark = button(page, '深色')
@@ -546,6 +584,8 @@ async function loginAfterRefresh(page, service) {
   await button(page, '选择文件').waitFor()
   await page.reload()
   await button(page, '选择文件').waitFor()
+  await page.getByRole('heading', { name: '上传', level: 1, exact: true }).waitFor()
+  assert.equal(await link(page, '上传').getAttribute('href'), '/upload')
   assert.equal(page.url(), service.origin + target)
 }
 
@@ -733,7 +773,7 @@ async function run() {
     await withDesktop(async (control, root) => {
       const desk = await step('Desktop: start passwordless loopback sharing without issuing a link', () => startOpen(browser, control, root))
       const visitor = await newPage(browser, phone)
-      await step('Visitor: private inbox, forced colors, zoom and mobile upload', () => openInbox(visitor, desk, shot))
+      await step('Visitor: private inbox, forced colors, 200% pinch (partial viewport only) and mobile upload', () => openInbox(visitor, desk, shot))
       await step('Desktop: inbox link, public upload and operator cancellation', () => quickInbox(browser, desk))
       await step('Visitor: enforce access password, invalidate old session and retry', async () => {
         await configure(desk, 'password')

@@ -27,7 +27,9 @@ async function zoomAndContrast(page, shot) {
     await shot(page, 'visitor-contrast')
     await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 2 })
     await page.waitForFunction(() => visualViewport.scale >= 1.99)
-    await shot(page, 'visitor-contrast-zoom', { fullPage: false })
+    // Pinch changes the visual viewport only. Reflow is checked separately at
+    // actual portrait/landscape layout widths with enlarged text in mobile.mjs.
+    await shot(page, 'visitor-contrast-pinch-200pct-partial-viewport', { fullPage: false })
   } finally {
     await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 })
     await cdp.detach()

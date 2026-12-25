@@ -23,6 +23,87 @@ function silentWav() {
   return bytes
 }
 
+async function longPressFile(page, shot) {
+  const file = button(page, '预览 example.txt')
+  await file.scrollIntoViewIfNeeded()
+  const point = await file.evaluate(el => {
+    const rect = el.getBoundingClientRect()
+    const x = rect.left + rect.width / 2
+    const y = rect.top + rect.height / 2
+    return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null
+  })
+  assert(point)
+  // Both preview and download first request a lease, even if a dialog flashes
+  // and disappears before we inspect the DOM. Count events, never collect URLs.
+  let leases = 0, downloads = 0
+  const requested = req => { if (new URL(req.url()).pathname === '/api/files/download-lease') leases++ }
+  const downloaded = () => { downloads++ }
+  const cdp = await page.context().newCDPSession(page)
+  page.on('request', requested)
+  page.on('download', downloaded)
+  try {
+    const selected = page.getByRole('checkbox', { name: '选择 example.txt', exact: true })
+    assert.equal(await selected.count(), 0)
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] })
+    try {
+      // Selection must happen while held, not as a side effect of releasing.
+      await selected.waitFor()
+      assert(await selected.isChecked())
+    } finally {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    }
+    await page.getByText('已选 1 个文件', { exact: true }).waitFor()
+    assert.equal(await button(page, 'example.txt').getAttribute('aria-pressed'), 'true')
+    assert(await button(page, '下载所选').isEnabled())
+    await shot(page, 'mobile-long-press')
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await tap(button(page, '取消'))
+    await file.waitFor()
+    assert.equal(await selected.count(), 0)
+    assert.equal(leases, 0)
+    assert.equal(downloads, 0)
+  } finally {
+    page.off('request', requested)
+    page.off('download', downloaded)
+    await cdp.detach()
+  }
+}
+
+async function checkLargeText(page, shot) {
+  const filename = page.getByText('example.txt', { exact: true })
+  const upload = page.getByRole('link', { name: '上传', exact: true })
+  const labels = [filename, upload, button(page, '选择')]
+  for (const size of [{ width: 430, height: 932 }, { width: 844, height: 390 }]) {
+    await page.setViewportSize(size)
+    await page.evaluate(() => scrollTo(0, 0))
+    const font = () => filename.evaluate(el => parseFloat(getComputedStyle(el).fontSize))
+    const original = await font()
+    const enlarged = await page.addStyleTag({ content: 'html { font-size: 150% !important }' })
+    try {
+      await page.evaluate(() => document.fonts.ready)
+      assert(await font() > original)
+      await shot(page, 'mobile-readonly-text-150pct', { fullPage: false })
+      // Vertical scrolling is expected in landscape; horizontal clipping or a
+      // covering overlay on a short label is not. Check actual text boxes too.
+      for (const label of labels) {
+        await label.scrollIntoViewIfNeeded()
+        assert(await label.evaluate(el => {
+          const box = el.getBoundingClientRect()
+          const range = document.createRange()
+          range.selectNodeContents(el)
+          const text = range.getBoundingClientRect()
+          return box.left >= -1 && box.right <= innerWidth + 1 && text.width > 0 && text.height > 0
+            && text.left >= box.left - 1 && text.right <= box.right + 1
+            && text.top >= box.top - 1 && text.bottom <= box.bottom + 1
+            && el.contains(document.elementFromPoint(text.left + text.width / 2, text.top + text.height / 2))
+        }))
+      }
+    } finally {
+      await enlarged.evaluate(el => el.remove())
+    }
+  }
+}
+
 export async function mobileWorkspace(page, desk, root, shot) {
   const library = join(root, 'media-readonly')
   const drop = join(root, 'mobile-inbox')
@@ -47,6 +128,7 @@ export async function mobileWorkspace(page, desk, root, shot) {
   assert.equal(await button(page, '打开 mobile-inbox').count(), 0)
   assert.equal(await page.getByText('hidden.txt').count(), 0)
   await tap(libraryButton)
+  await longPressFile(page, shot)
   const sheet = dialog(page, '文件预览')
   for (const name of ['example.txt', 'pixel.png', 'silence.wav']) {
     await tap(button(page, `预览 ${name}`))
@@ -72,6 +154,8 @@ export async function mobileWorkspace(page, desk, root, shot) {
     assert.equal(await send.count(), 0)
   }
   await shot(page, 'mobile-readonly')
+  await checkLargeText(page, shot)
+  await page.setViewportSize({ width: 320, height: 568 })
   await tap(button(page, '返回上级'))
   const recipients = page.getByRole('combobox', { name: '收件位置', exact: true })
   await recipients.selectOption({ label: 'mobile-inbox' })
