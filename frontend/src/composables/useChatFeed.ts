@@ -1,15 +1,20 @@
 import { computed, ref } from 'vue'
 import { ApiError, api } from '@/api'
 import { chatErrorMessage } from '@/chatErrors'
+import { createChatProjection, normalizeChatMessage } from '@/features/chat/chatProjection'
 import type {
   ChatBatchDeleteResponse,
   ChatCapabilities,
   ChatChangesResponse,
   ChatClearResponse,
   ChatHistoryResponse,
-  ChatMessage,
   ChatMutationResponse,
 } from '@/types'
+
+export {
+  chatWatermarkIsNewer, normalizeChatMessage,
+  type ChatMessageWatermark, type ChatProjectionSource,
+} from '@/features/chat/chatProjection'
 
 export interface ChatApiClient {
   chatCapabilities: (signal?: AbortSignal) => Promise<ChatCapabilities>
@@ -52,67 +57,11 @@ function isAbortError(error: unknown) {
     || (error instanceof DOMException && error.name === 'AbortError')
 }
 
-export function normalizeChatMessage(message: ChatMessage, admin: boolean): ChatMessage {
-  const status = message.status
-  const body = status === 'deleted' || (!admin && status === 'withdrawn')
-    ? null
-    : typeof message.body === 'string' ? message.body : null
-  const normalized: ChatMessage = {
-    id: message.id,
-    authorTag: message.authorTag,
-    role: message.role,
-    body,
-    status,
-    isMine: Boolean(message.isMine),
-    createdAt: message.createdAt,
-    withdrawnAt: message.withdrawnAt || null,
-    deletedAt: message.deletedAt || null,
-    canWithdraw: status === 'active' && Boolean(message.canWithdraw),
-    withdrawUntil: status === 'active' ? message.withdrawUntil || null : null,
-    sourceIP: typeof message.sourceIP === 'string' ? message.sourceIP : '',
-  }
-  return normalized
-}
-
-export type ChatProjectionSource = 'mutation' | 'history' | 'changes'
-
-export interface ChatMessageWatermark {
-  generation: number
-  seq: number
-  source: ChatProjectionSource
-  priority: number
-}
-
-const CHAT_PROJECTION_PRIORITY: Record<ChatProjectionSource, number> = {
-  mutation: 0,
-  history: 1,
-  changes: 2,
-}
-
 interface ChatRequestContext {
   revision: number
   generation: number | null
   admin: boolean
   subjectKey: string
-}
-
-interface VersionedChatMessage {
-  message: ChatMessage
-  watermark: ChatMessageWatermark
-}
-
-function serviceSeqValid(value: number) {
-  return Number.isSafeInteger(value) && value >= 0
-}
-
-function watermark(generation: number, seq: number, source: ChatProjectionSource): ChatMessageWatermark {
-  return { generation, seq, source, priority: CHAT_PROJECTION_PRIORITY[source] }
-}
-
-export function chatWatermarkIsNewer(current: ChatMessageWatermark, incoming: ChatMessageWatermark) {
-  if (current.generation !== incoming.generation) return false
-  if (current.seq !== incoming.seq) return incoming.seq > current.seq
-  return incoming.priority > current.priority
 }
 
 export function useChatFeed(options: UseChatFeedOptions) {
@@ -128,7 +77,9 @@ export function useChatFeed(options: UseChatFeedOptions) {
     active: options.active ?? true,
   }
 
-  const messages = ref<ChatMessage[]>([])
+  let authorizationBlocked = false
+  const projection = createChatProjection(() => binding.admin && binding.active && !authorizationBlocked)
+  const { generation, cursor, latestChangeSeq, hasMore, nextBeforeId } = projection
   const capabilities = ref<ChatCapabilities | null>(null)
   const capabilitiesLoading = ref(false)
   const capabilitiesError = ref('')
@@ -137,15 +88,6 @@ export function useChatFeed(options: UseChatFeedOptions) {
   const initialized = ref(false)
   const loadingOlder = ref(false)
   const olderError = ref('')
-  const hasMore = ref(false)
-  const nextBeforeId = ref<number | null>(null)
-  const generation = ref<number | null>(null)
-  const cursor = ref(0)
-  const latestChangeSeq = ref(0)
-  const selectedIds = ref<number[]>([])
-  const selectionError = ref('')
-  const selectedCount = computed(() => selectedIds.value.length)
-  const selectionAtLimit = computed(() => selectedIds.value.length >= 100)
   const syncing = ref(false)
   const syncWarning = ref('')
   const refreshNotice = ref('')
@@ -174,9 +116,7 @@ export function useChatFeed(options: UseChatFeedOptions) {
   let initializePromise: Promise<boolean> | null = null
   let syncPromise: Promise<void> | null = null
   let authRevalidationPromise: Promise<unknown> | null = null
-  let authorizationBlocked = false
   const mutationControllers = new Set<AbortController>()
-  const messageWatermarks = new Map<number, ChatMessageWatermark>()
 
   function visible() {
     return typeof document === 'undefined' || document.visibilityState !== 'hidden'
@@ -185,6 +125,20 @@ export function useChatFeed(options: UseChatFeedOptions) {
   function clearTimer() {
     if (timer !== undefined) window.clearTimeout(timer)
     timer = undefined
+  }
+
+  function canPoll() {
+    return started && !disposed && binding.active && !authorizationBlocked && !resetBlocked.value
+      && initialized.value && generation.value !== null && visible()
+  }
+
+  function pausePolling() {
+    clearTimer()
+    // 只暂停增量同步。首次加载不依赖可见性，恢复时也不等待已取消的请求结束。
+    syncController?.abort()
+    syncController = undefined
+    syncPromise = null
+    syncing.value = false
   }
 
   function clearNoticeTimer() {
@@ -207,7 +161,7 @@ export function useChatFeed(options: UseChatFeedOptions) {
 
   function schedule(delay = successDelay()) {
     clearTimer()
-    if (!started || disposed || !binding.active || authorizationBlocked || !initialized.value || resetBlocked.value || !visible()) return
+    if (!canPoll()) return
     timer = window.setTimeout(() => {
       timer = undefined
       void syncNow()
@@ -240,75 +194,6 @@ export function useChatFeed(options: UseChatFeedOptions) {
       && context.subjectKey === binding.subjectKey
       && binding.active
       && !authorizationBlocked
-  }
-
-  function clearSelection() {
-    selectedIds.value = []
-    selectionError.value = ''
-  }
-
-  function reconcileSelection() {
-    if (!binding.admin) {
-      clearSelection()
-      return
-    }
-    const byId = new Map(messages.value.map((message) => [message.id, message]))
-    const next = selectedIds.value.filter((id) => {
-      const message = byId.get(id)
-      return !message || message.status !== 'deleted'
-    })
-    if (next.length !== selectedIds.value.length) selectedIds.value = next
-    if (selectedIds.value.length < 100) selectionError.value = ''
-  }
-
-  function toggleSelection(id: number, selected: boolean) {
-    selectionError.value = ''
-    if (!binding.admin || !binding.active || authorizationBlocked) return false
-    const message = messages.value.find((item) => item.id === id)
-    if (!message || message.status === 'deleted') return false
-    const current = new Set(selectedIds.value)
-    if (!selected) {
-      current.delete(id)
-      selectedIds.value = [...current]
-      return true
-    }
-    if (current.has(id)) return true
-    if (current.size >= 100) {
-      selectionError.value = '最多选择 100 条消息。'
-      return false
-    }
-    current.add(id)
-    selectedIds.value = [...current]
-    return true
-  }
-
-  function applyVersionedMessages(incoming: VersionedChatMessage[], admin: boolean) {
-    if (!incoming.length) return
-    const byId = new Map(messages.value.map((message) => [message.id, message]))
-    let changed = false
-    incoming.forEach(({ message, watermark: incomingWatermark }) => {
-      if (incomingWatermark.generation !== generation.value) return
-      const currentWatermark = messageWatermarks.get(message.id)
-      if (currentWatermark && !chatWatermarkIsNewer(currentWatermark, incomingWatermark)) return
-      // 当前响应的规范化投影整体替换旧对象，绝不保留旧正文或投影专属字段。
-      byId.set(message.id, normalizeChatMessage(message, admin))
-      messageWatermarks.set(message.id, incomingWatermark)
-      changed = true
-    })
-    if (changed) {
-      messages.value = [...byId.values()].sort((left, right) => left.id - right.id)
-      reconcileSelection()
-    }
-  }
-
-  function initializeMessagesFromSnapshot(incoming: ChatMessage[], snapshotGeneration: number, snapshotSeq: number, admin: boolean) {
-    messages.value = []
-    messageWatermarks.clear()
-    clearSelection()
-    applyVersionedMessages(incoming.map((message) => ({
-      message,
-      watermark: watermark(snapshotGeneration, snapshotSeq, 'history'),
-    })), admin)
   }
 
   async function loadCapabilities() {
@@ -353,32 +238,10 @@ export function useChatFeed(options: UseChatFeedOptions) {
       const limit = capabilities.value?.historyDefaultLimit
       const result = await client.chatMessages(context.admin, { limit }, controller.signal)
       if (requestId !== historyRequestId || !requestContextIsCurrent(context)) return false
-      if (!Number.isSafeInteger(result.generation) || result.generation < 1) {
-        throw new ApiError('聊天同步 generation 无效。', 400, undefined, 'chat_generation_invalid')
-      }
-      if (!serviceSeqValid(result.latestChangeSeq)) {
-        throw new ApiError('聊天历史水位无效。', 409, undefined, 'chat_cursor_reset_required')
-      }
-      if (context.generation !== null && result.generation !== context.generation) {
+      if (!projection.applyHistory(result, context.admin, 'latest')) {
         await handleCursorReset()
         return false
       }
-
-      if (context.generation === null) {
-        generation.value = result.generation
-        initializeMessagesFromSnapshot(result.messages || [], result.generation, result.latestChangeSeq, context.admin)
-        // 只有初始或 reset 后的最新快照建立全局游标。
-        cursor.value = result.latestChangeSeq
-        latestChangeSeq.value = result.latestChangeSeq
-      } else {
-        applyVersionedMessages((result.messages || []).map((message) => ({
-          message,
-          watermark: watermark(result.generation, result.latestChangeSeq, 'history'),
-        })), context.admin)
-        latestChangeSeq.value = Math.max(latestChangeSeq.value, result.latestChangeSeq)
-      }
-      nextBeforeId.value = result.nextBeforeId ?? null
-      hasMore.value = Boolean(result.hasMore)
       initialized.value = true
       lastSyncedAt.value = new Date()
       syncWarning.value = ''
@@ -401,37 +264,26 @@ export function useChatFeed(options: UseChatFeedOptions) {
 
   function invalidateProjectionState(clearCapabilities: boolean, blocked: boolean) {
     stateRevision += 1
-    clearTimer()
+    pausePolling()
     clearNoticeTimer()
     if (clearCapabilities) capabilityController?.abort()
-    syncController?.abort()
     olderController?.abort()
     historyController?.abort()
     mutationControllers.forEach((controller) => controller.abort())
     mutationControllers.clear()
     if (clearCapabilities) capabilityController = undefined
-    syncController = undefined
     olderController = undefined
     historyController = undefined
     if (clearCapabilities) capabilityRequestId += 1
     olderRequestId += 1
     historyRequestId += 1
     initializePromise = null
-    syncPromise = null
-    messages.value = []
-    messageWatermarks.clear()
-    nextBeforeId.value = null
-    hasMore.value = false
-    generation.value = null
-    cursor.value = 0
-    latestChangeSeq.value = 0
-    clearSelection()
+    projection.reset()
     initialized.value = false
     initialLoading.value = false
     loadingOlder.value = false
     initialError.value = ''
     olderError.value = ''
-    syncing.value = false
     syncWarning.value = ''
     refreshNotice.value = ''
     lastSyncedAt.value = null
@@ -548,20 +400,10 @@ export function useChatFeed(options: UseChatFeedOptions) {
       const limit = capabilities.value?.historyDefaultLimit
       const result = await client.chatMessages(context.admin, { beforeId, limit }, controller.signal)
       if (requestId !== olderRequestId || !requestContextIsCurrent(context)) return false
-      if (context.generation === null || result.generation !== context.generation) {
+      if (!projection.applyHistory(result, context.admin, 'older')) {
         await handleCursorReset()
         return false
       }
-      if (!serviceSeqValid(result.latestChangeSeq)) {
-        throw new ApiError('聊天历史水位无效。', 409, undefined, 'chat_cursor_reset_required')
-      }
-      applyVersionedMessages((result.messages || []).map((message) => ({
-        message,
-        watermark: watermark(context.generation as number, result.latestChangeSeq, 'history'),
-      })), context.admin)
-      latestChangeSeq.value = Math.max(latestChangeSeq.value, result.latestChangeSeq)
-      nextBeforeId.value = result.nextBeforeId ?? null
-      hasMore.value = Boolean(result.hasMore)
       return true
     } catch (error) {
       if (isAbortError(error)) return false
@@ -581,45 +423,21 @@ export function useChatFeed(options: UseChatFeedOptions) {
     }
   }
 
-  function validatedChangePage(result: ChatChangesResponse, context: ChatRequestContext, pageCursor: number) {
-    if (context.generation === null
-      || result.generation !== context.generation
-      || !serviceSeqValid(result.nextAfterSeq)
-      || !serviceSeqValid(result.latestChangeSeq)
-      || result.nextAfterSeq < pageCursor
-      || result.nextAfterSeq > result.latestChangeSeq
-      || (result.hasMore && result.nextAfterSeq === pageCursor)) {
-      throw new ApiError('聊天同步游标已失效。', 409, undefined, 'chat_cursor_reset_required')
-    }
-    const ordered = [...(result.changes || [])].sort((left, right) => left.seq - right.seq)
-    if (ordered.some((change, index) => !serviceSeqValid(change.seq)
-      || change.seq <= pageCursor
-      || change.seq > result.nextAfterSeq
-      || (index > 0 && change.seq <= (ordered[index - 1]?.seq || 0)))) {
-      throw new ApiError('聊天同步变更页无效。', 409, undefined, 'chat_cursor_reset_required')
-    }
-    return ordered
+  function pollIsCurrent(controller: AbortController, context: ChatRequestContext) {
+    return syncController === controller && canPoll() && requestContextIsCurrent(context)
   }
 
   async function readChangePages(controller: AbortController, context: ChatRequestContext) {
     let pageHasMore = false
     for (let page = 0; page < maxChangePages; page += 1) {
-      if (!requestContextIsCurrent(context) || context.generation === null) return false
-      const pageCursor = cursor.value
+      if (!pollIsCurrent(controller, context) || context.generation === null) return false
       const result = await client.chatChanges(context.admin, {
-        afterSeq: pageCursor,
+        afterSeq: cursor.value,
         generation: context.generation,
         limit: capabilities.value?.changesMaxLimit,
       }, controller.signal)
-      if (!requestContextIsCurrent(context)) return false
-      const ordered = validatedChangePage(result, context, pageCursor)
-      applyVersionedMessages(ordered.map((change) => ({
-        message: change.message,
-        watermark: watermark(context.generation as number, change.seq, 'changes'),
-      })), context.admin)
-      // mutation.eventSeq 与 change.seq 都不能单独推进游标，只接受服务端分页返回的 nextAfterSeq。
-      cursor.value = result.nextAfterSeq
-      latestChangeSeq.value = Math.max(latestChangeSeq.value, result.latestChangeSeq)
+      if (!pollIsCurrent(controller, context)) return false
+      projection.applyChanges(result, context.admin)
       lastSyncedAt.value = new Date()
       pageHasMore = Boolean(result.hasMore)
       if (!pageHasMore) return false
@@ -629,9 +447,7 @@ export function useChatFeed(options: UseChatFeedOptions) {
 
   function syncNow() {
     clearTimer()
-    if (disposed || !started || !binding.active || authorizationBlocked || !visible() || !initialized.value || generation.value === null || resetBlocked.value) {
-      return Promise.resolve()
-    }
+    if (!canPoll()) return Promise.resolve()
     if (syncPromise) return syncPromise
 
     const context = captureRequestContext()
@@ -643,16 +459,16 @@ export function useChatFeed(options: UseChatFeedOptions) {
     pending = (async () => {
       try {
         const continueImmediately = await readChangePages(controller, context)
-        if (!requestContextIsCurrent(context)) return
+        if (!pollIsCurrent(controller, context)) return
         failureCount = 0
         resetStreak = 0
         syncWarning.value = ''
         nextDelay = continueImmediately ? 50 : successDelay()
       } catch (error) {
         if (handleSensitiveAuthError(error, context, context.admin)) return
-        if (!requestContextIsCurrent(context)) return
+        if (!pollIsCurrent(controller, context)) return
         if (isAbortError(error)) {
-          if (visible()) nextDelay = 0
+          nextDelay = 0
           return
         }
         if (error instanceof ApiError && error.code === 'chat_cursor_reset_required') {
@@ -699,14 +515,9 @@ export function useChatFeed(options: UseChatFeedOptions) {
     mutationControllers.add(controller)
     try {
       const result = await request(controller.signal)
-      if (requestContextIsCurrent(context) && context.generation !== null && serviceSeqValid(result.eventSeq)) {
-        applyVersionedMessages([{
-          message: result.message,
-          watermark: watermark(context.generation, result.eventSeq, 'mutation'),
-        }], context.admin)
-        latestChangeSeq.value = Math.max(latestChangeSeq.value, result.eventSeq)
+      if (requestContextIsCurrent(context) && context.generation !== null) {
+        projection.applyMutation(result, context.admin)
       }
-      // eventSeq 故意不写入 cursor；后续 changes 会按 id 覆盖同一消息。
       return normalizeChatMessage(result.message, context.admin)
     } catch (error) {
       if (handleSensitiveAuthError(error, context, adminEndpoint)) throw error
@@ -751,18 +562,7 @@ export function useChatFeed(options: UseChatFeedOptions) {
     try {
       const result = await client.batchDeleteChatMessages(requestedIDs, controller.signal)
       if (!requestContextIsCurrent(context) || context.generation === null) return result
-      if (!Array.isArray(result.mutations)
-        || result.mutations.some((mutation) => !serviceSeqValid(mutation.eventSeq))) {
-        throw new ApiError('批量删除响应无效。', 409, undefined, 'chat_state_conflict')
-      }
-      applyVersionedMessages(result.mutations.map((mutation) => ({
-        message: mutation.message,
-        watermark: watermark(context.generation as number, mutation.eventSeq, 'mutation'),
-      })), context.admin)
-      result.mutations.forEach((mutation) => {
-        latestChangeSeq.value = Math.max(latestChangeSeq.value, mutation.eventSeq)
-      })
-      reconcileSelection()
+      projection.applyMutations(result.mutations, context.admin)
       return result
     } catch (error) {
       if (handleSensitiveAuthError(error, context, true)) throw error
@@ -822,18 +622,14 @@ export function useChatFeed(options: UseChatFeedOptions) {
   }
 
   function onVisibilityChange() {
-    if (!binding.active || authorizationBlocked) return
-    if (!visible()) {
-      clearTimer()
-      syncController?.abort()
-      return
-    }
+    if (!visible()) return pausePolling()
+    if (!started || disposed || !binding.active || authorizationBlocked || resetBlocked.value) return
     if (initialized.value) void syncNow()
     else if (!initialLoading.value) void initialize()
   }
 
   function onWindowFocus() {
-    if (binding.active && !authorizationBlocked && visible() && initialized.value) void syncNow()
+    if (canPoll()) void syncNow()
   }
 
   async function start() {
@@ -853,26 +649,21 @@ export function useChatFeed(options: UseChatFeedOptions) {
     disposed = true
     started = false
     stateRevision += 1
-    clearTimer()
+    pausePolling()
     clearNoticeTimer()
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
     if (typeof window !== 'undefined') window.removeEventListener('focus', onWindowFocus)
     capabilityController?.abort()
     historyController?.abort()
     olderController?.abort()
-    syncController?.abort()
     mutationControllers.forEach((controller) => controller.abort())
     mutationControllers.clear()
     initializePromise = null
-    syncPromise = null
-    messages.value = []
-    messageWatermarks.clear()
-    latestChangeSeq.value = 0
-    clearSelection()
+    projection.reset()
   }
 
   return {
-    messages,
+    messages: projection.messages,
     capabilities,
     capabilitiesLoading,
     capabilitiesError,
@@ -886,10 +677,10 @@ export function useChatFeed(options: UseChatFeedOptions) {
     generation,
     cursor,
     latestChangeSeq,
-    selectedIds,
-    selectedCount,
-    selectionAtLimit,
-    selectionError,
+    selectedIds: projection.selectedIds,
+    selectedCount: projection.selectedCount,
+    selectionAtLimit: projection.selectionAtLimit,
+    selectionError: projection.selectionError,
     syncing,
     syncWarning,
     refreshNotice,
@@ -907,8 +698,8 @@ export function useChatFeed(options: UseChatFeedOptions) {
     send,
     withdraw,
     remove,
-    toggleSelection,
-    clearSelection,
+    toggleSelection: projection.toggleSelection,
+    clearSelection: projection.clearSelection,
     batchDelete,
     clearAll,
   }

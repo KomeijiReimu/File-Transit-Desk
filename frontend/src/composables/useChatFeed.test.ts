@@ -920,8 +920,81 @@ describe('useChatFeed', () => {
     expect(feed.generation.value).toBeNull()
     expect(feed.initialError.value).toContain('连续刷新失败')
     expect(client.chatMessages).toHaveBeenCalledTimes(2)
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('focus'))
     await vi.advanceTimersByTimeAsync(60_000)
+    expect(client.chatMessages).toHaveBeenCalledTimes(2)
     expect(client.chatChanges).toHaveBeenCalledTimes(2)
+    feed.dispose()
+  })
+
+  it('finishes the first snapshot while hidden but waits for visibility to poll from its cursor', async () => {
+    let visibility: DocumentVisibilityState = 'hidden'
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility)
+    const client = makeClient({
+      chatMessages: vi.fn(async () => history([message(1)], { generation: 3, latestChangeSeq: 17 })),
+      chatChanges: vi.fn(async () => changes([], { generation: 3, nextAfterSeq: 17, latestChangeSeq: 17 })),
+    })
+    const feed = useChatFeed({ admin: false, client, random: () => 0.5 })
+    await expect(feed.start()).resolves.toBe(true)
+    expect(feed.messages.value).toEqual([expect.objectContaining({ id: 1 })])
+    window.dispatchEvent(new Event('focus'))
+    await feed.syncNow()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(client.chatChanges).not.toHaveBeenCalled()
+
+    visibility = 'visible'
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('focus'))
+    await flushMicrotasks()
+    expect(client.chatCapabilities).toHaveBeenCalledTimes(1)
+    expect(client.chatMessages).toHaveBeenCalledTimes(1)
+    expect(client.chatChanges).toHaveBeenCalledTimes(1)
+    expect(client.chatChanges).toHaveBeenCalledWith(false, { afterSeq: 17, generation: 3, limit: 500 }, expect.any(AbortSignal))
+    feed.dispose()
+  })
+
+  it('resumes from the last committed page without waiting for an aborted poll or accepting its late page', async () => {
+    let visibility: DocumentVisibilityState = 'visible'
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility)
+    const late = deferred<ChatChangesResponse>()
+    const resumed = deferred<ChatChangesResponse>()
+    const chatChanges = vi.fn<ChatApiClient['chatChanges']>()
+      .mockResolvedValueOnce(changes([change(5, message(5))], { hasMore: true, latestChangeSeq: 8 }))
+      .mockReturnValueOnce(late.promise)
+      .mockReturnValueOnce(resumed.promise)
+      .mockResolvedValue(changes([], { nextAfterSeq: 8, latestChangeSeq: 8 }))
+    const client = makeClient({ chatChanges })
+    const feed = useChatFeed({ admin: false, client, random: () => 0.5 })
+    await feed.start()
+    const oldPoll = feed.syncNow()
+    await flushMicrotasks()
+    expect(feed.cursor.value).toBe(5)
+    visibility = 'hidden'
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(chatChanges.mock.calls[1]?.[2]?.aborted).toBe(true)
+    expect(feed.syncing.value).toBe(false)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(chatChanges).toHaveBeenCalledTimes(2)
+
+    visibility = 'visible'
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('focus'))
+    expect(chatChanges).toHaveBeenCalledTimes(3)
+    expect(chatChanges).toHaveBeenLastCalledWith(false, { afterSeq: 5, generation: 1, limit: 500 }, expect.any(AbortSignal))
+    late.resolve(changes([change(7, message(7))], { hasMore: true, latestChangeSeq: 10 }))
+    await oldPoll
+    expect(feed.syncing.value).toBe(true)
+    expect(feed.cursor.value).toBe(5)
+    expect(feed.latestChangeSeq.value).toBe(8)
+    expect(chatChanges).toHaveBeenCalledTimes(3)
+
+    resumed.resolve(changes([change(8, message(8))]))
+    await flushMicrotasks()
+    expect(feed.messages.value.map(({ id }) => id)).toEqual([5, 8])
+    expect(feed.cursor.value).toBe(8)
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(chatChanges).toHaveBeenCalledTimes(4)
     feed.dispose()
   })
 
