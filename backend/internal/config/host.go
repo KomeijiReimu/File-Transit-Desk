@@ -1,0 +1,234 @@
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"gopkg.in/yaml.v3"
+)
+
+// SaveHostConfig creates the two layers without copying an example. Subsequent
+// edits use the same settings merge as the web administrator.
+func SaveHostConfig(path string, c *Config, credentialsChanged bool) error {
+	if c.Legacy() || c.Auth.Admin.PasswordSHA256 != "" {
+		return ErrLegacyConfig
+	}
+	next, err := c.NormalizedClone()
+	if err != nil {
+		return err
+	}
+	if next.source == nil {
+		node, err := configNode(next)
+		if err != nil {
+			return err
+		}
+		data, err := yaml.Marshal(node)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(filepath.Join(filepath.Dir(path), "settings.yaml"), data, 0600); err != nil {
+			return err
+		}
+	} else if err := SaveAtomic(path, next); err != nil {
+		return err
+	} else if !credentialsChanged {
+		return nil
+	}
+	data, err := yaml.Marshal(map[string]any{"admin": map[string]string{
+		"username": next.Auth.Admin.Username, "password_hash": next.Auth.Admin.PasswordHash,
+	}})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0600)
+}
+
+// SaveHostProfile stores the mode selector and quick profile, never credentials.
+func SaveHostProfile(path string, mode, host string, port int, resources []Dir) error {
+	if mode != "quick" && mode != "server" {
+		return errors.New("请选择快速分享或长期服务。")
+	}
+	data, err := yaml.Marshal(HostProfile{Mode: mode, Host: host, Port: port, Resources: resources})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0600)
+}
+
+type HostProfile struct {
+	Mode      string
+	Host      string
+	Port      int
+	Resources []Dir
+}
+
+const hostMarker = ".host-pending.json"
+const hostBackup = ".host-rollback"
+
+var hostFiles = [...]string{"config.yaml", "settings.yaml", "settings.yaml.bak", "host.yaml"}
+
+// HostJournal only stores file identities. Credential bytes remain in a private
+// bootstrap copy, never in the marker, the quick profile, or settings.yaml.
+type HostJournal struct {
+	ID       string
+	HadDB    bool
+	Previous map[string]string // empty digest means the file did not exist
+}
+
+func PendingHostSave(dir string) (*HostJournal, error) {
+	data, err := os.ReadFile(filepath.Join(dir, hostMarker))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var j HostJournal
+	if json.Unmarshal(data, &j) != nil || j.ID == "" || len(j.Previous) != len(hostFiles) {
+		return nil, errors.New("本机保存记录损坏。")
+	}
+	for _, name := range hostFiles {
+		if _, ok := j.Previous[name]; !ok {
+			return nil, errors.New("本机保存记录不完整。")
+		}
+	}
+	return &j, nil
+}
+
+func BeginHostSave(dir, id string) (*HostJournal, error) {
+	if _, err := os.Lstat(filepath.Join(dir, hostMarker)); !os.IsNotExist(err) {
+		return nil, errors.New("请重启应用以恢复上次保存。")
+	}
+	backup := filepath.Join(dir, hostBackup)
+	if err := os.Mkdir(backup, 0700); err != nil && !os.IsExist(err) {
+		return nil, err
+	}
+	if fi, err := os.Lstat(backup); err != nil || !fi.IsDir() {
+		return nil, errors.New("临时备份目录不可用。")
+	}
+	j := &HostJournal{ID: id, Previous: map[string]string{}}
+	if fi, err := os.Lstat(filepath.Join(dir, "server.db")); err == nil && fi.Mode().IsRegular() {
+		j.HadDB = true
+	} else if !os.IsNotExist(err) {
+		return nil, errors.New("长期服务数据库不可用。")
+	}
+	if !j.HadDB {
+		for _, suffix := range []string{"-journal", "-shm", "-wal"} {
+			if _, err := os.Lstat(filepath.Join(dir, "server.db"+suffix)); !os.IsNotExist(err) {
+				return nil, errors.New("检测到未恢复的数据库日志。")
+			}
+		}
+	}
+	for _, name := range hostFiles {
+		path := filepath.Join(dir, name)
+		fi, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			j.Previous[name] = ""
+			continue
+		}
+		if err != nil || !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("无法备份 %s。", name)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeFileAtomic(filepath.Join(backup, name), data, 0600); err != nil {
+			return nil, err
+		}
+		j.Previous[name] = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	data, err := json.Marshal(j)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(filepath.Join(dir, hostMarker), data, 0600); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+// Restore is repeatable: keep every backup and the marker until all restored
+// files (including an originally absent first-run DB) are durable.
+func (j *HostJournal) Restore(dir string) error {
+	for _, name := range hostFiles {
+		path := filepath.Join(dir, name)
+		if j.Previous[name] == "" {
+			if err := removeHostFile(path); err != nil {
+				return err
+			}
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, hostBackup, name))
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != j.Previous[name] {
+			return fmt.Errorf("无法恢复 %s。", name)
+		}
+		if err := writeFileAtomic(path, data, 0600); err != nil {
+			return err
+		}
+	}
+	if !j.HadDB {
+		for _, suffix := range []string{"-journal", "-shm", "-wal", ""} {
+			if err := removeHostFile(filepath.Join(dir, "server.db"+suffix)); err != nil {
+				return err
+			}
+		}
+	}
+	return syncDir(dir)
+}
+
+func removeHostFile(path string) error {
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !fi.Mode().IsRegular() {
+		return fmt.Errorf("无法清理 %s。", filepath.Base(path))
+	}
+	return os.Remove(path)
+}
+
+func FinishHostSave(dir string) error {
+	if err := removeHostFile(filepath.Join(dir, hostMarker)); err != nil {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	return DiscardHostBackups(dir)
+}
+
+func DiscardHostBackups(dir string) error {
+	path := filepath.Join(dir, hostBackup)
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !fi.IsDir() {
+		return errors.New("无法清理临时备份。")
+	}
+	for _, name := range hostFiles {
+		if err := removeHostFile(filepath.Join(path, name)); err != nil {
+			return err
+		}
+	}
+	// A process can die between CreateTemp and Rename while staging a copy.
+	// Only clean regular files in this dedicated directory, never recurse or
+	// follow a symlink. Unknown entries are preserved and fail the final Rmdir.
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if matched, _ := filepath.Match(".config-?*.yaml.tmp", entry.Name()); matched {
+			if err := removeHostFile(filepath.Join(path, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return os.Remove(path)
+}
