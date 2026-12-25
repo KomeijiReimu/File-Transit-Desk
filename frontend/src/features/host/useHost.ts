@@ -6,11 +6,12 @@ import {
 } from './control'
 import { isAbsolutePath, readOnlyFile, shareKind, validPassword } from './sharing'
 
-export type Panel = 'settings' | 'add' | 'edit' | 'toggle' | 'remove' | 'quit' | 'stop' | 'transfers' | 'update' | 'import'
+export type Panel = 'settings' | 'add' | 'add-folder' | 'edit' | 'toggle' | 'remove' | 'quit' | 'stop' | 'transfers' | 'update' | 'import'
   | 'storage' | 'inbox' | 'accounts' | 'activity' | 'messages' | 'links' | 'link'
 type Action = 'profile' | 'save' | 'start' | 'stop' | 'stop-now' | 'quit' | 'link' | 'integration' | 'import' | 'storage'
 
 type ShareIntent = { resource: Resource; host: string; port: number; managementId: string; access: Access }
+type DropItem = { webkitGetAsEntry?: () => { isDirectory: boolean } | null }
 
 const drainDelays = [60, 120, 250, 500]
 const staleForm = '设置已更改，请关闭后重新打开再保存。'
@@ -343,7 +344,7 @@ export function useHost(launchKey: string | null) {
     if (pending.value && !(waitingForExit.value && (!next || next === 'transfers'))) return
     if (locked.value && next && !['stop', 'quit', 'transfers', 'update'].includes(next)) return
     const targetsResource = next === 'edit' || next === 'toggle' || next === 'remove'
-    const changesResources = targetsResource || next === 'add' || next === 'import'
+    const changesResources = targetsResource || next === 'add' || next === 'add-folder' || next === 'import'
     if (panel.value === 'settings' && changesResources) {
       error.value = '请先保存或取消设置更改。'
       return
@@ -450,15 +451,29 @@ export function useHost(launchKey: string | null) {
     if (!error.value && !connectionError.value && system.value?.pendingFile === path) ignorePending()
   }
 
-  function offerImport(files: FileList | File[] | null, directory = false) {
+  function offerImport(files: FileList | File[] | null, items: DropItem[] = []) {
     if (panel.value || !canSaveResource()) return
-    if (directory || !files?.length) {
-      error.value = '请选择文件。若要共享文件夹，请点「添加共享内容」。'
+    const selection = Array.from(files ?? [])
+    // A directory may have no File or a single placeholder. Only its kind is
+    // useful here: neither its name nor its virtual entry path is a local path.
+    const entries = items.map(item => {
+      try { return item.webkitGetAsEntry?.() } catch { return null }
+    })
+    notice.value = ''
+    if (entries.length === 1 && entries[0]?.isDirectory && selection.length <= 1) {
+      open('add-folder')
+      return
+    }
+    if (entries.some(entry => entry?.isDirectory) || selection.some(file => file.webkitRelativePath)) {
+      error.value = '请单独拖入一个文件夹。要导入多个文件，请只选择文件。'
+      return
+    }
+    if (!selection.length || (items.length && items.length !== selection.length) || entries.includes(null)) {
+      error.value = '无法读取全部内容。请重新选择文件，或点「添加共享内容」选择文件夹。'
       return
     }
     open('import')
-    importFiles.value = Array.from(files)
-    notice.value = ''
+    importFiles.value = selection
   }
 
   function importCopy() {

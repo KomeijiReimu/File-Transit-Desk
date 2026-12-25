@@ -145,13 +145,13 @@ void load()
       <p v-if="problem && !operation && !revoking" role="alert" class="hd-error">{{ problem }}</p>
       <template v-if="inbox">
         <p class="hd-path">{{ inbox.path }}</p>
-        <p class="hd-tip">这里只显示默认收件箱中的文件。上传到其他共享文件夹的文件，请到对应文件夹查看。</p>
+        <p class="hd-tip">这里只列出默认收件箱中的文件，不含子文件夹。上传到其他共享文件夹的文件，请到对应文件夹查看。</p>
         <ul v-if="inbox.items?.length" class="hd-records">
           <li v-for="entry in inbox.items" :key="entry.name">
             <FileGlyph :name="entry.name" /><div><strong>{{ entry.name }}</strong><small>{{ formatBytes(entry.size) }} · {{ formatDate(entry.modifiedAt) }}</small></div>
           </li>
         </ul>
-        <p v-else class="hd-empty">收件箱里还没有文件</p>
+        <p v-else-if="!inbox.truncated" class="hd-empty">收件箱顶层暂无文件</p>
         <small v-if="inbox.truncated">更多文件请在收件箱文件夹中查看。</small>
       </template>
       <template v-if="accounts">
@@ -223,7 +223,7 @@ void load()
         <p v-else-if="account" id="hd-confirm-target">账号：{{ account.username }}</p>
         <template v-if="operation === 'create' || operation === 'reset'">
           <label>密码<input v-model="password" type="password" autocomplete="new-password" aria-required="true" /></label>
-          <small v-if="password && !password.trim() && !problem" role="status">密码只有空格，登录时也要输入相同的空格。</small>
+          <small v-if="password && !password.trim() && !problem" role="status">密码只包含空白字符，登录时也要原样输入。</small>
         </template>
         <p v-if="operation === 'delete'">删除后无法恢复。该账号会退出登录，已开始的传输可继续。</p>
         <p v-else-if="operation === 'disable' || operation === 'reset'">该账号会退出登录，已开始的传输可继续。</p>

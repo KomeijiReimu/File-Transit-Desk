@@ -72,6 +72,7 @@ const hint = computed(() => {
           </div>
           <HostCopy v-if="origin" :url="origin" />
           <p v-else class="hd-tip">请检查本机的网络连接。</p>
+          <p v-if="local" class="hd-tip">{{ hint }}</p>
         </template>
         <template v-else>
           <h3>{{ local ? '仅本机可访问' : noAddress ? '暂无可用地址' : '和附近的设备传文件' }}</h3>

@@ -92,16 +92,19 @@ watch([item, origin, pending], () => {
 })
 
 function dragOver(event: DragEvent) {
-  if (!event.dataTransfer?.types.includes('Files')) return
+  const data = event.dataTransfer
+  if (!data || (!data.types?.includes('Files') && !Array.from(data.items ?? []).some(item => item.kind === 'file'))) return
   event.preventDefault()
   dragging.value = !!state.value && !locked.value && !busy.value && !panel.value
-  event.dataTransfer.dropEffect = dragging.value ? 'copy' : 'none'
+  data.dropEffect = dragging.value ? 'copy' : 'none'
 }
 function drop(event: DragEvent) {
   dragging.value = false
-  if (!event.dataTransfer?.files.length || !state.value) return
-  const directory = Array.from(event.dataTransfer.items || []).some(entry => entry.webkitGetAsEntry?.()?.isDirectory)
-  offerImport(event.dataTransfer.files, directory)
+  const data = event.dataTransfer
+  if (!data || !state.value) return
+  const items = Array.from(data.items ?? []).filter(item => item.kind !== 'string')
+  if (!items.length && !data.files?.length && !data.types?.includes('Files')) return
+  offerImport(data.files, items)
 }
 function selectFiles() {
   if (!files.value) return
@@ -236,7 +239,8 @@ async function closeTransfers() {
             <button class="hd-inline hd-power" type="button" :disabled="busy" @click="open('quit')"><HostIcon name="power" :size="16" />退出程序</button>
           </div>
         </footer>
-        <ResourceEditor v-if="(panel === 'edit' && !toggling) || panel === 'add'" :state="state" :resource="settings.resources[editing]"
+        <ResourceEditor v-if="(panel === 'edit' && !toggling) || panel === 'add' || panel === 'add-folder'" :state="state" :resource="settings.resources[editing]"
+          :dropped-folder="panel === 'add-folder'"
           :inbox="state.inbox" :blocked="blocked" :pending="!!pending" :problem="error" @close="open()" @apply="saveResource" />
         <ServiceSettings v-else-if="panel === 'settings'" :settings="settings" :state="state" :system="system" :storage="storage" :pending="pending" :blocked="blocked"
           :initial-access="accessSettings" :error="error" @commit="save(false, $event)" @access="switchAccess" @storage="open('storage')" @close="open()" @toggle="toggleIntegration" />

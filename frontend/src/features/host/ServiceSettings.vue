@@ -80,7 +80,7 @@ watch(guest, enabled => { if (!enabled) guestPassword.value = '' })
 function invalid(section: string, reason: string) { page.value = section; problem.value = reason }
 function invalidPassword(label: string, value: string) {
   if (!value) return invalid('访问方式', `请输入${label}。`)
-  if (!value.trim()) return invalid('访问方式', `${label}不能只包含空格。`)
+  if (!value.trim()) return invalid('访问方式', `${label}不能只包含空白字符。`)
   return invalid('访问方式', `${label}不能超过 1024 字节。`)
 }
 function chooseAccess(event: Event, access: Access) {
@@ -194,7 +194,7 @@ function submit() {
             </div>
           </template>
           <div v-if="settings.access !== 'accounts'">
-            <p class="hd-tip">{{ canUpload ? '访客只能向允许上传的共享文件夹发送文件。' : '访客暂时无法上传。请在共享文件夹中勾选「允许上传」。' }}</p>
+            <p class="hd-tip">{{ canUpload ? '访客只能向允许上传的共享文件夹发送文件。' : '访客暂时无法上传。请添加或启用共享文件夹，并勾选「允许上传」。' }}</p>
             <label class="hd-toggle">允许访客发送消息<input v-model="policy.visitorChat" type="checkbox" class="ft-switch" role="switch" /></label>
             <small v-if="policy.visitorChat">本次共享的所有访客都能看到消息。停止或重启共享后，消息会清空。</small>
           </div>

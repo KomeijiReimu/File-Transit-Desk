@@ -32,7 +32,8 @@ async function issue() {
 <template>
   <HostDialog :title="upload ? '临时收件链接' : '临时下载链接'" :pending="pending" @close="$emit('close')">
     <strong>{{ item.name }}</strong>
-    <p class="hd-tip">{{ upload ? '拿到链接的人可直接上传，不能浏览文件夹。' : '拿到链接的人可直接下载这个文件。' }}</p>
+    <p v-if="isLoopback(origin)" class="hd-tip">这个地址只能在本机打开。</p>
+    <p class="hd-tip">{{ upload ? '使用链接可直接上传，不能浏览文件夹。' : '使用链接可直接下载这个文件。' }}</p>
     <template v-if="url">
       <HostCode v-if="!isLoopback(origin)" :url="url" :alt="upload ? '临时收件二维码' : '临时下载二维码'" />
       <HostCopy :url="url" temporary />

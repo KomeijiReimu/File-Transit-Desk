@@ -9,9 +9,9 @@ export function shareKind(item?: Resource) {
 }
 
 export function permissionLabel(item: Resource, _mode?: Mode) {
-  if (item.allowDownload && item.allowUpload) return '可下载、可上传'
-  if (item.allowDownload) return '仅下载'
-  return item.allowUpload ? '仅上传' : '无权限'
+  if (item.allowDownload && item.allowUpload) return '允许上传和下载'
+  if (item.allowDownload) return '只允许下载'
+  return item.allowUpload ? '只允许上传' : '不允许访问'
 }
 
 export function restartNotice({ running, stopping, settings }: HostState) {

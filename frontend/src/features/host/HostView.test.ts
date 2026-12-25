@@ -277,7 +277,7 @@ describe('本机控制中心', () => {
   it('首次打开只读取数据位置；确认默认程序目录后进入主页，不启动共享', async () => {
     storage.root = ''
     await openDesk()
-    dialog('选择数据位置')
+    expect(dialog('选择数据位置').text()).toContain('默认收件箱和应用设置')
     expect(radio('程序所在目录').element.checked).toBe(true)
     expect(calls.map(call => call.endpoint)).toEqual(['exchange', 'storage'])
     await click('继续')
@@ -1034,8 +1034,10 @@ describe('本机控制中心', () => {
     await openDesk()
     await click('开启共享')
     expect(wrapper.get(address).text()).toBe(loopback)
+    expect(wrapper.get('.hd-access').text()).toContain('请选择局域网地址')
     expect(requests('link')).toHaveLength(0)
     await issue('收件箱', '收件')
+    expect(dialog('临时收件链接').text()).toContain('只能在本机打开')
     expect(field('临时链接').element.value).toBe(`${loopback}/share/share-token`)
     expect(button('复制链接', dialog('临时收件链接')).element.disabled).toBe(false)
     expect(wrapper.find(linkQR).exists()).toBe(false)
@@ -1319,6 +1321,45 @@ describe('本机控制中心', () => {
     expect(requests('save')).toHaveLength(0)
   })
 
+  it('拖入文件夹后由用户确认原路径和权限，不猜测目录或复制内容', async () => {
+    await openDesk()
+    const directory = { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true, fullPath: '/other/unsafe' }) }
+    const dropFolder = () => wrapper.get('main').trigger('drop', { dataTransfer: { files: [], items: [directory] } })
+    await dropFolder()
+    expect(dialog('添加共享内容').text()).toContain('选择原文件夹')
+    expect(radio('文件夹').element.checked).toBe(true)
+    expect(field('文件夹路径').element.value).toBe('')
+    expect(field('显示名称').element.value).toBe('')
+    expect(requests('pick')).toHaveLength(0)
+    await click('取消')
+    await click('添加共享内容')
+    expect(radio('文件').element.checked).toBe(true)
+    await click('取消')
+    await dropFolder()
+    delayed.pick = Promise.resolve(Response.json({ path: '/home/照片' }))
+    await click('浏览')
+    expect(payload('pick')).toEqual({ type: 'directory' })
+    expect(field('文件夹路径').element.value).toBe('/home/照片')
+    expect(requests('save')).toHaveLength(0)
+    await field('允许上传').setValue(true)
+    await click('应用')
+    expect(payload('save').resources[2]).toMatchObject({ path: '/home/照片', type: 'directory', allowUpload: true })
+    expect(calls.some(call => call.endpoint.startsWith('import?'))).toBe(false)
+  })
+
+  it('混合拖入文件与文件夹或拖入多个目录时，不导入部分文件', async () => {
+    await openDesk()
+    const folder = { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true }) }
+    const file = { kind: 'file', webkitGetAsEntry: () => ({ isFile: true }) }
+    for (const items of [[folder, file], [folder, folder]]) {
+      await wrapper.get('main').trigger('drop', { dataTransfer: { items, files: [new File(['a'], 'a.txt')] } })
+      expect(wrapper.get('[role="alert"]').text()).toContain('单独拖入一个文件夹')
+      expect(wrapper.find('dialog').exists()).toBe(false)
+    }
+    expect(requests('save')).toHaveLength(0)
+    expect(calls.some(call => call.endpoint.startsWith('import?'))).toBe(false)
+  })
+
   it('右键菜单传来的文件必须先手动添加，不能自动保存或启动', async () => {
     system.pendingFile = 'C:\\Work\\example.png'
     await openDesk()
@@ -1351,6 +1392,8 @@ describe('本机控制中心', () => {
     expect(progress.attributes('max')).toBe('20')
     expect(nameOf(progress.element)).toBe('传输进度')
     await click('取消传输')
+    expect(dialog('取消传输？').text()).toContain('a.txt')
+    expect(dialog('取消传输？').text()).toContain('发送方需要重新上传文件')
     await click('继续传输', dialog('取消传输？'))
     await click('取消传输')
     expect(requests('cancel')).toHaveLength(0)
@@ -1570,6 +1613,8 @@ describe('本机控制中心', () => {
       delayed.inbox = Promise.resolve(Response.json({ path: state.inbox, items: [] }))
       await click('收件箱', wrapper.get('[role="group"][aria-label="文件与传输"]'))
       expect(dialog('收件箱').text()).toContain(state.inbox)
+      expect(dialog('收件箱').text()).toContain('不含子文件夹')
+      expect(dialog('收件箱').text()).toContain('收件箱顶层暂无文件')
       expect(dialog('收件箱').text()).toContain('上传到其他共享文件夹')
     })
 
@@ -1580,7 +1625,7 @@ describe('本机控制中心', () => {
       await click('访问方式')
       if (label === '访问密码') await press(radio('访问密码'))
       else await press(toggle(label === '管理员密码' ? '允许浏览器登录管理员账号' : '允许访客访问'))
-      for (const [value, reason] of [['', `请输入${label}`], ['　 ', `${label}不能只包含空格`], ['字'.repeat(342), `${label}不能超过 1024 字节`]]) {
+      for (const [value, reason] of [['', `请输入${label}`], ['\t　 ', `${label}不能只包含空白字符`], ['字'.repeat(342), `${label}不能超过 1024 字节`]]) {
         await field(label).setValue(value)
         await click('保存设置')
         expect(dialog('设置').get('[role="alert"]').text()).toContain(reason)
@@ -1607,7 +1652,7 @@ describe('本机控制中心', () => {
       expect(form.get('[role="alert"]').text()).toContain('密码不能超过 1024 字节')
       expect(requests('account?managementId=stopped')).toHaveLength(0)
       await field('密码').setValue('  ')
-      expect(form.text()).toContain('密码只有空格')
+      expect(form.text()).toContain('密码只包含空白字符')
       await click('新建账号', form)
       expect(payload('account?managementId=stopped').password).toBe('  ')
     })

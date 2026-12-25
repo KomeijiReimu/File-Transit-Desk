@@ -9,13 +9,14 @@ import { isAbsolutePath, pathName, resourceNotice } from './sharing'
 const props = defineProps<{
   state: HostState
   resource?: Resource
+  droppedFolder?: boolean
   inbox: string
   blocked: string
   pending: boolean
   problem: string
 }>()
 const emit = defineEmits<{ close: []; apply: [value: Resource] }>()
-const type = ref<Resource['type']>(props.resource?.type ?? 'file')
+const type = ref<Resource['type']>(props.resource?.type ?? (props.droppedFolder ? 'directory' : 'file'))
 const path = ref(props.resource?.path ?? '')
 const name = ref(props.resource?.name ?? '')
 const download = ref(props.resource?.allowDownload ?? true)
@@ -24,6 +25,7 @@ const error = ref('')
 const selectionError = ref('')
 const picking = ref(false)
 const file = computed(() => type.value === 'file')
+const needsFolder = computed(() => props.droppedFolder && !file.value && !path.value)
 const lifetime = new AbortController()
 onBeforeUnmount(() => lifetime.abort())
 const invalidPath = '路径首尾不能有空白，也不能包含换行或无效字符。请重新选择或输入。'
@@ -117,16 +119,17 @@ function apply() {
           <label><input type="radio" name="kind" :checked="!file" @change="changeType('directory')" /><AppIcon name="folder" />文件夹</label>
         </div>
         <div class="hd-field">
+          <p v-if="needsFolder" id="hd-folder-hint" class="hd-tip">拖入的文件夹没有提供完整路径。请点「浏览」选择原文件夹，或手动输入完整路径。</p>
           <label for="hd-path">{{ file ? '文件路径' : '文件夹路径' }}</label>
           <div class="hd-row">
             <!-- Unlike input[type=text], a one-row textarea keeps line breaks visible to validation. -->
             <textarea id="hd-path" v-model="path" rows="1" wrap="off" data-initial-focus spellcheck="false" autocomplete="off"
               autocapitalize="off" autocorrect="off" required placeholder="输入本机完整路径"
-              :aria-invalid="!!pathError" :aria-describedby="pathError ? 'hd-editor-error' : undefined"
+              :aria-invalid="!!pathError" :aria-describedby="pathError ? 'hd-editor-error' : needsFolder ? 'hd-folder-hint' : undefined"
               @input="selectionError = ''" @paste="checkPaste" @keydown.enter="submitPath" />
             <button class="hd-button" type="button" @click="pick">{{ picking ? '选择中…' : '浏览' }}</button>
           </div>
-          <button v-if="inbox && !file && path !== inbox" class="hd-inline" type="button" :title="inbox" @click="selectPath(inbox); download = false; upload = true">使用默认收件箱</button>
+          <button v-if="inbox && !file && !droppedFolder && path !== inbox" class="hd-inline" type="button" :title="inbox" @click="selectPath(inbox); download = false; upload = true">使用默认收件箱</button>
         </div>
         <label>显示名称
           <input v-model="name" :placeholder="fallbackName || (file ? '默认使用文件名' : '默认使用文件夹名称')" autocomplete="off" />
@@ -141,7 +144,7 @@ function apply() {
       <p v-if="impact && !blocked && !pathError" class="hd-tip" role="status">{{ impact }}</p>
       <div class="hd-actions">
         <button class="hd-button" type="button" :disabled="picking || pending" @click="emit('close')">取消</button>
-        <button class="hd-primary" type="submit" :disabled="pending || picking || !!blocked || !!pathError">{{ pending ? '正在保存…' : '应用' }}</button>
+        <button class="hd-primary" type="submit" :disabled="pending || picking || !!blocked || !!pathError || needsFolder">{{ pending ? '正在保存…' : '应用' }}</button>
       </div>
     </form>
   </HostDialog>

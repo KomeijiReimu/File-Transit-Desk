@@ -260,6 +260,80 @@ describe('本机控制状态', () => {
     expect(requests('save')).toHaveLength(0)
   })
 
+  describe('拖放文件夹', () => {
+    const folder = { webkitGetAsEntry: () => ({ isDirectory: true, name: '图片', fullPath: '/图片' }) }
+    const fileItem = { webkitGetAsEntry: () => ({ isDirectory: false }) }
+    const file = new File(['a'], 'A')
+
+    it.each([false, true])('仅预选文件夹，等用户选择真实路径和权限后再保存（占位文件：%s）', async placeholder => {
+      await connect()
+      const before = calls.length
+      host.offerImport(placeholder ? [new File([], '图片')] : [], [folder])
+      expect(host.panel.value).toBe('add-folder')
+      expect(host.editing.value).toBe(-1)
+      expect(host.importFiles.value).toEqual([])
+      await host.importCopy()
+      expect(calls).toHaveLength(before)
+      const selected = { id: '', name: '相册', type: 'directory' as const, path: '/home/相册', allowDownload: false, allowUpload: true }
+      await host.saveResource(selected)
+      expect(body('save').resources.at(-1)).toEqual(selected)
+      expect(host.panel.value).toBeUndefined()
+      expect(calls.some(c => c.endpoint.startsWith('import?'))).toBe(false)
+    })
+
+    it('混合、多个文件夹或不完整的文件列表不导入任何一项，可重新选择多个文件', async () => {
+      await connect()
+      const before = calls.length
+      host.offerImport([], [folder, folder])
+      expect(host.error.value).toContain('单独拖入一个文件夹')
+      host.offerImport([file], [fileItem, folder])
+      expect(host.error.value).toContain('只选择文件')
+      host.offerImport([file], [fileItem, fileItem])
+      expect(host.error.value).toContain('重新选择')
+      host.offerImport([file], [{ webkitGetAsEntry: () => { throw new Error() } }])
+      expect(host.error.value).toContain('重新选择')
+      expect(host.panel.value).toBeUndefined()
+      expect(host.importFiles.value).toEqual([])
+      const files = [file, new File([], 'B')]
+      host.offerImport(files, [fileItem, fileItem])
+      expect(host.panel.value).toBe('import')
+      expect(host.importFiles.value).toEqual(files)
+      expect(host.error.value).toBe('')
+      expect(calls).toHaveLength(before)
+    })
+
+    it('不抢占旧表单、保存或停服流程，目录添加也拒绝覆盖新的配置版本', async () => {
+      live.settings.revision = 'v1'
+      await connect()
+      host.open('edit', 1)
+      host.offerImport([], [folder])
+      expect(host.panel.value).toBe('edit')
+      expect(host.editing.value).toBe(1)
+      host.open()
+      const saving = host.saveResource(readOnlyFile('/other'))
+      host.offerImport([], [folder])
+      expect(host.panel.value).toBeUndefined()
+      await saving
+      live.stopping = true
+      await host.refresh()
+      host.offerImport([], [folder])
+      expect(host.panel.value).toBeUndefined()
+      live.stopping = false
+      live.running = false
+      await host.refresh()
+      host.offerImport([], [folder])
+      expect(host.panel.value).toBe('add-folder')
+      live.settings.revision = 'v2'
+      await host.refresh()
+      await host.saveResource({ id: '', type: 'directory', name: '相册', path: '/home/相册', allowUpload: true, allowDownload: false })
+      expect(host.error.value).toContain('重新打开')
+      expect(requests('save')).toHaveLength(1)
+      host.open()
+      host.open('add')
+      expect(host.panel.value).toBe('add')
+    })
+  })
+
   it('确认导入前版本改变，不复制文件也不保存', async () => {
     live.settings.revision = 'before'
     await connect()

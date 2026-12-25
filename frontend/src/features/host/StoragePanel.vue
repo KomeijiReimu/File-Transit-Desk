@@ -43,7 +43,7 @@ function submit() {
   <HostDialog :title="first ? '选择数据位置' : '迁移数据'" :pending="pending || picking" :required="first" @close="emit('close')">
     <form class="hd-form" @submit.prevent="submit" @input="problem = ''">
       <p v-if="existing" class="hd-tip">发现原有数据。可沿用原目录，也可选择其他位置并决定是否迁移数据。</p>
-      <p v-else-if="first" class="hd-tip">接收的文件和设置将保存在这里。</p>
+      <p v-else-if="first" class="hd-tip">默认收件箱和应用设置将保存在这里。</p>
       <p v-else class="hd-tip">将数据复制到新的空文件夹，保留原目录：{{ source }}</p>
       <p v-if="storage.problem" class="hd-error" role="alert">{{ storage.problem }}</p>
       <fieldset :disabled="pending || picking || storage.fixed">
