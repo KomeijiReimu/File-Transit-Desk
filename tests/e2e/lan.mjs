@@ -219,9 +219,9 @@ async function visitor(page) {
 
   stage = 'download'
   assert(await receive('imported') === 'ok')
-  // Reopen the shared root, not the upload view's return link (which carries
-  // the previous inbox dirId). Both locations are now available to this visitor.
-  await page.goto(address)
+  const home = page.getByRole('link', { name: '返回首页', exact: true })
+  const [dirs] = await Promise.all([page.waitForResponse(`${address}/api/dirs`), tap(home)])
+  assert(dirs.ok() && identity.sessionBinding && await dirs.request().headerValue('X-Session-Binding') === identity.sessionBinding)
   await page.waitForURL(`${address}/files`)
   const open = button(page, `打开 ${outgoing.name}`)
   await open.waitFor()

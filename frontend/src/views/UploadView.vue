@@ -54,8 +54,12 @@ const dirOptions = computed(() => dirs.value.map((dir) => ({
 })))
 const canUpload = computed(() => Boolean(selectedDir.value?.canUpload ?? selectedDir.value?.allowUpload))
 const hasBlockedTarget = computed(() => uploadQueue.value.some(item => item.status === 'blocked'))
-// 返回浏览页时带回当前目录和上传路径，用户可直接检查刚上传的位置。
-const filesRoute = computed(() => ({ name: 'files', query: { dirId: selectedDirId.value, path: targetPath.value } }))
+// 只收位置没有列表可看，返回首页才能看到共享方新添加的文件。
+const canViewTarget = computed(() => !!selectedDir.value && selectedDir.value.canDownload !== false
+  && selectedDir.value.allowDownload !== false && !pathError.value)
+const filesRoute = computed(() => canViewTarget.value
+  ? { name: 'files', query: { dirId: selectedDirId.value, path: targetPath.value } }
+  : { name: 'files' })
 
 function applyRouteTarget() {
   pathPasteRejected.value = false
@@ -184,7 +188,7 @@ watch(() => route.query, () => {
       <h1>上传</h1>
       <div class="header-actions">
         <button v-if="hasBlockedTarget" class="ghost-btn" type="button" :disabled="loading || uploadBusy" @click="loadDirs">刷新共享位置</button>
-        <RouterLink class="ghost-btn" :to="filesRoute"><AppIcon name="folder" :size="18" />查看文件</RouterLink>
+        <RouterLink class="ghost-btn" :to="filesRoute"><AppIcon name="folder" :size="18" />{{ canViewTarget ? '查看文件' : '返回首页' }}</RouterLink>
       </div>
     </header>
 

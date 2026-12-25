@@ -1,4 +1,4 @@
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -138,6 +138,28 @@ describe('UploadView upload identity lifecycle', () => {
       rawUploadUrl: '/api/files/upload-raw-by-lease',
     })
     apiMocks.uploadByLease.mockReset().mockResolvedValue({ ok: true })
+  })
+
+  it.each([
+    [{ canDownload: false }, false],
+    [{ allowDownload: false }, false],
+    [{ canDownload: true, allowDownload: false }, false],
+    [{ canDownload: true }, true],
+    [{ allowDownload: true }, true],
+  ] as const)('returns to a browsable location after uploading with %o', async (permissions, readable) => {
+    route.query = { dir: 'uploads', path: 'inbox' }
+    apiMocks.dirs.mockResolvedValueOnce([{ id: 'uploads', name: 'Uploads', canUpload: true, ...permissions }])
+    const wrapper = mount(UploadView, { global: { stubs: { RouterLink: RouterLinkStub } } })
+    try {
+      await flushPromises()
+      const link = wrapper.getComponent(RouterLinkStub)
+      expect(link.text()).toBe(readable ? '查看文件' : '返回首页')
+      expect(link.props('to')).toEqual(readable
+        ? { name: 'files', query: { dirId: 'uploads', path: 'inbox' } }
+        : { name: 'files' })
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('rejects a multiline paste without adding files to the previous target', async () => {
