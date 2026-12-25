@@ -82,6 +82,17 @@ describe('ShareView upload lifecycle', () => {
   })
 })
 
+describe('ShareView opened after the last use', () => {
+  it.each([undefined, 'upload', 'download'])('explains the limit and offers no transfer (type: %s)', async type => {
+    api.publicTokenInfo.mockResolvedValueOnce({ valid: false, reason: 'exhausted', ...(type && { type }) })
+    const { wrapper } = await mountShare()
+    expect(wrapper.get('h1').text()).toBe('分享不可用')
+    expect(wrapper.get(type === 'upload' ? '[role="status"]' : '[role="alert"]').text()).toBe('该分享链接已达到使用次数上限。')
+    expect(wrapper.find('input[type=file], .share-actions, .upload-queue').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
 describe('ShareView downloads', () => {
   it('distinguishes unavailable content from a permanently invalid link', async () => {
     api.publicTokenInfo.mockResolvedValueOnce({ type: 'download', valid: false, reason: 'resource_unavailable' })

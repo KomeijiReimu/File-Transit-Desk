@@ -3,6 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 export const accessPassword = '1234'
+export const replacementPassword = '5678'
 const hidden = 'previous-delivery.txt'
 
 // Check the visible hit target before using a real touch event. A fixed footer
@@ -76,28 +77,57 @@ export async function openInbox(page, { origin, inbox }, shot) {
   // Keep this browser's cookie, but stop background requests during restart.
   await page.goto('about:blank')
   assert((await page.request.get(`${origin}/api/auth/me`)).ok())
+  return item.name
 }
 
-export async function passwordInbox(page, origin, shot) {
-  // Reuse the *same* context and origin. A new profile would not prove the
-  // former open session stopped working after the access policy changed.
-  assert.equal((await page.request.get(`${origin}/api/auth/me`)).status(), 401)
-  const anonymous = await page.request.post(`${origin}/api/auth/visit`, {
-    headers: { Origin: origin }, data: {}, maxRedirects: 0,
-  })
-  assert.equal(anonymous.status(), 401)
-  await page.goto(origin)
+async function passwordForm(page, origin) {
+  const [response] = await Promise.all([page.waitForResponse(`${origin}/api/auth/options`), page.goto(origin)])
+  assert(response.ok())
+  const options = await response.json()
+  assert(options.access === 'password' && options.accountLoginEnabled === false && options.registrationEnabled === false
+    && !options.adminLoginEnabled && !options.totpEnabled)
   const password = page.getByLabel('访问密码', { exact: true })
   await password.waitFor()
   assert.equal(new URL(page.url()).pathname, '/login')
   assert.equal(await page.locator('form input:visible').count(), 1)
   assert.equal(await page.getByRole('tab').count(), 0)
-  await shot(page, 'visitor-password')
-  const enter = page.getByRole('button', { name: '进入', exact: true })
-  await password.fill('4321')
+  return { password, enter: page.getByRole('button', { name: '进入', exact: true }) }
+}
+
+export async function passwordInbox(page, origin, { shot, current = accessPassword, rejected = '4321' } = {}) {
+  // Reuse the same context and origin across both policy changes. Pause the
+  // app's background requests so it cannot replace a cookie before the check.
+  const me = `${origin}/api/auth/me`
+  assert.equal((await page.request.get(me)).status(), 401)
+  const anonymous = await page.request.post(`${origin}/api/auth/visit`, {
+    headers: { Origin: origin }, data: {}, maxRedirects: 0,
+  })
+  assert.equal(anonymous.status(), 401)
+  const { password, enter } = await passwordForm(page, origin)
+  if (shot) await shot(page, 'visitor-password')
+  await password.fill(rejected)
   const [denied] = await Promise.all([page.waitForResponse(`${origin}/api/auth/visit`), tap(enter)])
   assert.equal(denied.status(), 401)
   await page.getByRole('alert').filter({ hasText: '访问密码不正确' }).waitFor()
-  await password.fill(accessPassword)
+  await password.fill(current)
   await visitInbox(page, origin, 'password', () => tap(enter))
+  await page.goto('about:blank')
+  assert((await page.request.get(me)).ok())
+}
+
+export async function downloadCopy(page, origin, item, id) {
+  const { password, enter } = await passwordForm(page, origin)
+  await password.fill(accessPassword)
+  const [visit] = await Promise.all([page.waitForResponse(`${origin}/api/auth/visit`), tap(enter)])
+  assert(visit.ok() && (await visit.json()).authMethod === 'visitor')
+  await tap(page.getByRole('button', { name: `打开 ${item.name}`, exact: true }))
+  const action = page.getByRole('button', { name: `下载 ${item.name}`, exact: true })
+  await action.waitFor()
+  assert.equal(await page.getByRole('button', { name: '发送文件', exact: true }).count(), 0)
+  const [lease, download] = await Promise.all([
+    page.waitForResponse(`${origin}/api/files/download-lease`), page.waitForEvent('download'), tap(action),
+  ])
+  assert(lease.ok() && lease.request().method() === 'POST' && lease.request().postDataJSON().dirId === id)
+  assert(new URL(download.url()).origin === origin)
+  assert.deepEqual(await readFile(await download.path()), item.buffer)
 }

@@ -27,7 +27,7 @@ export async function connectDesk(page, control, root) {
 
 // Do not issue lifecycle writes from the harness. Observe the UI's command and
 // the matching post-command state, ignoring polls from the previous profile.
-async function transition(desk, command, trigger, matches, { localOnly = false } = {}) {
+async function transition(desk, command, trigger, matches, { localOnly = false, visitorPassword } = {}) {
   const { page, api, host, port } = desk
   let acknowledged = false
   const [write, read] = await Promise.all([
@@ -45,6 +45,12 @@ async function transition(desk, command, trigger, matches, { localOnly = false }
   ])
   assert(write.ok() && write.request().method() === 'POST')
   const state = await read.json()
+  if (visitorPassword !== undefined) {
+    const submitted = write.request().postDataJSON()
+    assert(submitted.accessPassword === visitorPassword && !submitted.password && !submitted.guestPassword)
+    assert(!submitted.remoteAdmin && !submitted.registrationEnabled && !submitted.totpEnabled)
+    assert(!state.settings.accessPassword && !state.adminConfigured && !state.guestEnabled)
+  }
   if (command === 'save' && state.settings.access === 'accounts') {
     const submitted = write.request().postDataJSON()
     assert(submitted.remoteAdmin === !localOnly && state.settings.remoteAdmin === !localOnly)
@@ -58,7 +64,7 @@ async function transition(desk, command, trigger, matches, { localOnly = false }
   return state
 }
 
-export async function configure(desk, access, { admin, guest, visitorChat = false, localOnly = false } = {}) {
+export async function configure(desk, access, { admin, guest, visitorChat = false, localOnly = false, visitorPassword = accessPassword } = {}) {
   const { page, host, port, state: previous } = desk
   await button(page, '设置').click()
   const form = dialog(page, '设置')
@@ -92,7 +98,12 @@ export async function configure(desk, access, { admin, guest, visitorChat = fals
         await form.getByLabel('访客密码').fill(guest)
       }
     } else {
-      await form.getByLabel('访问密码').and(form.locator('input[type=password]')).fill(accessPassword)
+      const field = form.getByLabel('访问密码', { exact: true }).and(form.locator('input[type=password]'))
+      await field.waitFor()
+      assert.equal(await form.locator('input[type=password], input[autocomplete=username]').count(), 1)
+      assert.equal(await form.getByRole('switch', { name: /管理员|允许访客访问|允许注册/ }).count(), 0)
+      assert(!await field.inputValue())
+      await field.fill(visitorPassword)
     }
   }
   // Switching to accounts loads a different profile, including its network
@@ -101,9 +112,12 @@ export async function configure(desk, access, { admin, guest, visitorChat = fals
   await form.getByRole('switch', { name: '自动选择网络' }).uncheck()
   await form.getByLabel('本机 IP 地址', { exact: true }).fill(host)
   await form.getByRole('spinbutton', { name: '端口' }).fill(String(port))
-  const state = await transition(desk, 'save', button(form, '保存设置'), next =>
+  const matches = next =>
     next.settings.access === access && next.settings.host === host && next.settings.port === port && next.settings.autoHost === false
-    && next.running === previous.running && (access !== 'open' || Boolean(next.settings.visitorChat) === visitorChat), { localOnly })
+    && next.running === previous.running && (access !== 'open' || Boolean(next.settings.visitorChat) === visitorChat)
+  const state = await transition(desk, 'save', button(form, '保存设置'), matches, {
+    localOnly, visitorPassword: access === 'password' ? visitorPassword : undefined,
+  })
   await form.waitFor({ state: 'hidden' })
   if (state.running) await checkAddress(page, desk.origin)
   return state
@@ -133,6 +147,38 @@ export async function startSharing(desk) {
 export async function stopSharing(desk) {
   await transition(desk, 'stop', button(desk.page, '停止共享'), state => !state.running)
   await button(desk.page, '开启共享').waitFor()
+}
+
+export async function confirmDelivery({ page, inbox }, name) {
+  const tabs = page.getByRole('group', { name: '文件与传输', exact: true })
+  await button(tabs, '收件箱').click()
+  const panel = dialog(page, '收件箱')
+  await panel.getByRole('listitem').getByText(name, { exact: true }).waitFor()
+  assert(await panel.locator('.hd-path').textContent() === inbox)
+  await button(panel, '关闭').click()
+  await panel.waitFor({ state: 'hidden' })
+}
+
+export async function importCopy(desk, item) {
+  const { page, api } = desk
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'), button(page, '拖入文件，或点此导入副本').click(),
+  ])
+  await chooser.setFiles(item)
+  const form = dialog(page, '导入文件')
+  await form.getByRole('listitem').filter({ hasText: item.name }).waitFor()
+  const matches = entry => entry.id && entry.type === 'file' && entry.name === item.name && entry.allowDownload && !entry.allowUpload
+  const [copy, state] = await Promise.all([
+    page.waitForResponse(`${api}/import?name=${encodeURIComponent(item.name)}`),
+    transition(desk, 'save', button(form, '导入'), next => !next.running && next.settings.access === 'password'
+      && next.settings.resources.some(matches)),
+  ])
+  assert(copy.ok() && copy.request().method() === 'POST')
+  const saved = state.settings.resources.find(matches)
+  assert(saved.path === (await copy.json()).path)
+  await form.waitFor({ state: 'hidden' })
+  await resource(page, item.name).waitFor()
+  return saved.id
 }
 
 export async function pauseVisitorResource(desk, target) {

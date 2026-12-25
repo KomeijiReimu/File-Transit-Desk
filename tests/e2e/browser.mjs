@@ -4,8 +4,8 @@ import { request } from 'node:http'
 import { join } from 'node:path'
 import { chromium } from 'playwright'
 import { password, scratch, withDesktop } from './desktop.mjs'
-import { adminUsername, button, configure, connectDesk, dialog, inboxLink, resource, setResource, startSharing, stopSharing } from './control.mjs'
-import { openInbox, passwordInbox, tap } from './visitor.mjs'
+import { adminUsername, button, configure, confirmDelivery, connectDesk, dialog, importCopy, inboxLink, resource, setResource, startSharing, stopSharing } from './control.mjs'
+import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
 import { mobileWorkspace } from './mobile.mjs'
 
 const output = 'artifacts'
@@ -496,6 +496,24 @@ async function exerciseQr(page, recording) {
   await page.waitForTimeout(1400)
 }
 
+async function importedDownload(browser, desk) {
+  // The mobile workspace has stopped. Use its existing loopback binding and
+  // visitor profile without changing the mixed-resource/quit fixture.
+  const item = file('outgoing.txt', 'Desktop to visitor — 文件副本\n')
+  await configure(desk, 'password')
+  const id = await importCopy(desk, item)
+  const issued = desk.issued
+  await startSharing(desk)
+  const visitor = await newPage(browser, phone)
+  try {
+    await downloadCopy(visitor, desk.origin, item, id)
+    assert.equal(desk.issued, issued)
+  } finally {
+    await visitor.close()
+  }
+  await stopSharing(desk)
+}
+
 async function localAccount(browser, desk) {
   const { page, origin } = desk
   await configure(desk, 'accounts', { localOnly: true })
@@ -741,6 +759,11 @@ async function oneTimeShare(browser, admin, service, kind) {
   await button(panel, '关闭').click()
   await panel.waitFor({ state: 'hidden' })
   const page = await newPage(browser, phone, 'dark')
+  const tokenApi = `${service.origin}/t/${share.pathname.split('/').at(-1)}`
+  let leases = 0
+  page.on('response', response => {
+    if (response.url() === `${tokenApi}/${kind}-lease` && response.request().method() === 'POST' && response.ok()) leases++
+  })
   await page.goto(share.href)
   if (kind === 'download') {
     await button(page, '下载文件').waitFor()
@@ -752,13 +775,19 @@ async function oneTimeShare(browser, admin, service, kind) {
     await sendPublicFile(page, service.shared, file('drop.txt', 'Public upload\n'))
     await shot(page, 'public-upload-complete')
   }
-  const info = await page.request.get(`${service.origin}/t/${share.pathname.split('/').at(-1)}/info`)
+  const info = await page.request.get(`${tokenApi}/info`)
   assert(info.ok())
   const state = await info.json()
   assert(state.valid === false && state.reason === 'exhausted')
   await page.reload()
-  await page.getByRole('heading', { name: /失效|已用尽|次数上限/ }).waitFor()
+  await page.getByRole('heading', { name: '分享不可用', level: 1, exact: true }).waitFor()
+  // A fresh exhausted /info normally omits type, so ShareView falls back to
+  // alert even for uploads. Only a retained upload type renders a status.
+  const role = (state.type || state.kind) === 'upload' ? 'status' : 'alert'
+  await page.getByRole(role).and(text(page, '该分享链接已达到使用次数上限。')).waitFor()
+  assert.equal(leases, 1)
   assert.equal(await page.locator('input[type=file]').count(), 0)
+  assert.equal(await button(page, '开始上传').count(), 0)
   assert.equal(await button(page, '下载文件').count(), 0)
   await page.close()
 }
@@ -773,11 +802,16 @@ async function run() {
     await withDesktop(async (control, root) => {
       const desk = await step('Desktop: start passwordless loopback sharing without issuing a link', () => startOpen(browser, control, root))
       const visitor = await newPage(browser, phone)
-      await step('Visitor: private inbox, forced colors, 200% pinch (partial viewport only) and mobile upload', () => openInbox(visitor, desk, shot))
+      const delivered = await step('Visitor: private inbox, forced colors, 200% pinch (partial viewport only) and mobile upload', () => openInbox(visitor, desk, shot))
+      await step('Desktop: confirm the delivered filename and inbox location', () => confirmDelivery(desk, delivered))
       await step('Desktop: inbox link, public upload and operator cancellation', () => quickInbox(browser, desk))
       await step('Visitor: enforce access password, invalidate old session and retry', async () => {
         await configure(desk, 'password')
-        await passwordInbox(visitor, desk.origin, shot)
+        await passwordInbox(visitor, desk.origin, { shot })
+      })
+      await step('Visitor: rotate the access password and reject the previous session and password', async () => {
+        await configure(desk, 'password', { visitorPassword: replacementPassword })
+        await passwordInbox(visitor, desk.origin, { current: replacementPassword, rejected: accessPassword })
         await visitor.close()
       })
       const target = await step('Desktop: keep the selected inbox after saving mixed resources', () => checkQuickTarget(browser, root, desk))
@@ -796,6 +830,7 @@ async function run() {
         }
         return desk
       })
+      await step('Desktop: import a copy and download it as a password-authorized visitor', () => importedDownload(browser, desk))
       await step('Desktop: create a local account without enabling web administration', () => localAccount(browser, desk))
       const service = await step('Desktop: configure and start account access through the UI', () => startService(desk, root))
       const admin = await newPage(browser)
