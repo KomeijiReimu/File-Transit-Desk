@@ -7,7 +7,7 @@ import {
 } from '@/authEpoch'
 import { recoverIdleSession, runSessionHeartbeat, sessionRecoveryAttempt } from '@/authRecovery'
 import { recentSessionActivity } from '@/sessionActivity'
-import { buildTransferUrl } from '@/utils'
+import { createTransferTransport } from '@/services/transferTransport'
 import type {
   AccountLoginPayload,
   AccountPolicy,
@@ -76,13 +76,6 @@ type ApiRequestInit = RequestInit & {
   sessionRecovery?: boolean
   expectedSessionBinding?: string
   deferSessionSubjectChange?: boolean
-}
-type UploadOptions = {
-  onProgress?: (progress: { loaded: number; total: number; percent: number }) => void
-  signal?: AbortSignal
-  suppressAuthRedirect?: boolean
-  withCredentials?: boolean
-  headers?: Record<string, string>
 }
 
 type HeaderReader = Pick<Headers, 'get'>
@@ -177,7 +170,12 @@ function signalSessionSubjectChange(requestEpoch: number, requestBinding: string
 
 async function parseResponse<T>(response: Response): Promise<T> {
   const contentType = response.headers.get('content-type') || ''
-  const text = await response.text().catch(() => '')
+  let text: string
+  try {
+    text = await response.text()
+  } catch {
+    throw new ApiError('服务器响应中断，请重试。', response.ok ? 0 : response.status, undefined, 'response_incomplete')
+  }
   const payload = responsePayload(contentType, text)
 
   if (!response.ok) {
@@ -228,13 +226,16 @@ async function request<T>(url: string, options: ApiRequestInit = {}): Promise<T>
     try {
       return await parseResponse<T>(await fetch(url, {
         credentials: 'include',
+        // Keep Origin on same-site writes behind the bundled no-referrer proxy,
+        // while never including a share path or its token in the Referer.
+        referrerPolicy: 'strict-origin',
         ...fetchOptions,
         headers,
       }))
     } catch (err) {
       if (err instanceof ApiError) throw err
       if (err instanceof DOMException && err.name === 'AbortError') throw new ApiError('请求已取消。', 0, { aborted: true })
-      throw new ApiError('无法连接服务器，请检查后端服务或网络连接。', 0, err)
+      throw new ApiError('无法连接服务器，请检查网络后重试。', 0, err)
     }
   }
 
@@ -352,7 +353,7 @@ async function heartbeat() {
   }
   if ('error' in result) throw result.error
   if ('denied' in result) {
-    throw new ApiError('需要近期用户活动才能发送会话心跳。', 0, { denied: true }, 'session_activity_required')
+    throw new ApiError('页面已闲置，请返回页面继续操作。', 0, { denied: true }, 'session_activity_required')
   }
   throw sessionSubjectChangedError({ stale: true })
 }
@@ -366,128 +367,9 @@ async function publicRequest<T>(url: string, options: ApiRequestInit = {}): Prom
   })
 }
 
-function uploadForm<T>(url: string, form: FormData, options: UploadOptions = {}): Promise<T> {
-  const requestEpoch = authenticationEpoch()
-  const requestBinding = currentSessionBinding()
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    const { onProgress, signal, suppressAuthRedirect = false, withCredentials = true, headers } = options
-    const bearerAuth = Object.entries(headers || {}).some(([key, value]) => key.toLowerCase() === 'authorization' && /^Bearer\s+/i.test(value))
-    const subjectBoundRequest = withCredentials && !bearerAuth && requestBinding !== undefined
-    let settled = false
-    const abortHandler = () => xhr.abort()
-    const cleanup = () => signal?.removeEventListener('abort', abortHandler)
-    const rejectOnce = (err: ApiError) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      reject(err)
-    }
-    const resolveOnce = (value: T) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resolve(value)
-    }
-    if (signal?.aborted) {
-      rejectOnce(new ApiError('上传已取消。', 0, { aborted: true }))
-      return
-    }
-    signal?.addEventListener('abort', abortHandler, { once: true })
-    try {
-      xhr.open('POST', url)
-      // 上传不设置固定总时长；大型文件可以持续传输数小时，取消仅由用户或 AbortSignal 触发。
-      xhr.timeout = 0
-      xhr.withCredentials = withCredentials
-      Object.entries(headers || {}).forEach(([key, value]) => xhr.setRequestHeader(key, value))
-      if (subjectBoundRequest) xhr.setRequestHeader(SESSION_BINDING_HEADER, requestBinding)
-      xhr.upload.onprogress = (event) => {
-        const total = event.lengthComputable && event.total > 0 ? event.total : 0
-        const loaded = event.loaded || 0
-        const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0
-        onProgress?.({ loaded, total, percent })
-      }
-      xhr.onerror = () => rejectOnce(new ApiError('上传连接中断。请检查网络、后端是否仍在运行，或文件是否超过服务端/代理上传上限。', 0))
-      xhr.onabort = () => rejectOnce(new ApiError('上传已取消。', 0, { aborted: true }))
-      xhr.onload = () => {
-        const contentType = xhr.getResponseHeader('content-type') || ''
-        const text = xhr.responseText || ''
-        const payload = responsePayload(contentType, text)
-        if (xhr.status < 200 || xhr.status >= 300) {
-          const error = apiError(xhr.status, { get: (name) => xhr.getResponseHeader(name) }, payload, text)
-          if (error.status === 409 && error.code === 'session_subject_changed') {
-            signalSessionSubjectChange(requestEpoch, requestBinding)
-          }
-          handleAuthExpired(xhr.status, suppressAuthRedirect, requestEpoch)
-          rejectOnce(error)
-          return
-        }
-        if (subjectBoundRequest && (authenticationEpoch() !== requestEpoch || currentSessionBinding() !== requestBinding)) {
-          rejectOnce(sessionSubjectChangedError({ stale: true }))
-          return
-        }
-        resolveOnce((payload || {}) as T)
-      }
-      xhr.send(form)
-    } catch (err) {
-      rejectOnce(new ApiError('上传请求无法发送。', 0, err))
-    }
-  })
-}
-
-function uploadRaw<T>(rawUploadUrl: string, lease: string, file: File, options: UploadOptions = {}): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    const { onProgress, signal } = options
-    let settled = false
-    const abortHandler = () => xhr.abort()
-    const cleanup = () => signal?.removeEventListener('abort', abortHandler)
-    const rejectOnce = (err: ApiError) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      reject(err)
-    }
-    const resolveOnce = (value: T) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resolve(value)
-    }
-    if (signal?.aborted) {
-      rejectOnce(new ApiError('上传已取消。', 0, { aborted: true }))
-      return
-    }
-    signal?.addEventListener('abort', abortHandler, { once: true })
-    try {
-      xhr.open('POST', buildTransferUrl(rawUploadUrl))
-      // 原始上传是一文件一请求，不设置会中断长时间传输的固定总超时。
-      xhr.timeout = 0
-      xhr.withCredentials = false
-      xhr.setRequestHeader('Authorization', `Bearer ${lease}`)
-      xhr.upload.onprogress = (event) => {
-        const total = event.lengthComputable && event.total > 0 ? event.total : 0
-        const loaded = event.loaded || 0
-        const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0
-        onProgress?.({ loaded, total, percent })
-      }
-      xhr.onerror = () => rejectOnce(new ApiError('上传连接中断。请检查网络、后端是否仍在运行，或文件是否超过服务端/代理上传上限。', 0))
-      xhr.onabort = () => rejectOnce(new ApiError('上传已取消。', 0, { aborted: true }))
-      xhr.onload = () => {
-        const contentType = xhr.getResponseHeader('content-type') || ''
-        const text = xhr.responseText || ''
-        const payload = responsePayload(contentType, text)
-        if (xhr.status < 200 || xhr.status >= 300) {
-          // Bearer lease 已独立授权，401 只反馈给当前上传，绝不改变页面登录状态。
-          rejectOnce(apiError(xhr.status, { get: (name) => xhr.getResponseHeader(name) }, payload, text))
-          return
-        }
-        resolveOnce((payload || {}) as T)
-      }
-      xhr.send(file)
-    } catch (err) {
-      rejectOnce(new ApiError('上传请求无法发送。', 0, err))
-    }
+function createPublicUploadLease(token: string, payload: PublicUploadLeaseRequest) {
+  return publicRequest<PublicUploadLeaseResponse>(`/t/${encodeURIComponent(token)}/upload-lease`, {
+    method: 'POST', body: JSON.stringify(payload),
   })
 }
 
@@ -572,22 +454,7 @@ export const api = {
     request<ListFilesResponse>(`/api/files/list${query({ dirId, path, page, pageSize })}`),
   createUploadLease: (payload: UploadLeaseRequest) =>
     request<UploadLeaseResponse>('/api/files/upload-lease', { method: 'POST', body: JSON.stringify(payload) }),
-  uploadByLease: (lease: UploadLeaseResponse, file: File, options: UploadOptions = {}) => {
-    if (lease.rawUploadUrl) {
-      return uploadRaw<{ ok: boolean; uploaded?: number }>(lease.rawUploadUrl, lease.lease, file, {
-        ...options,
-        suppressAuthRedirect: true,
-      })
-    }
-    const form = new FormData()
-    form.append('files', file)
-    return uploadForm<{ ok: boolean; uploaded?: number }>(buildTransferUrl(lease.uploadUrl), form, {
-      ...options,
-      suppressAuthRedirect: true,
-      withCredentials: false,
-      headers: { ...(options.headers || {}), Authorization: `Bearer ${lease.lease}` },
-    })
-  },
+  ...createTransferTransport({ ApiError, responsePayload, apiError, publicRequest, publicLease: createPublicUploadLease }),
   createDownloadLease: (dirId: string, path: string) =>
     request<DownloadLeaseResponse>('/api/files/download-lease', {
       method: 'POST',
@@ -669,43 +536,7 @@ export const api = {
   // 公开分享接口不带登录态要求，全部依赖 token 或下载票据授权。
   publicTokenInfo: (token: string) =>
     publicRequest<TokenInfo>(`/t/${encodeURIComponent(token)}/info`),
-  publicUpload: (token: string, file: File, options: UploadOptions = {}) => {
-    const form = new FormData()
-    form.append('files', file)
-    const fallbackMultipart = () => uploadForm<{ ok: boolean; uploaded?: number }>(buildTransferUrl(`/t/${encodeURIComponent(token)}/upload`), form, {
-      ...options,
-      suppressAuthRedirect: true,
-      withCredentials: false,
-    })
-    const payload: PublicUploadLeaseRequest = { fileName: file.name, fileSize: file.size }
-    return api.createPublicUploadLease(token, payload)
-      .then((lease) => {
-        if (lease.rawUploadUrl) {
-          return uploadRaw<{ ok: boolean; uploaded?: number }>(lease.rawUploadUrl, lease.lease, file, {
-            ...options,
-            suppressAuthRedirect: true,
-          })
-        }
-        if (lease.uploadUrl) {
-          return uploadForm<{ ok: boolean; uploaded?: number }>(buildTransferUrl(lease.uploadUrl), form, {
-            ...options,
-            suppressAuthRedirect: true,
-            withCredentials: false,
-            headers: { ...(options.headers || {}), Authorization: `Bearer ${lease.lease}` },
-          })
-        }
-        return fallbackMultipart()
-      })
-      .catch((err) => {
-        if (err instanceof ApiError && (err.status === 404 || err.status === 405)) return fallbackMultipart()
-        throw err
-      })
-  },
-  createPublicUploadLease: (token: string, payload: PublicUploadLeaseRequest) =>
-    publicRequest<PublicUploadLeaseResponse>(`/t/${encodeURIComponent(token)}/upload-lease`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  createPublicUploadLease,
   createPublicDownloadLease: (token: string) =>
     publicRequest<DownloadLeaseResponse>(`/t/${encodeURIComponent(token)}/download-lease`, { method: 'POST' }),
 }

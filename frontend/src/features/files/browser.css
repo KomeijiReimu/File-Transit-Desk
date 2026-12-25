@@ -1,0 +1,56 @@
+/* Loaded with FilesView. The file list itself lives in styles/files.css. */
+.file-share-panel {
+  container: file-share / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin: 12px var(--pad) var(--pad);
+  padding: clamp(13px, 3cqi, 20px);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-md);
+  background: linear-gradient(125deg, var(--accent-soft), var(--surface-soft));
+  box-shadow: inset 0 1px var(--glint);
+  overflow-wrap: anywhere;
+  animation: emerge .27s var(--ease);
+}
+.file-share-panel > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.file-share-panel h2 { font-size: 1.1rem; }
+.file-share-panel > p { color: var(--secondary); font-size: .91rem; }
+.file-share-panel > [role='alert'] { color: var(--danger); }
+.file-share-panel > a { justify-self: start; padding: 7px 0; color: var(--primary); font-size: .91rem; text-underline-offset: 3px; }
+.file-share-panel > a:hover { text-decoration: underline; }
+.file-share-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(112px, 1fr) minmax(126px, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+.file-share-panel > ul {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  max-height: clamp(12rem, 30dvh, 22rem);
+  overflow: auto;
+  list-style: none;
+  margin: -5px;
+  padding: 5px;
+}
+.file-share-panel li {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--accent-line);
+  font-size: .9rem;
+}
+.file-share-panel li > input[readonly] { font-family: var(--mono); color: var(--secondary); }
+@container file-share (max-width: 650px) {
+  .file-share-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .file-share-form > :is(:first-child, .primary-btn) { grid-column: 1 / -1; }
+  .file-share-panel li { grid-template-columns: minmax(0, 1fr) auto; }
+  .file-share-panel li > span { grid-column: 1 / -1; }
+}
+@container file-share (max-width: 260px) {
+  .file-share-form, .file-share-panel li { grid-template-columns: minmax(0, 1fr); }
+}

@@ -14,6 +14,7 @@ const router = createRouter({
   },
   routes: [
     { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue'), meta: { public: true, title: '登录' } },
+    { path: '/control', name: 'control', component: () => import('@/views/HostView.vue'), meta: { public: true, title: '控制台' } },
     {
       path: '/share/:token',
       name: 'share',
@@ -23,14 +24,14 @@ const router = createRouter({
     },
     { path: '/', redirect: '/files' },
     { path: '/files', name: 'files', component: () => import('@/views/FilesView.vue'), meta: { title: '文件浏览' } },
-    { path: '/upload', name: 'upload', component: () => import('@/views/UploadView.vue'), meta: { title: '文件上传' } },
+    { path: '/upload', name: 'upload', component: () => import('@/views/UploadView.vue'), meta: { title: '我的传输' } },
     { path: '/chat', name: 'chat', component: () => import('@/views/ChatView.vue'), meta: { title: '在线交流' } },
-    { path: '/account', name: 'account', component: () => import('@/views/AccountView.vue'), meta: { title: '我的账户' } },
-    { path: '/users', name: 'users', component: () => import('@/views/UsersView.vue'), meta: { adminOnly: true, title: '账户管理' } },
-    { path: '/tokens', name: 'tokens', component: () => import('@/views/TokensView.vue'), meta: { adminOnly: true, title: '令牌管理' } },
-    { path: '/transfers', name: 'transfers', component: () => import('@/views/TransfersView.vue'), meta: { adminOnly: true, title: '正在传输' } },
+    { path: '/account', name: 'account', component: () => import('@/views/AccountView.vue'), meta: { title: '账号设置' } },
+    { path: '/users', name: 'users', component: () => import('@/views/UsersView.vue'), meta: { adminOnly: true, title: '用户管理' } },
+    { path: '/tokens', name: 'tokens', component: () => import('@/views/TokensView.vue'), meta: { adminOnly: true, title: '分享链接' } },
+    { path: '/transfers', name: 'transfers', component: () => import('@/views/TransfersView.vue'), meta: { adminOnly: true, title: '全站传输' } },
     { path: '/audit', name: 'audit', component: () => import('@/views/AuditView.vue'), meta: { adminOnly: true, title: '访问记录' } },
-    { path: '/config', name: 'config', component: () => import('@/views/ConfigView.vue'), meta: { adminOnly: true, title: '配置管理' } },
+    { path: '/config', name: 'config', component: () => import('@/views/ConfigView.vue'), meta: { adminOnly: true, title: '设置' } },
     { path: '/:pathMatch(.*)*', redirect: '/files' },
   ],
 })
@@ -60,8 +61,8 @@ router.beforeEach(authNavigationGuard)
 type AuthenticationRoute = Pick<RouteLocationNormalized, 'name' | 'meta' | 'fullPath' | 'query'>
 
 function safePostLoginRedirect(value: unknown) {
-  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return undefined
-  if (/^\/login(?:[/?#]|$)/.test(value)) return undefined
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\')) return undefined
+  if (/^\/login(?:[/?#]|$)/i.test(value)) return undefined
   return value
 }
 
@@ -70,7 +71,7 @@ export function authenticationRedirectForRoute(to: AuthenticationRoute): RouteLo
   // for an authenticated, anonymous or unavailable conclusion.
   if (authState.status === 'unknown') return undefined
 
-  // Public shares are independent of Cookie authentication changes.
+  // Public pages other than login are independent of Cookie authentication changes.
   if (to.meta.public && to.name !== 'login') return undefined
 
   if (authState.status === 'unavailable') {
@@ -101,7 +102,11 @@ let authenticationRouteSyncOwners = 0
 
 export async function synchronizeAuthenticationRoute() {
   const current = router.currentRoute.value
-  const target = authenticationRedirectForRoute(current)
+  // 首次导航由守卫处理，不能用尚未匹配的起始位置 / 覆盖原始目标。
+  if (!current.matched.length) return
+  const target = authState.status === 'anonymous' && authState.passwordChanged && !current.meta.public
+    ? { name: 'login', query: { passwordChanged: '1' } }
+    : authenticationRedirectForRoute(current)
   if (!target) return
   const targetPath = router.resolve(target).fullPath
   if (targetPath === current.fullPath || targetPath === pendingAuthenticationTarget) return

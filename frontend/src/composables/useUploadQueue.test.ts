@@ -42,6 +42,46 @@ function queueWith(uploadFile: (item: UploadItem, options: UploadRunOptions) => 
 }
 
 describe('useUploadQueue', () => {
+  it('derives zero-byte progress and the batch summary again after a single retry', async () => {
+    const finished = vi.fn()
+    const upload = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('失败')).mockResolvedValueOnce(undefined)
+    const state = queueWith(upload, { onBatchFinished: finished })
+    state.add(item('a', 0))
+    state.add(item('b', 0))
+    await state.uploadAll()
+    expect(state.overallProgress.value).toBe(50)
+    expect(state.summary.value).toContain('1 个失败')
+    await state.retry(state.queue.value[1])
+    expect(state.overallProgress.value).toBe(100)
+    expect(state.summary.value).not.toContain('失败')
+    expect(finished).toHaveBeenLastCalledWith(expect.objectContaining({ succeeded: 2, failed: 0, pending: 0 }))
+    expect(upload.mock.calls[1][1].operationId).toMatch(/^[0-9a-f]{32}$/)
+    expect(upload.mock.calls[1][1].operationId).toBe(upload.mock.calls[2][1].operationId)
+    expect(upload.mock.calls[0][1].operationId).not.toBe(upload.mock.calls[1][1].operationId)
+  })
+
+  it.each(['completed', 'cancelled', 'failed'] as const)('does not resubmit before a definitive %s result', async (terminal) => {
+    const checkOperation = vi.fn().mockResolvedValueOnce({ state: 'committing' }).mockResolvedValueOnce({ state: terminal, fileName: 'saved.txt' })
+    const upload = vi.fn(async (_entry: UploadItem, options: UploadRunOptions) => {
+      options.onUnconfirmed('receipt')
+      throw new Error('连接中断')
+    })
+    const state = queueWith(upload, { checkOperation })
+    state.add(item('a'))
+    const entry = state.queue.value[0]
+    await state.uploadAll()
+    expect(entry.status).toBe('unknown')
+    await state.recheck(entry)
+    expect(await state.retry(entry)).toBe(false)
+    await state.uploadAll()
+    expect(upload).toHaveBeenCalledTimes(1)
+    await state.recheck(entry)
+    expect(checkOperation).toHaveBeenCalledWith('receipt')
+    expect(entry.status).toBe(terminal === 'completed' ? 'success' : 'error')
+    expect(state.hasPendingUploads.value).toBe(terminal !== 'completed')
+    if (terminal === 'completed') expect(entry.savedName).toBe('saved.txt')
+  })
+
   it('uploads every pending item serially when no batch identity is configured', async () => {
     let active = 0
     let maxActive = 0

@@ -1,7 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>文件传输台</title>
-  <rect width="64" height="64" rx="14" fill="#cce3a2"/>
-  <path fill="#1c3b30" d="M20 10h14l14 14v26a4 4 0 0 1-4 4H20a4 4 0 0 1-4-4V14a4 4 0 0 1 4-4Z"/>
-  <path fill="#cce3a2" d="M34 10v10a4 4 0 0 0 4 4h10Z"/>
-  <path d="M24 38h16m-6-6 6 6-6 6" fill="none" stroke="#cce3a2" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="prism" x1="0" x2=".92" y1=".08" y2="1">
+      <stop stop-color="#65c1ff"/><stop offset=".46" stop-color="#3856ed"/><stop offset="1" stop-color="#8448ed"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="18" fill="url(#prism)"/>
+  <path d="M1 35C19 35 29 8 62 23V16A16 16 0 0 0 46 1H18A17 17 0 0 0 1 18Z" fill="#fff" opacity=".12"/>
+  <path d="M12 28 30 17q2-1.2 4 0l18 11-20 12Z" fill="#fff" opacity=".22"/>
+  <path d="m14 35 19-19M19 16h14v14" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="5" fill="none"/>
+  <path d="M50 29 31 48m14 0H31V34" stroke="#cff2ff" stroke-linecap="round" stroke-linejoin="round" stroke-width="5" fill="none"/>
 </svg>

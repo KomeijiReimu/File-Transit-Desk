@@ -13,6 +13,8 @@ vi.mock('@/router', () => ({
 }))
 
 import { ApiError, api, parseErrorPayload } from '@/api'
+import { createUploadItem, useUploadQueue } from '@/composables/useUploadQueue'
+import { requestTransferLease } from '@/services/transferTransport'
 import { adminLogin, authState, logout, restoreSession } from '@/auth'
 import { advanceAuthenticationEpoch, authenticationEpoch } from '@/authEpoch'
 import { acceptExternalAuthSyncEvent } from '@/authSync'
@@ -133,7 +135,9 @@ function authExpiryCalls(spy: ReturnType<typeof vi.spyOn>) {
   return spy.mock.calls.filter(([event]: [Event]) => event.type === 'ft:auth-expired')
 }
 
-const multipartLease = { lease: 'lease-secret', uploadUrl: '/legacy', expiresAt: 'later' }
+const multipartLease = { lease: 'lease-secret', uploadUrl: '/api/files/upload-by-lease', expiresAt: 'later' }
+const rawLease = { ...multipartLease, rawUploadUrl: '/api/files/upload-raw-by-lease' }
+const publicLease = { ...multipartLease, uploadUrl: '/t/share/upload', rawUploadUrl: '/t/upload-raw-by-lease' }
 
 describe('parseErrorPayload', () => {
   afterEach(() => vi.useRealTimers())
@@ -186,7 +190,7 @@ describe('request credentials and authentication handling', () => {
   it('omits credentials and suppresses global auth expiry for all public lease requests', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ error: '公开令牌无效', code: 'session_idle_recoverable' }, 401))
-      .mockResolvedValueOnce(jsonResponse({ lease: 'u', uploadUrl: '/u', expiresAt: 'later' }))
+      .mockResolvedValueOnce(jsonResponse({ lease: 'u', uploadUrl: '/t/secret/upload', expiresAt: 'later' }))
       .mockResolvedValueOnce(jsonResponse({ url: '/d', expiresAt: 'later' }))
     vi.stubGlobal('fetch', fetchMock)
     const dispatch = vi.spyOn(window, 'dispatchEvent')
@@ -1084,6 +1088,145 @@ describe('XHR upload behavior', () => {
     await expect(promise).resolves.toMatchObject({ ok: true })
   })
 
+  it.each([404, 405])('only falls back to multipart on an absent lease endpoint (%i)', async status => {
+    const request = vi.fn().mockResolvedValueOnce(jsonResponse({}, status)).mockResolvedValueOnce(jsonResponse(publicLease))
+    vi.stubGlobal('fetch', request)
+    const file = new File(['x'], 'x.txt')
+    const legacy = api.publicUpload('share', file)
+    await flushMicrotasks()
+    const multipart = MockXMLHttpRequest.instances[0]
+    expect(multipart.url).toContain('/t/share/upload')
+    expect(multipart.body).toBeInstanceOf(FormData)
+    multipart.respond(200, { ok: true })
+    await legacy
+    const raw = api.publicUpload('share', file, { operationId: 'a'.repeat(32) })
+    await flushMicrotasks()
+    expect(JSON.parse(request.mock.calls[1][1].body).operationId).toBe('a'.repeat(32))
+    MockXMLHttpRequest.instances[1].respond(status, { error: '拒绝上传' })
+    await expect(raw).rejects.toMatchObject({ status })
+    expect(MockXMLHttpRequest.instances).toHaveLength(2)
+  })
+
+  it('renews the public lease ID after a network loss but never retries a conflict', async () => {
+    const request = vi.fn().mockRejectedValueOnce(new TypeError('network'))
+      .mockResolvedValueOnce(jsonResponse({ code: 'upload_operation_conflict' }, 409))
+    vi.stubGlobal('fetch', request)
+    const state = useUploadQueue({
+      acquireHold: () => () => {},
+      errorMessage: () => '断网',
+      uploadFile: async (item, options) => { await api.publicUpload('share', item.file, options) },
+    })
+    state.add(createUploadItem('one', new File(['x'], 'x.txt')))
+    await state.uploadAll()
+    expect(request).toHaveBeenCalledTimes(1)
+    const item = state.queue.value[0]
+    const original = item.operationId
+    expect(item.status).toBe('error')
+    await state.retry(item)
+    expect(item.status).toBe('unknown')
+    expect(item.operationId).not.toBe(original)
+    expect(request.mock.calls.map(([, init]) => JSON.parse(init.body).operationId)).toEqual([original, item.operationId])
+    expect(await state.retry(item)).toBe(false)
+    await state.uploadAll()
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(MockXMLHttpRequest.instances).toHaveLength(0)
+  })
+
+  describe.each(['session', 'public'])('%s lease validation', kind => {
+    const valid = kind === 'session' ? rawLease : publicLease
+    const wrongKind = kind === 'session' ? publicLease : rawLease
+    it.each(['interrupted', 'empty', 'blank credential', 'no path', 'external', 'wrong kind', 'wrong token', '502', '504'])('sends no body on %s and renews only on manual retry', async scenario => {
+      const invalid: Record<string, unknown> = {
+        empty: {},
+        'blank credential': { ...valid, lease: '  ' },
+        'no path': { lease: 'orphan' },
+        external: { ...valid, rawUploadUrl: 'https://example.org/upload' },
+        'wrong kind': wrongKind,
+        'wrong token': { ...valid, uploadUrl: '/t/another/upload' },
+      }
+      const response = jsonResponse(invalid[scenario] ?? {}, Number(scenario) || 200)
+      if (scenario === 'interrupted') vi.spyOn(response, 'text').mockRejectedValue(new TypeError('response interrupted'))
+      const request = vi.fn().mockResolvedValueOnce(response).mockResolvedValueOnce(jsonResponse(valid))
+      vi.stubGlobal('fetch', request)
+      const queue = useUploadQueue({
+        acquireHold: () => () => {},
+        errorMessage: error => (error as Error).message,
+        uploadFile: async ({ file }, options) => {
+          if (kind === 'public') {
+            await api.publicUpload('share', file, options)
+          } else {
+            const lease = await requestTransferLease(() => api.createUploadLease({
+              dirId: 'uploads', path: '', fileName: file.name, fileSize: file.size, operationId: options.operationId,
+            }), options, ApiError)
+            await api.uploadByLease(lease, file, options)
+          }
+        },
+      })
+      const item = createUploadItem('one', new File(['x'], 'x.txt'))
+      const original = item.operationId
+      queue.add(item)
+      await queue.uploadAll()
+      expect(item.status).toBe('error')
+      if (scenario === 'interrupted') expect(item.error).toContain('响应中断')
+      expect(item.operationId).toBe(original)
+      expect(request).toHaveBeenCalledTimes(1)
+      expect(MockXMLHttpRequest.instances).toHaveLength(0)
+      const retry = queue.retry(item)
+      await flushMicrotasks()
+      expect(item.operationId).not.toBe(original)
+      expect(request.mock.calls.map(([, init]) => JSON.parse(init.body).operationId)).toEqual([original, item.operationId])
+      expect(MockXMLHttpRequest.instances).toHaveLength(1)
+      MockXMLHttpRequest.instances[0].respond(200, { ok: true })
+      await retry
+      expect(item.status).toBe('success')
+    })
+  })
+
+  it('accepts a public multipart-only lease bound to this link', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResponse({ lease: 'legacy', uploadUrl: '/t/share/upload' })))
+    const pending = api.publicUpload('share', new File(['x'], 'x.txt'))
+    await flushMicrotasks()
+    const xhr = MockXMLHttpRequest.instances[0]
+    expect(xhr.body).toBeInstanceOf(FormData)
+    expect(xhr.requestHeaders.Authorization).toBe('Bearer legacy')
+    xhr.respond(200, { ok: true })
+    await pending
+  })
+
+  it.each([true, false])('reconciles lost raw responses using only the operation token (cancel=%s)', async cancel => {
+    const request = vi.fn().mockResolvedValue(jsonResponse({ state: 'completed', fileName: 'x (1).txt' }))
+    vi.stubGlobal('fetch', request)
+    const control = controlledSignal()
+    const promise = api.uploadByLease({ ...rawLease, operationToken: 'receipt' }, new File(['x'], 'x.txt'), { signal: control.signal })
+    if (cancel) control.abort()
+    else MockXMLHttpRequest.instances[0].failNetwork()
+    await expect(promise).resolves.toMatchObject({ ok: true, fileName: 'x (1).txt' })
+    const [url, options] = request.mock.calls[0]
+    expect(url).toMatch(cancel ? /\/t\/upload-operation\/cancel$/ : /\/t\/upload-operation$/)
+    expect(options).toMatchObject({ credentials: 'omit', method: cancel ? 'POST' : 'GET' })
+    expect(options.headers.get('Authorization')).toBe('Bearer receipt')
+    expect(options.headers.has('X-Session-Binding')).toBe(false)
+    expect(MockXMLHttpRequest.instances).toHaveLength(1)
+  })
+
+  it('does not send a file if a public lease arrives after leaving the link', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(publicLease)))
+    const pending = api.publicUpload('share', new File(['x'], 'x.txt'), { canStartTransfer: () => false })
+    await expect(pending).rejects.toMatchObject({ status: 0 })
+    expect(MockXMLHttpRequest.instances).toHaveLength(0)
+  })
+
+  it.each(['committing', 'unknown', 'cancelled', 'failed', 'legacy'])('distinguishes %s when an upload is interrupted', async state => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ state })))
+    const operationToken = state === 'legacy' ? undefined : 'receipt'
+    const onUnconfirmed = vi.fn()
+    const pending = api.uploadByLease({ ...multipartLease, operationToken }, new File(['x'], 'x.txt'), { onUnconfirmed })
+    MockXMLHttpRequest.instances[0].failNetwork()
+    await expect(pending).rejects.toMatchObject({ status: 0 })
+    if (state === 'failed' || state === 'cancelled') expect(onUnconfirmed).not.toHaveBeenCalled()
+    else expect(onUnconfirmed).toHaveBeenCalledWith(operationToken)
+  })
+
   it('keeps lease multipart timeout unlimited and credential-free, then cleans up on success', async () => {
     const control = controlledSignal()
     const promise = api.uploadByLease(multipartLease, new File(['ok'], 'ok.txt'), { signal: control.signal })
@@ -1114,8 +1257,8 @@ describe('XHR upload behavior', () => {
     const control = controlledSignal()
     const promise = api.uploadByLease({
       lease: 'lease-secret',
-      uploadUrl: '/legacy',
-      rawUploadUrl: '/raw',
+      uploadUrl: multipartLease.uploadUrl,
+      rawUploadUrl: rawLease.rawUploadUrl,
       expiresAt: 'later',
     }, new File(['raw'], 'raw.txt'), { signal: control.signal })
     const xhr = MockXMLHttpRequest.instances[0]
@@ -1130,7 +1273,7 @@ describe('XHR upload behavior', () => {
   })
 
   it('keeps Bearer multipart fallback credential-free', async () => {
-    const promise = api.uploadByLease({ lease: 'lease-secret', uploadUrl: '/legacy', expiresAt: 'later' }, new File(['x'], 'x.txt'))
+    const promise = api.uploadByLease(multipartLease, new File(['x'], 'x.txt'))
     const xhr = MockXMLHttpRequest.instances[0]
     expect(xhr.timeout).toBe(0)
     expect(xhr.withCredentials).toBe(false)
@@ -1150,8 +1293,8 @@ describe('XHR upload behavior', () => {
 
     const raw = api.uploadByLease({
       lease: 'raw-lease',
-      uploadUrl: '/legacy',
-      rawUploadUrl: '/raw',
+      uploadUrl: multipartLease.uploadUrl,
+      rawUploadUrl: rawLease.rawUploadUrl,
       expiresAt: 'later',
     }, new File(['x'], 'raw.txt'))
     MockXMLHttpRequest.instances[1].respond(401, { error: 'lease expired', code: 'session_idle_recoverable' })
@@ -1170,7 +1313,7 @@ describe('XHR upload behavior', () => {
     expect(networkControl.signal.removeEventListener).toHaveBeenCalledWith('abort', expect.any(Function))
 
     const abortControl = controlledSignal()
-    const abortPromise = api.uploadByLease({ lease: 'lease', uploadUrl: '/u', rawUploadUrl: '/raw', expiresAt: 'later' }, new File(['x'], 'x.txt'), { signal: abortControl.signal })
+    const abortPromise = api.uploadByLease(rawLease, new File(['x'], 'x.txt'), { signal: abortControl.signal })
     abortControl.abort()
     await expect(abortPromise).rejects.toMatchObject({ aborted: true })
     expect(abortControl.signal.removeEventListener).toHaveBeenCalledWith('abort', expect.any(Function))
@@ -1184,7 +1327,7 @@ describe('XHR upload behavior', () => {
     expect(multipartControl.signal.removeEventListener).toHaveBeenCalledWith('abort', expect.any(Function))
 
     const rawControl = controlledSignal()
-    const rawPromise = api.uploadByLease({ lease: 'lease', uploadUrl: '/u', rawUploadUrl: '/raw', expiresAt: 'later' }, new File(['x'], 'x.txt'), { signal: rawControl.signal })
+    const rawPromise = api.uploadByLease(rawLease, new File(['x'], 'x.txt'), { signal: rawControl.signal })
     await expect(rawPromise).rejects.toBeInstanceOf(ApiError)
     await expect(rawPromise).rejects.toMatchObject({ status: 0, message: '上传请求无法发送。' })
     expect(rawControl.signal.removeEventListener).toHaveBeenCalledWith('abort', expect.any(Function))

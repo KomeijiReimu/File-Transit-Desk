@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { onBeforeRouteLeave } from 'vue-router'
 import { ApiError, api } from '@/api'
+import { authState } from '@/auth'
+import { authorizationChanges, resourceDraft, resourceTypeLabel } from '@/features/settings/resource'
 import AppIcon from '@/components/AppIcon.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -12,7 +14,10 @@ import StateBlock from '@/components/StateBlock.vue'
 import type { DirectoryInfo, FilePickerSelection, ResourcePayload, SafeConfig, UploadPolicyPayload } from '@/types'
 
 const configData = ref<SafeConfig | null>(null)
-const router = useRouter()
+const binding = authState.user?.sessionBinding
+const activeAdmin = computed(() => Boolean(binding) && authState.status === 'authenticated'
+  && authState.authenticated && authState.role === 'admin' && authState.user?.sessionBinding === binding)
+let disposed = false
 const loading = ref(true)
 const saving = ref(false)
 const policySaving = ref(false)
@@ -21,7 +26,10 @@ const loadError = ref('')
 const lastSuccessfulAt = ref<Date | null>(null)
 const dataStale = ref(false)
 const success = ref('')
+const policySuccess = ref('')
+const accountSuccess = ref('')
 const editingId = ref<string | null>(null)
+const pendingResource = ref<{ payload: ResourcePayload; detail: string } | null>(null)
 const pendingDelete = ref<DirectoryInfo | null>(null)
 const pendingUploadPolicy = ref<UploadPolicyPayload | null>(null)
 const deleteError = ref('')
@@ -29,6 +37,8 @@ const policyError = ref('')
 const pickerOpen = ref(false)
 const resourceFormOpen = ref(false)
 const accountSaving = ref(false)
+const busy = computed(() => loading.value || saving.value || policySaving.value || accountSaving.value)
+const canSave = computed(() => activeAdmin.value && configData.value?.configWritable && !busy.value)
 const accountError = ref('')
 const accountPolicy = reactive({ registrationEnabled: false, registrationApprovalRequired: true, totpEnabled: false })
 const accountBaseline = ref(JSON.stringify(accountPolicy))
@@ -40,8 +50,7 @@ const pathInputRef = ref<HTMLInputElement | null>(null)
 const permissionGroupRef = ref<HTMLFieldSetElement | null>(null)
 const pendingEdit = ref<DirectoryInfo | null>(null)
 const pendingDiscardAction = ref<'leave' | 'reset' | 'reload' | ''>('')
-const pendingLeavePath = ref('')
-let allowNextNavigation = false
+let resolveLeave: ((allow: boolean) => void) | undefined
 
 const form = reactive<ResourcePayload>({
   id: '',
@@ -69,7 +78,11 @@ const formBaseline = ref(formSignature.value)
 const policyBaseline = ref(policySignature.value)
 const formDirty = computed(() => formSignature.value !== formBaseline.value)
 const policyDirty = computed(() => policySignature.value !== policyBaseline.value)
-const hasUnsavedChanges = computed(() => formDirty.value || policyDirty.value || accountDirty.value)
+const dirtySections = computed(() => [
+  formDirty.value && '共享位置',
+  policyDirty.value && '上传文件类型',
+  accountDirty.value && '登录与注册',
+].filter(Boolean).join('、'))
 const discardDialogOpen = computed(() => Boolean(pendingEdit.value) || Boolean(pendingDiscardAction.value))
 const typeOptions = [
   { label: '目录', value: 'directory' },
@@ -80,11 +93,8 @@ function resourceType(resource: DirectoryInfo) {
   return resource.type === 'file' ? 'file' : 'directory'
 }
 
-function resourceTypeLabel(resource: DirectoryInfo | ResourcePayload) {
-  return resource.type === 'file' ? '单文件' : '目录'
-}
-
 function resetForm() {
+  error.value = ''
   resourceFormOpen.value = false
   editingId.value = null
   Object.assign(form, { id: '', name: '', type: 'directory', path: '', allowDownload: true, allowUpload: false })
@@ -101,14 +111,7 @@ function syncUploadPolicy() {
 function applyEditResource(resource: DirectoryInfo) {
   resourceFormOpen.value = true
   editingId.value = resource.id
-  Object.assign(form, {
-    id: resource.id,
-    name: resource.name,
-    type: resourceType(resource),
-    path: resource.root || '',
-    allowDownload: resource.allowDownload !== false && resource.canDownload !== false,
-    allowUpload: resourceType(resource) === 'file' ? false : Boolean(resource.allowUpload || resource.canUpload),
-  })
+  Object.assign(form, resourceDraft(resource))
   success.value = ''
   error.value = ''
   Object.assign(fieldErrors, { id: '', name: '', path: '', permissions: '' })
@@ -139,7 +142,8 @@ function requestResetForm() {
 }
 
 function requestReload() {
-  if (!hasUnsavedChanges.value) {
+  if (busy.value) return
+  if (!dirtySections.value) {
     void load()
     return
   }
@@ -148,11 +152,19 @@ function requestReload() {
 }
 
 async function load(preserveEdits = false) {
+  if (disposed || !activeAdmin.value) return
   loading.value = true
   loadError.value = ''
-  error.value = ''
   try {
-    configData.value = await api.safeConfig()
+    const data = await api.safeConfig()
+    if (disposed || !activeAdmin.value) return
+    configData.value = data
+    // 刷新失败时保留所有输入；保存共享位置后的刷新也不能覆盖其他分区的草稿。
+    if (!preserveEdits) {
+      resetForm()
+      success.value = policySuccess.value = accountSuccess.value = ''
+      policyError.value = accountError.value = ''
+    }
     if (!preserveEdits || !policyDirty.value) syncUploadPolicy()
     if (!preserveEdits || !accountDirty.value) {
       Object.assign(accountPolicy, configData.value.accounts)
@@ -201,9 +213,10 @@ function parseExtensions(text: string) {
 }
 
 async function saveUploadPolicy(payload: UploadPolicyPayload) {
+  if (!canSave.value) return
   policySaving.value = true
   policyError.value = ''
-  success.value = ''
+  policySuccess.value = ''
   try {
     const saved = await api.updateUploadPolicy(payload)
     if (configData.value) {
@@ -211,7 +224,7 @@ async function saveUploadPolicy(payload: UploadPolicyPayload) {
       configData.value.storage.blockedExtensions = saved.blockedExtensions
     }
     syncUploadPolicy()
-    success.value = '上传限制已保存。'
+    policySuccess.value = '上传限制已保存。'
   } catch (err) {
     policyError.value = err instanceof ApiError ? err.message : '上传扩展名策略保存失败。'
   } finally {
@@ -221,6 +234,7 @@ async function saveUploadPolicy(payload: UploadPolicyPayload) {
 }
 
 function submitUploadPolicy() {
+  if (!canSave.value || !policyDirty.value) return
   policyError.value = ''
   let payload: UploadPolicyPayload
   try {
@@ -257,6 +271,7 @@ function handlePick(selection: FilePickerSelection) {
 }
 
 async function submitResource() {
+  if (!canSave.value || pendingResource.value || (editing.value && !formDirty.value)) return
   error.value = ''
   success.value = ''
   if (!(await validateResourceForm())) return
@@ -266,10 +281,31 @@ async function submitResource() {
     payload.allowDownload = true
     payload.allowUpload = false
   }
+  const current = resources.value.find((item) => item.id === editingId.value)
+  if (editing.value && !current) {
+    error.value = '找不到此共享位置，请刷新后重试。'
+    return
+  }
+  const detail = current && authorizationChanges(current, payload)
+  if (detail) {
+    pendingResource.value = { payload, detail }
+    return
+  }
+  await saveResource(payload)
+}
+
+async function saveResource(payload: ResourcePayload) {
+  if (!canSave.value || disposed) return
+  pendingResource.value = null
   saving.value = true
   try {
-    if (editingId.value) await api.updateResource(editingId.value, payload)
-    else await api.createResource(payload)
+    const saved = editingId.value ? await api.updateResource(editingId.value, payload) : await api.createResource(payload)
+    if (disposed || !activeAdmin.value) return
+    if (configData.value) {
+      configData.value.resources = editingId.value
+        ? resources.value.map((item) => item.id === editingId.value ? saved : item)
+        : [...resources.value, saved]
+    }
     success.value = editingId.value ? '共享位置已更新。' : '共享位置已添加。'
     resetForm()
     await load(true)
@@ -280,42 +316,38 @@ async function submitResource() {
   }
 }
 
-function cancelDiscard() {
+function closeDiscard(allowLeave = false) {
   pendingEdit.value = null
   pendingDiscardAction.value = ''
-  pendingLeavePath.value = ''
+  resolveLeave?.(allowLeave)
+  resolveLeave = undefined
 }
 
 function confirmDiscard() {
   const editTarget = pendingEdit.value
   const action = pendingDiscardAction.value
-  const leavePath = pendingLeavePath.value
-  cancelDiscard()
+  closeDiscard(action === 'leave')
   if (editTarget) applyEditResource(editTarget)
   else if (action === 'reset') resetForm()
-  else if (action === 'reload') {
-    resetForm()
-    void load()
-  }
-  else if (action === 'leave' && leavePath) {
-    allowNextNavigation = true
-    void router.push(leavePath)
-  }
+  else if (action === 'reload') void load()
 }
 
 function handleBeforeUnload(event: BeforeUnloadEvent) {
-  if (!hasUnsavedChanges.value) return
+  if (!activeAdmin.value || !dirtySections.value) return
   event.preventDefault()
   event.returnValue = '配置尚未保存。'
 }
 
 async function confirmDelete() {
   const resource = pendingDelete.value
-  if (!resource || saving.value) return
+  if (!resource || !canSave.value) return
   deleteError.value = ''
   saving.value = true
   try {
     await api.deleteResource(resource.id)
+    if (disposed || !activeAdmin.value) return
+    if (editingId.value === resource.id) resetForm()
+    if (configData.value) configData.value.resources = resources.value.filter((item) => item.id !== resource.id)
     pendingDelete.value = null
     success.value = '共享位置已删除。'
     await load(true)
@@ -327,16 +359,16 @@ async function confirmDelete() {
 }
 
 async function saveAccountPolicy() {
-  if (accountSaving.value || !configData.value?.configWritable) return
+  if (!canSave.value || !accountDirty.value || !configData.value) return
   accountSaving.value = true
   accountError.value = ''
-  success.value = ''
+  accountSuccess.value = ''
   try {
     const saved = await api.updateAccountPolicy({ ...accountPolicy })
     configData.value.accounts = saved
     Object.assign(accountPolicy, saved)
     accountBaseline.value = JSON.stringify(accountPolicy)
-    success.value = '登录与注册设置已保存。'
+    accountSuccess.value = '登录与注册设置已保存。'
   } catch (err) {
     accountError.value = err instanceof ApiError ? err.message : '保存失败，请重试。'
   } finally {
@@ -355,44 +387,54 @@ watch(() => form.name, () => { fieldErrors.name = '' })
 watch(() => form.path, () => { fieldErrors.path = '' })
 watch(() => [form.allowDownload, form.allowUpload], () => { fieldErrors.permissions = '' })
 
-onBeforeRouteLeave((to) => {
-  if (allowNextNavigation || !hasUnsavedChanges.value) return true
-  pendingEdit.value = null
+watch(policyDirty, (dirty) => { if (dirty) policySuccess.value = '' })
+watch(accountDirty, (dirty) => { if (dirty) accountSuccess.value = '' })
+watch(activeAdmin, (active) => { if (!active) closeDiscard() }, { flush: 'sync' })
+
+onBeforeRouteLeave(() => {
+  closeDiscard()
+  if (!activeAdmin.value || !dirtySections.value) return true
+  if (pickerOpen.value || pendingResource.value || pendingDelete.value || pendingUploadPolicy.value) return false
   pendingDiscardAction.value = 'leave'
-  pendingLeavePath.value = to.fullPath
-  return false
+  // 继续原导航，保留浏览器后退和 replace 语义，不给后续跳转留下免确认状态。
+  return new Promise<boolean>((resolve) => { resolveLeave = resolve })
 })
 
 onMounted(() => {
   void load()
   window.addEventListener('beforeunload', handleBeforeUnload)
 })
-onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnload))
+onBeforeUnmount(() => {
+  disposed = true
+  closeDiscard()
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+})
 </script>
 
 <template>
-  <section class="page-stack config-page">
+  <section v-if="activeAdmin" class="page-stack config-page">
     <header class="page-header split">
       <h1>设置</h1>
       <div class="header-actions">
-        <button class="ghost-btn" type="button" :disabled="loading || saving || policySaving || accountSaving" @click="requestReload">刷新</button>
-        <button v-if="!resourceFormOpen && configData" class="primary-btn" type="button" @click="resourceFormOpen = true; nextTick(() => nameInputRef?.focus())">添加共享位置</button>
+        <button class="ghost-btn" type="button" :disabled="busy" @click="requestReload">刷新</button>
+        <button v-if="!resourceFormOpen && configData" class="primary-btn" type="button" :disabled="!canSave" @click="success = ''; resourceFormOpen = true; nextTick(() => nameInputRef?.focus())">添加共享位置</button>
       </div>
     </header>
 
     <StateBlock :loading="loading && !lastSuccessfulAt" :error="!lastSuccessfulAt ? loadError : ''" retry-label="重新加载" @retry="load" />
     <div v-if="dataStale" class="alert info stale-alert" role="status">
       <span>刷新失败，当前显示的是 {{ lastSuccessfulAt?.toLocaleTimeString() }} 获取的旧配置。</span>
-      <button class="ghost-btn" type="button" :disabled="loading" @click="requestReload">立即重试</button>
+      <button class="ghost-btn" type="button" :disabled="busy" @click="requestReload">立即重试</button>
     </div>
     <div v-if="error" class="alert error" role="alert">{{ error }}</div>
     <div v-if="success" class="alert success" role="status" aria-live="polite">{{ success }}</div>
     <div v-if="configData && !configData.configWritable" class="alert error" role="alert">当前配置无法在线保存。请检查配置文件；若仍使用旧版配置，请先完成迁移。</div>
 
     <div v-if="configData && resourceFormOpen">
-      <form ref="resourceFormRef" class="panel form-grid resource-form" @submit.prevent="submitResource">
+      <form ref="resourceFormRef" class="panel form-grid resource-form" :inert="saving || loading || !configData.configWritable" @submit.prevent="submitResource">
         <div class="form-title-row">
           <h2>{{ editing ? '编辑共享位置' : '添加共享位置' }}</h2>
+          <span v-if="formDirty" class="pill" role="status">未保存</span>
           <button class="ghost-btn" type="button" @click="requestResetForm">取消</button>
         </div>
         <div class="resource-form-fields">
@@ -425,7 +467,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
           </div>
           <small v-if="fieldErrors.permissions" id="resource-permission-error" class="field-error">{{ fieldErrors.permissions }}</small>
         </fieldset>
-        <button class="primary-btn" type="submit" :disabled="saving || !configData?.configWritable">
+        <button class="primary-btn" type="submit" :disabled="!canSave || (editing && !formDirty)">
           {{ saving ? '保存中…' : editing ? '保存修改' : '添加' }}
         </button>
         </div>
@@ -455,8 +497,8 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
             <span class="pill" :class="resource.allowUpload || resource.canUpload ? 'ok' : 'muted'">{{ resource.allowUpload || resource.canUpload ? '可上传' : '禁止上传' }}</span>
           </div>
           <div class="row-actions">
-            <button class="mini-btn" type="button" @click="requestEditResource(resource)">编辑</button>
-            <button class="mini-btn danger" type="button" :disabled="!configData?.configWritable" @click="pendingDelete = resource; deleteError = ''">删除</button>
+            <button class="mini-btn" type="button" :disabled="!canSave" @click="requestEditResource(resource)">编辑</button>
+            <button class="mini-btn danger" type="button" :disabled="!canSave" @click="pendingDelete = resource; deleteError = ''">删除</button>
           </div>
         </div>
       </article>
@@ -472,19 +514,21 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
         <div>
           <p v-if="uploadPolicy.allowedText.trim() || uploadPolicy.blockedText.trim()" class="muted-text">允许列表留空时，除禁止类型外均可上传。</p>
         </div>
-        <button class="mini-btn" type="button" @click="uploadPolicy.allowedText = ''; uploadPolicy.blockedText = ''">清空</button>
+        <button class="mini-btn" type="button" :disabled="loading || policySaving || !configData.configWritable" @click="uploadPolicy.allowedText = ''; uploadPolicy.blockedText = ''">清空</button>
       </div>
+      <span v-if="policyDirty" class="pill" role="status">未保存</span>
+      <div v-else-if="policySuccess" class="alert success" role="status">{{ policySuccess }}</div>
       <div v-if="policyError" class="alert error" role="alert">{{ policyError }}</div>
       <p v-if="!uploadPolicy.allowedText.trim() && !uploadPolicy.blockedText.trim()" class="alert info" role="status">两项均为空，保存后将不限制上传文件类型。</p>
       <div class="inline-fields">
         <label>允许的扩展名
-          <textarea v-model="uploadPolicy.allowedText" rows="5" placeholder="例如：&#10;.pdf&#10;.zip&#10;.jpg" />
+          <textarea v-model="uploadPolicy.allowedText" :disabled="loading || policySaving || !configData.configWritable" rows="5" placeholder="例如：&#10;.pdf&#10;.zip&#10;.jpg" />
         </label>
         <label>禁止的扩展名
-          <textarea v-model="uploadPolicy.blockedText" rows="5" placeholder="例如：&#10;.exe&#10;.sh&#10;.ps1" />
+          <textarea v-model="uploadPolicy.blockedText" :disabled="loading || policySaving || !configData.configWritable" rows="5" placeholder="例如：&#10;.exe&#10;.sh&#10;.ps1" />
         </label>
       </div>
-      <button class="primary-btn" type="button" :disabled="policySaving || !configData.configWritable" @click="submitUploadPolicy">
+      <button class="primary-btn" type="button" :disabled="!canSave || !policyDirty" @click="submitUploadPolicy">
         {{ policySaving ? '保存中…' : '保存上传限制' }}
       </button>
     </section>
@@ -494,12 +538,14 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
     <div class="settings-label"><h2 id="login-policy-heading">登录与注册</h2></div>
     <form class="policy-panel settings-content" aria-labelledby="login-policy-heading" @submit.prevent="saveAccountPolicy">
       <div class="settings-switches">
-        <label class="switch-line">开放账号注册<input v-model="accountPolicy.registrationEnabled" type="checkbox" :disabled="accountSaving || !configData.configWritable" /></label>
-        <label class="switch-line">新注册账号需要管理员批准<input v-model="accountPolicy.registrationApprovalRequired" type="checkbox" :disabled="accountSaving || !configData.configWritable" /></label>
-        <label class="switch-line">允许使用动态验证码登录<input v-model="accountPolicy.totpEnabled" type="checkbox" :disabled="accountSaving || !configData.configWritable" /></label>
+        <label class="switch-line">开放账号注册<input v-model="accountPolicy.registrationEnabled" type="checkbox" :disabled="loading || accountSaving || !configData.configWritable" /></label>
+        <label class="switch-line">新注册账号需要管理员批准<input v-model="accountPolicy.registrationApprovalRequired" type="checkbox" :disabled="loading || accountSaving || !configData.configWritable" /></label>
+        <label class="switch-line">允许使用动态验证码登录<input v-model="accountPolicy.totpEnabled" type="checkbox" :disabled="loading || accountSaving || !configData.configWritable" /></label>
       </div>
+      <span v-if="accountDirty" class="pill" role="status">未保存</span>
+      <div v-else-if="accountSuccess" class="alert success" role="status">{{ accountSuccess }}</div>
       <div v-if="accountError" class="alert error" role="alert">{{ accountError }}</div>
-      <button class="primary-btn" type="submit" :disabled="accountSaving || !accountDirty || !configData.configWritable">{{ accountSaving ? '保存中…' : '保存登录设置' }}</button>
+      <button class="primary-btn" type="submit" :disabled="!canSave || !accountDirty">{{ accountSaving ? '保存中…' : '保存登录设置' }}</button>
     </form>
     </section>
 
@@ -528,18 +574,31 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', handleBeforeUnl
     <ConfirmDialog
       :open="discardDialogOpen"
       title="放弃未保存的修改？"
-      message="当前配置尚未保存。继续后，这些修改会丢失且无法恢复。"
-      :detail="pendingEdit ? `随后将编辑：${pendingEdit.name}` : pendingDiscardAction === 'leave' ? '随后将离开配置管理页面。' : pendingDiscardAction === 'reload' ? '随后将重新读取服务端配置。' : '随后将清空当前资源表单。'"
+      :message="`${pendingEdit || pendingDiscardAction === 'reset' ? '共享位置' : dirtySections}有未保存的修改。`"
+      :detail="pendingEdit ? `放弃后将编辑“${pendingEdit.name}”。` : pendingDiscardAction === 'leave' ? '离开设置页后，这些修改会丢失。' : pendingDiscardAction === 'reload' ? '刷新后将显示服务器上的设置。' : '放弃后将关闭当前表单。'"
       confirm-label="放弃修改"
+      cancel-label="继续编辑"
       :danger="true"
       @confirm="confirmDiscard"
-      @cancel="cancelDiscard"
+      @cancel="closeDiscard()"
+    />
+
+    <ConfirmDialog
+      :open="Boolean(pendingResource)"
+      :title="`修改共享位置“${pendingResource?.payload.name}”？`"
+      message="此位置已有的分享链接和传输授权将失效，正在上传的任务将取消。"
+      :detail="pendingResource?.detail"
+      confirm-label="确认保存"
+      cancel-label="继续编辑"
+      :danger="true"
+      @confirm="pendingResource && saveResource(pendingResource.payload)"
+      @cancel="pendingResource = null"
     />
 
     <ConfirmDialog
       :open="Boolean(pendingDelete)"
       title="删除此共享位置？"
-      message="文件不会被删除，但此位置将不再共享，相关分享链接也将无法使用。"
+      :message="`文件会保留。此位置将停止共享，已有的分享链接和传输授权将失效，正在上传的任务将取消。${pendingDelete?.id === editingId && formDirty ? '此位置未保存的修改也会丢失。' : ''}`"
       :detail="pendingDelete ? `${pendingDelete.name} · ${pendingDelete.root || pendingDelete.id}` : ''"
       :error="deleteError"
       :loading="saving"

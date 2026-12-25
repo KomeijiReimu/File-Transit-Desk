@@ -24,11 +24,6 @@ const apiMocks = vi.hoisted(() => {
   }
 })
 
-const routerMocks = vi.hoisted(() => ({
-  replace: vi.fn(),
-  route: { query: {} as Record<string, unknown> },
-}))
-
 vi.mock('@/api', () => ({
   ApiError: apiMocks.ApiError,
   api: {
@@ -42,14 +37,14 @@ vi.mock('@/api', () => ({
   },
 }))
 
-vi.mock('vue-router', () => ({
-  useRouter: () => ({ replace: routerMocks.replace }),
-  useRoute: () => routerMocks.route,
-}))
-
 import { ApiError } from '@/api'
 import { authState } from '@/auth'
+import router, { installAuthenticationRouteSync } from '@/router'
 import LoginView from '@/views/LoginView.vue'
+
+function mountLogin() {
+  return mount(LoginView, { attachTo: document.body, global: { plugins: [router] } })
+}
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -71,7 +66,9 @@ function setUnavailable() {
 }
 
 describe('LoginView unavailable session state', () => {
-  beforeEach(() => {
+  let stopSync: () => void
+
+  beforeEach(async () => {
     apiMocks.me.mockReset()
     apiMocks.login.mockReset()
     apiMocks.accountLogin.mockReset()
@@ -79,18 +76,33 @@ describe('LoginView unavailable session state', () => {
     apiMocks.authOptions.mockReset().mockResolvedValue({ accountLoginEnabled: true, registrationEnabled: true, registrationApprovalRequired: true, totpEnabled: true })
     apiMocks.adminLogin.mockReset()
     apiMocks.logout.mockReset()
-    routerMocks.replace.mockReset().mockResolvedValue(undefined)
-    routerMocks.route.query = { unavailable: '1', redirect: '/config?section=storage' }
     setUnavailable()
+    await router.replace({ name: 'login', query: { unavailable: '1', redirect: '/config?section=storage' } })
+    stopSync = installAuthenticationRouteSync()
   })
 
   afterEach(() => {
+    stopSync()
     document.body.innerHTML = ''
+  })
+
+  it('shows the password change notice and returns to the requested chat on account login', async () => {
+    authState.status = 'anonymous'
+    await router.replace('/login?passwordChanged=1&redirect=/chat')
+    apiMocks.accountLogin.mockResolvedValueOnce({ authenticated: true, role: 'user', name: 'alice' })
+    const wrapper = mountLogin()
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toContain('密码已修改，请使用新密码登录。')
+    await wrapper.get('input[autocomplete="username"]').setValue('alice')
+    await wrapper.get('input[type="password"]').setValue('secret')
+    await wrapper.get('form').trigger('submit')
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/chat'))
+    wrapper.unmount()
   })
 
   it('restores the existing session and safely returns to the requested page', async () => {
     apiMocks.me.mockResolvedValue({ authenticated: true, role: 'admin', name: 'restored-admin' })
-    const wrapper = mount(LoginView, { attachTo: document.body })
+    const wrapper = mountLogin()
     await flushPromises()
     expect(wrapper.find('form').exists()).toBe(false)
     expect(wrapper.find('input').exists()).toBe(false)
@@ -100,14 +112,14 @@ describe('LoginView unavailable session state', () => {
 
     expect(apiMocks.me).toHaveBeenCalledTimes(1)
     expect(authState.status).toBe('authenticated')
-    expect(routerMocks.replace).toHaveBeenCalledWith('/config?section=storage')
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/config?section=storage'))
     wrapper.unmount()
   })
 
   it('prevents duplicate retries, exposes loading state, and keeps focus on retry after a server failure', async () => {
     const request = deferred<{ authenticated: boolean }>()
     apiMocks.me.mockReturnValue(request.promise)
-    const wrapper = mount(LoginView, { attachTo: document.body })
+    const wrapper = mountLogin()
     await flushPromises()
 
     const reconnect = wrapper.get('button')
@@ -123,7 +135,7 @@ describe('LoginView unavailable session state', () => {
     await flushPromises()
 
     expect(authState.status).toBe('unavailable')
-    expect(routerMocks.replace).not.toHaveBeenCalled()
+    expect(router.currentRoute.value.name).toBe('login')
     expect(wrapper.find('[role="alert"]').exists()).toBe(true)
     expect(reconnect.attributes('disabled')).toBeUndefined()
     expect(document.activeElement).toBe(reconnect.element)
@@ -132,7 +144,7 @@ describe('LoginView unavailable session state', () => {
 
   it('switches naturally to the normal login form when the service explicitly returns 401', async () => {
     apiMocks.me.mockRejectedValue(new ApiError('unauthorized', 401))
-    const wrapper = mount(LoginView, { attachTo: document.body })
+    const wrapper = mountLogin()
     await flushPromises()
 
     await wrapper.get('button').trigger('click')
@@ -141,7 +153,7 @@ describe('LoginView unavailable session state', () => {
     expect(authState.status).toBe('anonymous')
     expect(wrapper.find('form').exists()).toBe(true)
     expect(wrapper.find('input').exists()).toBe(true)
-    expect(routerMocks.replace).not.toHaveBeenCalled()
+    expect(router.currentRoute.value.name).toBe('login')
     wrapper.unmount()
   })
 })

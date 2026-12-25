@@ -15,6 +15,7 @@ const apiMocks = vi.hoisted(() => {
     me: vi.fn(),
     login: vi.fn(),
     accountLogin: vi.fn(),
+    changePassword: vi.fn(),
     adminLogin: vi.fn(),
     logout: vi.fn(),
   }
@@ -38,6 +39,7 @@ vi.mock('@/api', () => ({
     me: apiMocks.me,
     login: apiMocks.login,
     accountLogin: apiMocks.accountLogin,
+    changePassword: apiMocks.changePassword,
     adminLogin: apiMocks.adminLogin,
     logout: apiMocks.logout,
   },
@@ -49,8 +51,8 @@ vi.mock('@/authSync', () => ({
 }))
 
 import { ApiError } from '@/api'
-import { accountLogin, adminLogin, authState, clearUser, login, logout, restoreSession } from '@/auth'
-import { authenticationEpoch } from '@/authEpoch'
+import { accountLogin, adminLogin, authState, changeAccountPassword, clearUser, login, logout, restoreSession } from '@/auth'
+import { authenticationEpoch, currentSessionBinding } from '@/authEpoch'
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -66,6 +68,7 @@ function setKnownSession() {
   authState.ready = false
   authState.status = 'authenticated'
   authState.authenticated = true
+  authState.passwordChanged = false
   authState.role = 'admin'
   authState.name = 'known-admin'
   authState.user = {
@@ -90,6 +93,7 @@ describe('restoreSession', () => {
     apiMocks.me.mockReset()
     apiMocks.login.mockReset()
     apiMocks.accountLogin.mockReset()
+    apiMocks.changePassword.mockReset()
     apiMocks.adminLogin.mockReset()
     apiMocks.logout.mockReset()
     authSyncMocks.publish.mockReset()
@@ -316,6 +320,31 @@ describe('restoreSession', () => {
     expect(authSyncMocks.publish).not.toHaveBeenCalled()
   })
 
+  it('clears the binding and broadcasts logout once after a password change', async () => {
+    const epoch = authenticationEpoch()
+    apiMocks.changePassword.mockResolvedValueOnce({ ok: true })
+    await changeAccountPassword({ currentPassword: 'old', newPassword: 'new' })
+    expect(authenticationEpoch()).toBeGreaterThan(epoch)
+    expect(currentSessionBinding()).toBeUndefined()
+    expect(authState).toMatchObject({ status: 'anonymous', role: undefined, user: null, passwordChanged: true })
+    expect(apiMocks.logout).not.toHaveBeenCalled()
+    expect(authSyncMocks.publish.mock.calls).toEqual([['logout']])
+  })
+
+  it('ignores an old password change response after a new login', async () => {
+    const pending = deferred<{ ok: boolean }>()
+    apiMocks.changePassword.mockReturnValueOnce(pending.promise)
+    const changing = changeAccountPassword({ currentPassword: 'old', newPassword: 'new' })
+    apiMocks.adminLogin.mockResolvedValueOnce({ authenticated: true, role: 'admin', name: 'replacement' })
+    await adminLogin('replacement', 'secret')
+    const epoch = authenticationEpoch()
+    pending.resolve({ ok: true })
+    await changing
+    expect(authenticationEpoch()).toBe(epoch)
+    expect(authState).toMatchObject({ status: 'authenticated', role: 'admin', name: 'replacement', passwordChanged: false })
+    expect(authSyncMocks.publish.mock.calls).toEqual([['login']])
+  })
+
   it('rejects stale or unauthenticated account login results without publishing success', async () => {
     const pending = deferred<{ authenticated: boolean; role: string }>()
     apiMocks.accountLogin.mockReturnValueOnce(pending.promise)
@@ -326,7 +355,7 @@ describe('restoreSession', () => {
     expect(authState.authenticated).toBe(false)
 
     apiMocks.accountLogin.mockResolvedValueOnce({ authenticated: false })
-    await expect(accountLogin('alice', 'bad')).rejects.toThrow('后端未确认登录状态')
+    await expect(accountLogin('alice', 'bad')).rejects.toThrow('未能确认登录状态')
     expect(authState.status).toBe('anonymous')
     expect(authSyncMocks.publish).not.toHaveBeenCalled()
   })

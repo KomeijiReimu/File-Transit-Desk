@@ -4,11 +4,15 @@ import { useRoute } from 'vue-router'
 import { authState, isAdmin, logout } from '@/auth'
 import { authenticationEpoch, invalidateSessionSubject } from '@/authEpoch'
 import AppIcon from '@/components/AppIcon.vue'
+import TransferDock from '@/components/TransferDock.vue'
+import ThemeSwitch from '@/design-system/ThemeSwitch.vue'
+import { useThemeSync } from '@/design-system/theme'
 import { useSessionActivity } from '@/useSessionActivity'
 
 const route = useRoute()
+useThemeSync()
 
-const chromeless = computed(() => route.name === 'login' || route.name === 'share')
+const chromeless = computed(() => route.name === 'login' || route.name === 'share' || route.name === 'control')
 const protectedSessionBinding = computed(() => authState.user?.sessionBinding?.trim() || '')
 const protectedSubjectReady = computed(() => (
   authState.status === 'authenticated'
@@ -17,9 +21,35 @@ const protectedSubjectReady = computed(() => (
 ))
 const displayName = computed(() => authState.name || (isAdmin.value ? '管理员' : '访客'))
 const roleLabel = computed(() => (isAdmin.value ? '管理员' : '普通用户'))
+const primaryLinks = [
+  { to: '/files', icon: 'folder', label: '文件' },
+  { to: '/upload', icon: 'transmit', label: '我的传输' },
+  { to: '/chat', icon: 'message-circle', label: '交流' },
+] as const
+const adminLinks = [
+  { to: '/tokens', icon: 'link', label: '分享链接' },
+  { to: '/transfers', icon: 'pulse', label: '全站传输' },
+  { to: '/audit', icon: 'history', label: '访问记录' },
+  { to: '/users', icon: 'users', label: '用户管理' },
+  { to: '/config', icon: 'sliders', label: '设置' },
+] as const
+const inSecondaryNav = computed(() => route.name === 'account' || adminLinks.some(({ to }) => route.path === to))
 const mobileNavOpen = ref(false)
+const mobileNavToggle = ref<HTMLButtonElement | null>(null)
 
-watch(() => route.fullPath, () => { mobileNavOpen.value = false })
+function closeMobileNav() {
+  if (!mobileNavOpen.value) return
+  mobileNavOpen.value = false
+  mobileNavToggle.value?.focus({ preventScroll: true })
+}
+
+function onSidebarBlur(event: FocusEvent) {
+  if (event.relatedTarget instanceof Node && !(event.currentTarget as HTMLElement).contains(event.relatedTarget)) {
+    mobileNavOpen.value = false
+  }
+}
+
+watch([() => route.fullPath, protectedSessionBinding], () => { mobileNavOpen.value = false })
 
 let missingBindingRevalidationRequested = false
 watch(
@@ -51,88 +81,72 @@ async function handleLogout() {
 
 <template>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
-  <RouterView v-if="chromeless" />
+  <template v-if="chromeless">
+    <ThemeSwitch v-if="route.name !== 'control'" class="entry-theme" />
+    <RouterView :key="route.name === 'share' ? String(route.params?.token || '') : undefined" />
+  </template>
+  <main v-else-if="!route.name" id="main-content" class="launch-splash" tabindex="-1">
+    <div class="state-block" role="status"><span class="loader" aria-hidden="true" />正在连接…</div>
+  </main>
   <div v-else class="app-shell">
-    <aside class="sidebar" @keydown.esc="mobileNavOpen = false">
+    <aside class="sidebar" @keydown.esc="closeMobileNav" @focusout="onSidebarBlur">
       <RouterLink class="brand" to="/files" aria-label="回到文件浏览">
         <img class="brand-mark" src="/workbench-mark.svg" width="40" height="40" alt="" aria-hidden="true" />
         <strong>文件传输台</strong>
       </RouterLink>
 
-      <button
-        class="mobile-nav-toggle ghost-btn"
-        type="button"
-        aria-controls="main-navigation"
-        :aria-expanded="mobileNavOpen"
-        :aria-label="mobileNavOpen ? '收起菜单' : '展开菜单'"
-        @click="mobileNavOpen = !mobileNavOpen"
-      >
-        <AppIcon name="menu" :size="20" />
-        <span>{{ mobileNavOpen ? '收起菜单' : '展开菜单' }}</span>
-      </button>
-
-      <nav id="main-navigation" class="nav-list" :class="{ 'is-open': mobileNavOpen }" aria-label="主导航">
-        <RouterLink to="/files">
-          <AppIcon class="nav-ico" name="folder" :size="18" />
-          <span>文件</span>
+      <div v-if="mobileNavOpen" class="nav-scrim" aria-hidden="true" @click="closeMobileNav" />
+      <nav id="main-navigation" class="nav-list primary-nav" aria-label="主导航">
+        <RouterLink v-for="item in primaryLinks" :key="item.to" :to="item.to" @click="mobileNavOpen = false">
+          <AppIcon class="nav-ico" :name="item.icon" />
+          <span>{{ item.label }}</span>
         </RouterLink>
-        <RouterLink to="/upload">
-          <AppIcon class="nav-ico" name="arrow-up" :size="18" />
-          <span>上传</span>
-        </RouterLink>
-        <RouterLink to="/chat">
-          <AppIcon class="nav-ico" name="message-circle" :size="22" />
-          <span>交流</span>
-        </RouterLink>
-        <template v-if="isAdmin">
-          <span class="nav-section-label">管理</span>
-          <RouterLink to="/tokens">
-            <AppIcon class="nav-ico" name="link" :size="18" />
-            <span>分享链接</span>
-          </RouterLink>
-          <RouterLink to="/transfers">
-            <AppIcon class="nav-ico" name="download" :size="18" />
-            <span>正在传输</span>
-          </RouterLink>
-          <RouterLink to="/audit">
-            <AppIcon class="nav-ico" name="file" :size="18" />
-            <span>访问记录</span>
-          </RouterLink>
-          <RouterLink to="/config">
-            <AppIcon class="nav-ico" name="folder-cog" :size="18" />
-            <span>设置</span>
-          </RouterLink>
-          <RouterLink to="/users">
-            <AppIcon class="nav-ico" name="shield-check" :size="18" />
-            <span>用户管理</span>
-          </RouterLink>
-        </template>
-        <RouterLink v-if="authState.user?.authMethod === 'account'" to="/account">
-          <AppIcon class="nav-ico" name="file-cog" :size="18" />
-          <span>账号设置</span>
-        </RouterLink>
+        <button
+          ref="mobileNavToggle" class="mobile-nav-toggle" type="button" aria-controls="more-navigation"
+          :aria-label="mobileNavOpen ? '收起菜单' : '更多选项'" :aria-current="inSecondaryNav ? 'true' : undefined"
+          :aria-expanded="mobileNavOpen" :class="{ 'is-current': inSecondaryNav }"
+          @click="mobileNavOpen = !mobileNavOpen"
+        >
+          <AppIcon :name="mobileNavOpen ? 'close' : 'more'" />
+          <span>{{ mobileNavOpen ? '收起' : '更多' }}</span>
+        </button>
       </nav>
 
-      <div class="sidebar-card">
-        <div class="avatar" :data-role="isAdmin ? 'admin' : 'user'">{{ displayName.slice(0, 1) }}</div>
-        <div class="meta">
-          <strong>{{ displayName }}</strong>
-          <span class="sidebar-role-label">{{ roleLabel }}</span>
+      <div id="more-navigation" class="sidebar-extras" :class="{ 'is-open': mobileNavOpen }">
+        <nav v-if="isAdmin" class="nav-list admin-nav" aria-label="管理">
+          <span class="nav-section-label">管理</span>
+          <RouterLink v-for="item in adminLinks" :key="item.to" :to="item.to" @click="mobileNavOpen = false">
+            <AppIcon class="nav-ico" :name="item.icon" />
+            <span>{{ item.label }}</span>
+          </RouterLink>
+        </nav>
+        <div class="sidebar-profile">
+          <RouterLink v-if="authState.user?.authMethod === 'account'" class="account-link" to="/account" @click="mobileNavOpen = false">
+            <AppIcon name="user" />
+            <span>账号设置</span>
+          </RouterLink>
+          <ThemeSwitch />
+          <div class="sidebar-card">
+            <span class="avatar" aria-hidden="true">{{ Array.from(displayName)[0] }}</span>
+            <div class="meta">
+              <strong :title="displayName">{{ displayName }}</strong>
+              <small>{{ roleLabel }}</small>
+            </div>
+            <button class="full sidebar-logout" type="button" title="退出登录" aria-label="退出登录" :disabled="!protectedSubjectReady" @click="handleLogout">
+              <AppIcon name="logout" :size="18" />
+              <span>退出登录</span>
+            </button>
+          </div>
         </div>
-        <span class="status-dot" title="已登录" />
       </div>
-      <button class="ghost-btn full sidebar-logout" type="button" :disabled="!protectedSubjectReady" @click="handleLogout">退出登录</button>
     </aside>
 
     <main id="main-content" class="content" tabindex="-1" data-route-focus>
-      <div class="workspace-topline">
-        <strong>文件传输台</strong>
-        <div class="workspace-session"><span class="status-dot" aria-hidden="true" /><span :title="displayName">{{ displayName }}</span><small>{{ roleLabel }}</small></div>
-      </div>
       <RouterView
         v-if="protectedSubjectReady"
         :key="protectedSessionBinding"
       />
+      <TransferDock v-if="protectedSubjectReady && route.name !== 'upload'" :key="`dock-${protectedSessionBinding}`" />
     </main>
   </div>
 </template>

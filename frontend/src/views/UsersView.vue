@@ -8,6 +8,7 @@ import StateBlock from '@/components/StateBlock.vue'
 import { formatDate } from '@/utils'
 
 const users = ref<AccountUser[]>([])
+const hostGuestId = ref<number>()
 const total = ref(0)
 const page = ref(1)
 const pageSize = 20
@@ -47,6 +48,7 @@ async function load(nextPage = page.value) {
   try {
     const result = await api.users({ query: appliedFilters.query, status: appliedFilters.status || undefined, page: nextPage, pageSize })
     users.value = result.users
+    hostGuestId.value = result.hostGuestId
     total.value = result.total
     page.value = result.page
   } catch (err) {
@@ -185,7 +187,7 @@ onMounted(() => load())
               <button v-if="user.status === 'pending' || user.status === 'disabled'" class="mini-btn" type="button" :disabled="saving" @click="activateUser(user)">{{ user.status === 'pending' ? '批准' : '启用' }}</button>
               <button v-if="user.status === 'active'" class="mini-btn" type="button" :disabled="saving" @click="pending = { kind: 'disable', user }; actionError = ''">停用</button>
               <button class="mini-btn" type="button" :disabled="saving" @click="resetUser = user; resetPassword = ''; nextTick(() => resetInput?.focus())">重置密码</button>
-              <button class="mini-btn danger" type="button" :disabled="saving" @click="pending = { kind: 'delete', user }; actionError = ''">删除</button>
+              <button v-if="user.id !== hostGuestId" class="mini-btn danger" type="button" :disabled="saving" @click="pending = { kind: 'delete', user }; actionError = ''">删除</button>
             </div></td>
           </tr></tbody>
         </table>

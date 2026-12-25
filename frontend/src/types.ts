@@ -6,6 +6,7 @@ export interface UserInfo {
   // Opaque in-memory subject binding for replay prevention; never persist it.
   sessionBinding?: string
   userId?: number
+  hostGuest?: boolean
   username?: string
   authMethod?: 'account' | 'totp' | 'admin' | 'legacy'
   name?: string
@@ -66,6 +67,7 @@ export interface AccountUsersFilter {
 }
 
 export interface AccountUsersResponse {
+  hostGuestId?: number
   users: AccountUser[]
   total: number
   page: number
@@ -83,6 +85,7 @@ export interface UpdateUserPayload {
 
 // 目录字段兼容新旧后端命名：canUpload/canDownload 与 allowUpload/allowDownload 均可渲染。
 export interface DirectoryInfo {
+  resourceVersion?: string
   id: string
   name: string
   type?: 'directory' | 'file' | string
@@ -232,6 +235,7 @@ export interface ListFilesResponse {
 // TokenInfo 同时覆盖管理端列表、创建响应和公开分享信息页的可选字段。
 export interface TokenInfo {
   id: string | number
+  fileSize?: number
   token?: string
   kind?: 'download' | 'upload'
   type?: 'download' | 'upload'
@@ -303,6 +307,8 @@ export interface DownloadLeaseResponse {
 }
 
 export interface UploadLeaseRequest {
+  resourceVersion?: string
+  operationId?: string
   dirId: string
   path: string
   fileName: string
@@ -310,6 +316,8 @@ export interface UploadLeaseRequest {
 }
 
 export interface UploadLeaseResponse {
+  operationId?: string
+  operationToken?: string
   lease: string
   uploadUrl: string
   rawUploadUrl?: string
@@ -317,11 +325,23 @@ export interface UploadLeaseResponse {
 }
 
 export interface PublicUploadLeaseRequest {
+  operationId?: string
   fileName: string
   fileSize: number
 }
 
 export interface PublicUploadLeaseResponse extends UploadLeaseResponse {}
+
+export interface UploadOperation {
+  state: 'ready' | 'uploading' | 'committing' | 'completed' | 'cancelled' | 'failed' | 'unknown'
+  fileName?: string
+}
+
+export interface UploadResponse {
+  ok: boolean
+  uploaded?: number
+  fileName?: string
+}
 
 export interface TransferRecord {
   id: string

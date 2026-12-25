@@ -243,8 +243,10 @@ async function loadPath(path: string, nextPage = 1, append = false, retryRequest
     truncated.value = result.truncated === true
     totalKnown.value = result.totalKnown === true
     total.value = typeof result.total === 'number' ? result.total : null
-    scannedEntries.value = result.scannedEntries ?? items.value.length + result.items.length
-    items.value = requestAppend ? appendUniqueByPath(items.value, result.items) : result.items
+    // 旧版服务端会将空目录或空页序列化为 null。
+    const incoming = result.items ?? []
+    scannedEntries.value = result.scannedEntries ?? items.value.length + incoming.length
+    items.value = requestAppend ? appendUniqueByPath(items.value, incoming) : incoming
     failedPathRequest.value = null
     if (requestAppend) {
       const addedCount = Math.max(0, items.value.length - previousCount)

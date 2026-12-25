@@ -1,4 +1,5 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { defineComponent, h, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const apiMocks = vi.hoisted(() => {
@@ -52,16 +53,21 @@ vi.mock('@/api', () => ({
 vi.mock('@/authEpoch', () => ({
   currentSessionBinding: bindingMocks.currentSessionBinding,
 }))
+vi.mock('@/auth', async () => {
+  const { reactive } = await import('vue')
+  return { authState: reactive({ user: { sessionBinding: 'binding-a' } }) }
+})
 
 vi.mock('@/useSessionActivity', () => ({
   acquireUploadSessionHold: sessionMocks.acquireUploadSessionHold,
 }))
 
-vi.mock('vue-router', () => ({
-  useRoute: () => ({ query: {} }),
-}))
+const route = vi.hoisted(() => ({ query: {} as Record<string, string> }))
+vi.mock('vue-router', () => ({ useRoute: () => route }))
 
 import { ApiError } from '@/api'
+import { authState } from '@/auth'
+import { stageFiles } from '@/services/transferIntake'
 import UploadView from '@/views/UploadView.vue'
 
 function deferred<T = void>() {
@@ -107,6 +113,8 @@ function authExpiredCalls(dispatch: ReturnType<typeof vi.spyOn>) {
 
 describe('UploadView upload identity lifecycle', () => {
   beforeEach(() => {
+    route.query = {}
+    authState.user!.sessionBinding = 'binding-a'
     bindingMocks.state.value = 'binding-a'
     bindingMocks.currentSessionBinding.mockClear()
     sessionMocks.acquireUploadSessionHold.mockReset().mockImplementation(() => vi.fn())
@@ -130,6 +138,100 @@ describe('UploadView upload identity lifecycle', () => {
       rawUploadUrl: '/api/files/upload-raw-by-lease',
     })
     apiMocks.uploadByLease.mockReset().mockResolvedValue({ ok: true })
+  })
+
+  it('keeps the batch across page changes, pins the staged target and isolates a new subject', async () => {
+    const visible = ref(true)
+    const finish = deferred<{ ok: boolean }>()
+    apiMocks.uploadByLease.mockImplementationOnce(() => finish.promise)
+    route.query = { dir: 'uploads', path: 'first' }
+    stageFiles([new File(['a'], 'a.txt'), new File(['b'], 'b.txt')], 'uploads', 'first')
+    const wrapper = mount(defineComponent(() => () => visible.value ? h(UploadView) : null), {
+      global: { stubs: { RouterLink: true } },
+    })
+    await flushPromises()
+    expect(wrapper.findAll('.upload-queue li')).toHaveLength(2)
+    await wrapper.get('#upload-target-path').setValue('second')
+    await addFiles(wrapper, ['third.txt'])
+    await button(wrapper, '开始上传').trigger('click')
+    await flushPromises()
+    visible.value = false
+    await flushPromises()
+    const leave = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(leave)
+    expect(leave.defaultPrevented).toBe(true)
+    finish.resolve({ ok: true })
+    await flushPromises()
+    expect(apiMocks.createUploadLease.mock.calls.map(([payload]) => payload.path)).toEqual(['first', 'first', 'second'])
+    visible.value = true
+    await flushPromises()
+    expect(wrapper.findAll('[data-status="success"]')).toHaveLength(3)
+    visible.value = false
+    await flushPromises()
+    bindingMocks.state.value = 'binding-b'
+    authState.user!.sessionBinding = 'binding-b'
+    visible.value = true
+    await flushPromises()
+    expect(wrapper.find('.upload-queue').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('rejects a staged drop when the directory ID now refers to a different location', async () => {
+    route.query = { dir: 'uploads', path: 'inbox' }
+    apiMocks.dirs.mockResolvedValue([{ id: 'uploads', name: 'Replacement', canUpload: true, resourceVersion: 'new' }])
+    stageFiles([new File(['data'], 'private.txt')], 'uploads', 'inbox', 'old')
+    const wrapper = await mountView()
+    expect(wrapper.text()).toContain('共享位置已变')
+    expect(wrapper.find('.upload-queue').exists()).toBe(false)
+    expect(apiMocks.createUploadLease).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('pins the version on every item and stops the batch without rebinding rejected files', async () => {
+    route.query = { dir: 'uploads', path: 'inbox' }
+    const target = { id: 'uploads', name: 'Files', canUpload: true, resourceVersion: 'old' }
+    apiMocks.dirs.mockResolvedValue([target])
+    stageFiles([new File(['a'], 'a.txt')], 'uploads', 'inbox', 'old')
+    const wrapper = await mountView()
+    await addFiles(wrapper, ['b.txt', 'c.txt'])
+    target.resourceVersion = 'new'
+    apiMocks.createUploadLease.mockResolvedValueOnce({ lease: 'lease', uploadUrl: '/api/files/upload-by-lease' })
+      .mockRejectedValueOnce(new ApiError('已更换', 409, undefined, 'resource_version_changed'))
+    await button(wrapper, '开始上传').trigger('click')
+    await flushPromises()
+    expect(apiMocks.createUploadLease.mock.calls.map(([payload]) => payload.resourceVersion)).toEqual(['old', 'old'])
+    expect(apiMocks.uploadByLease).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('共享位置已变，请重新选择')
+    expect(wrapper.findAll('[data-status="blocked"]')).toHaveLength(2)
+    expect(wrapper.text()).not.toContain('重试')
+    await button(wrapper, '刷新共享位置').trigger('click')
+    await flushPromises()
+    await addFiles(wrapper, ['fresh.txt'])
+    await button(wrapper, '开始上传').trigger('click')
+    await flushPromises()
+    expect(apiMocks.createUploadLease).toHaveBeenCalledTimes(3)
+    expect(apiMocks.createUploadLease).toHaveBeenLastCalledWith(expect.objectContaining({ fileName: 'fresh.txt', resourceVersion: 'new' }))
+    wrapper.unmount()
+  })
+
+  it('renews an ID only on manual retry after a lost lease response, not after a raw failure', async () => {
+    apiMocks.createUploadLease.mockRejectedValueOnce(new ApiError('断网', 0))
+    apiMocks.uploadByLease.mockRejectedValueOnce(new ApiError('未保存', 0))
+    const wrapper = await mountView()
+    await addFiles(wrapper, ['sample.txt'])
+    await button(wrapper, '开始上传').trigger('click')
+    await flushPromises()
+    expect(apiMocks.createUploadLease).toHaveBeenCalledTimes(1)
+    expect(apiMocks.uploadByLease).not.toHaveBeenCalled()
+    await button(wrapper, '重试').trigger('click')
+    await flushPromises()
+    await button(wrapper, '重试').trigger('click')
+    await flushPromises()
+    const ids = apiMocks.createUploadLease.mock.calls.map(([payload]) => payload.operationId)
+    expect(ids).toHaveLength(3)
+    expect(ids[0]).not.toBe(ids[1])
+    expect(ids[1]).toBe(ids[2])
+    wrapper.unmount()
   })
 
   it('stops after a subject_changed lease failure, leaves later files pending, and does not expire the new session', async () => {

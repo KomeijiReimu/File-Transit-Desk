@@ -18,6 +18,7 @@ const routerApiMocks = vi.hoisted(() => {
     login: vi.fn(),
     adminLogin: vi.fn(),
     authOptions: vi.fn(),
+    changePassword: vi.fn(),
     logout: vi.fn(),
   }
 })
@@ -29,12 +30,13 @@ vi.mock('@/api', () => ({
     login: routerApiMocks.login,
     adminLogin: routerApiMocks.adminLogin,
     authOptions: routerApiMocks.authOptions,
+    changePassword: routerApiMocks.changePassword,
     logout: routerApiMocks.logout,
   },
 }))
 
 import { ApiError } from '@/api'
-import { authState, restoreSession } from '@/auth'
+import { authState, changeAccountPassword, restoreSession } from '@/auth'
 import router, { authNavigationGuard, installAuthenticationRouteSync } from '@/router'
 import { acceptExternalAuthSyncEvent } from '@/authSync'
 import { recentSessionActivity, resetSessionActivity } from '@/sessionActivity'
@@ -53,6 +55,7 @@ function resetColdStart() {
   authState.ready = false
   authState.status = 'unknown'
   authState.authenticated = false
+  authState.passwordChanged = false
   authState.role = undefined
   authState.name = undefined
   authState.user = null
@@ -136,6 +139,25 @@ describe('router authentication guard', () => {
     await authNavigationGuard(target())
 
     expect(Boolean(recentSessionActivity())).toBe(expected)
+  })
+
+  it('keeps control public and labels the upload route as personal transfers', async () => {
+    const control = router.resolve('/control')
+    expect(control.name).toBe('control')
+    expect(control.meta.public).toBe(true)
+    await expect(authNavigationGuard(target({ name: control.name ?? undefined, meta: control.meta, fullPath: control.fullPath }))).resolves.toBe(true)
+    expect(routerApiMocks.me).not.toHaveBeenCalled()
+    expect(router.resolve('/upload').meta.title).toBe('我的传输')
+  })
+
+  it('keeps the password change notice instead of issuing a second generic login redirect', async () => {
+    setAuthenticated('user')
+    await router.replace('/account')
+    const replace = vi.spyOn(router, 'replace')
+    routerApiMocks.changePassword.mockResolvedValueOnce({ ok: true })
+    await changeAccountPassword({ currentPassword: 'old', newPassword: 'new' })
+    await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/login?passwordChanged=1'))
+    expect(replace).toHaveBeenCalledTimes(1)
   })
 
   it('requires a session for account and reserves users for administrators', async () => {

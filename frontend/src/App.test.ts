@@ -3,7 +3,7 @@ import { defineComponent, h, nextTick, onUnmounted } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const appMocks = vi.hoisted(() => ({
-  route: { name: 'files', fullPath: '/files' },
+  route: { name: 'files', fullPath: '/files', params: { token: '' } },
   authState: undefined as any,
   logout: vi.fn(async () => {}),
   authenticationEpoch: vi.fn(() => 7),
@@ -39,6 +39,7 @@ vi.mock('@/auth', async () => {
 })
 
 vi.mock('@/useSessionActivity', () => ({ useSessionActivity: appMocks.useSessionActivity }))
+vi.mock('@/components/TransferDock.vue', () => ({ default: { template: '<div data-transfer-dock />' } }))
 vi.mock('@/authEpoch', () => ({
   authenticationEpoch: appMocks.authenticationEpoch,
   invalidateSessionSubject: appMocks.invalidateSessionSubject,
@@ -94,6 +95,7 @@ describe('application chat navigation', () => {
   beforeEach(() => {
     appMocks.route.name = 'files'
     appMocks.route.fullPath = '/files'
+    appMocks.route.params.token = ''
     setAuthenticated()
     appMocks.logout.mockClear()
     appMocks.authenticationEpoch.mockClear()
@@ -125,13 +127,72 @@ describe('application chat navigation', () => {
     expect(wrapper.get('.mobile-nav-toggle').attributes('aria-expanded')).toBe('false')
   })
 
-  it.each(['share', 'login'])('keeps navigation off the public %s page', (name) => {
+  it('closes the mobile menu on Escape or a tap outside without triggering the page', async () => {
+    const wrapper = mount(App, { global })
+    const toggle = wrapper.get('.mobile-nav-toggle')
+    await toggle.trigger('click')
+    await wrapper.get('.sidebar').trigger('keydown', { key: 'Escape' })
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    await toggle.trigger('click')
+    await wrapper.get('.nav-scrim').trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+  })
+
+  it.each(['share', 'login', 'control'])('keeps navigation off the public %s page', (name) => {
     appMocks.route.name = name
-    appMocks.route.fullPath = name === 'share' ? '/share/token' : '/login'
+    appMocks.route.fullPath = name === 'share' ? '/share/token' : `/${name}`
     clearProtectedSubject()
     const wrapper = mount(App, { global })
     expect(wrapper.findAllComponents(global.stubs.RouterLink)).toHaveLength(0)
     expect(wrapper.find('[data-router-view]').exists()).toBe(true)
+    expect(wrapper.find('[data-transfer-dock]').exists()).toBe(false)
+    expect(wrapper.find('.entry-theme').exists()).toBe(name !== 'control')
+  })
+
+  it('replaces public share state only when the link token changes', async () => {
+    appMocks.route.name = 'share'
+    appMocks.route.params.token = 'first'
+    appMocks.route.fullPath = '/share/first'
+    mount(App, { global })
+    appMocks.route.fullPath = '/share/first?ref=test'
+    await nextTick()
+    expect(appMocks.probeMounts).toHaveLength(1)
+    appMocks.route.params.token = 'second'
+    appMocks.route.fullPath = '/share/second'
+    await nextTick()
+    expect(appMocks.probeUnmounts).toHaveLength(1)
+    expect(appMocks.probeMounts).toHaveLength(2)
+  })
+
+  it('shows the personal transfer dock outside its own page and only for a bound session', async () => {
+    const wrapper = mount(App, { global })
+    expect(wrapper.find('[data-transfer-dock]').exists()).toBe(true)
+    appMocks.route.name = 'upload'
+    await nextTick()
+    expect(wrapper.find('[data-transfer-dock]').exists()).toBe(false)
+    appMocks.route.name = 'transfers'
+    setAuthenticated('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'admin')
+    await nextTick()
+    expect(wrapper.find('[data-transfer-dock]').exists()).toBe(true)
+    clearProtectedSubject()
+    await nextTick()
+    expect(wrapper.find('[data-transfer-dock]').exists()).toBe(false)
+  })
+
+  it('shares persisted appearance across the shell and public views', async () => {
+    const wrapper = mount(App, { global })
+    await wrapper.get('.theme-switch [aria-label="深色"]').trigger('click')
+    expect(document.documentElement.dataset.theme).toBe('dark')
+    expect(localStorage.getItem('ftd-theme')).toBe('dark')
+    appMocks.route.name = 'login'
+    await nextTick()
+    expect(wrapper.get('.entry-theme [aria-label="深色"]').attributes('aria-pressed')).toBe('true')
+    await wrapper.get('.entry-theme [aria-label="浅色"]').trigger('click')
+    expect(document.documentElement.dataset.theme).toBe('light')
+    await wrapper.get('.entry-theme [aria-label="自动"]').trigger('click')
+    expect(localStorage.getItem('ftd-theme')).toBe('auto')
+    expect(document.documentElement.dataset.theme).toBe('light')
+    localStorage.removeItem('ftd-theme')
   })
 
   it('lets the centralized auth-route synchronizer own logout navigation', async () => {

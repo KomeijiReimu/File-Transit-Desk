@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { ApiError, api } from '@/api'
 import { accountLogin, adminLogin, authState, login, restoreSession } from '@/auth'
 import AppIcon from '@/components/AppIcon.vue'
 
-const router = useRouter()
 const route = useRoute()
 type LoginMode = 'account' | 'totp' | 'admin'
 const mode = ref<LoginMode>('account')
@@ -57,11 +56,6 @@ async function loadOptions() {
   }
 }
 
-function safeRedirect(value: unknown) {
-  const target = typeof value === 'string' ? value : '/files'
-  return target.startsWith('/') && !target.startsWith('//') ? target : '/files'
-}
-
 function setMode(nextMode: LoginMode, focusTab = false) {
   mode.value = nextMode
   registering.value = false
@@ -95,7 +89,6 @@ async function reconnect() {
     const result = await restoreSession()
     if (result.status === 'authenticated') {
       reconnectAnnouncement.value = '连接已恢复。'
-      await router.replace(safeRedirect(route.query.redirect))
     } else if (result.status === 'anonymous') {
       reconnectAnnouncement.value = '连接已恢复，请登录。'
       if (!options.value) await loadOptions()
@@ -152,7 +145,6 @@ async function submit() {
       if (mode.value === 'totp') await login(code.value)
       else if (mode.value === 'admin') await adminLogin(username.value.trim(), password.value)
       else await accountLogin(username.value.trim(), password.value)
-      await router.replace(safeRedirect(route.query.redirect))
     }
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : registering.value ? '注册失败，请重试。' : '登录失败，请重试。'

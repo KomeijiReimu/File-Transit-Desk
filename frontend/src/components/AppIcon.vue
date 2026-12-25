@@ -18,6 +18,18 @@ export type AppIconName =
   | 'chevron-down'
   | 'refresh'
   | 'menu'
+  | 'sun'
+  | 'moon'
+  | 'monitor'
+  | 'transmit'
+  | 'pulse'
+  | 'history'
+  | 'users'
+  | 'sliders'
+  | 'user'
+  | 'logout'
+  | 'more'
+  | 'close'
 
 withDefaults(defineProps<{
   name: AppIconName
@@ -124,6 +136,47 @@ withDefaults(defineProps<{
     </template>
     <template v-else-if="name === 'menu'">
       <path d="M4 5h16M4 12h16M4 19h16" />
+    </template>
+    <template v-else-if="name === 'sun'">
+      <circle cx="12" cy="12" r="4.4" />
+      <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5" />
+    </template>
+    <template v-else-if="name === 'moon'">
+      <path d="M20.8 14A9 9 0 0 1 10 3.2 8.5 8.5 0 1 0 20.8 14Z" />
+    </template>
+    <template v-else-if="name === 'monitor'">
+      <rect x="2.5" y="3.5" width="19" height="13.5" rx="2.6" />
+      <path d="M8 20.5h8M12 17v3.5" />
+    </template>
+    <template v-else-if="name === 'transmit'">
+      <path d="M7.5 4v16m-4-4 4 4 4-4M16.5 20V4m-4 4 4-4 4 4" />
+    </template>
+    <template v-else-if="name === 'pulse'">
+      <path d="M2 12h4l3.8-9 4.4 18 3.7-9H22" />
+    </template>
+    <template v-else-if="name === 'history'">
+      <path d="M3 4.5v5h5M3.4 9.3a9 9 0 1 1 .3 6.3M12 7.3v5l3.3 2" />
+    </template>
+    <template v-else-if="name === 'users'">
+      <circle cx="9" cy="8" r="4" />
+      <path d="M2.5 20v-1a4.5 4.5 0 0 1 4.5-4.5h4a4.5 4.5 0 0 1 4.5 4.5v1M16 4.4a3.8 3.8 0 0 1 0 7.2M18 14.5a4.5 4.5 0 0 1 3.5 4.4V20" />
+    </template>
+    <template v-else-if="name === 'sliders'">
+      <path d="M3 7h2.5m5 0H21M3 17h10.5m5 0H21" />
+      <circle cx="8" cy="7" r="2.5" /><circle cx="16" cy="17" r="2.5" />
+    </template>
+    <template v-else-if="name === 'user'">
+      <circle cx="12" cy="7.5" r="4.3" />
+      <path d="M4.5 21a7.5 6.5 0 0 1 15 0" />
+    </template>
+    <template v-else-if="name === 'logout'">
+      <path d="M10 4H6a2.5 2.5 0 0 0-2.5 2.5v11A2.5 2.5 0 0 0 6 20h4M10 12h11m-4-4 4 4-4 4" />
+    </template>
+    <template v-else-if="name === 'more'">
+      <path stroke-width="3" d="M5 12h.01M12 12h.01M19 12h.01" />
+    </template>
+    <template v-else-if="name === 'close'">
+      <path d="m6 6 12 12M6 18 18 6" />
     </template>
     <template v-else>
       <circle cx="12" cy="12" r="8" />

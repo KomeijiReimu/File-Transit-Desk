@@ -169,7 +169,7 @@ onUnmounted(() => {
 <template>
   <section ref="pageRef" class="page-stack transfers-page">
     <header class="page-header split">
-      <h1>正在传输</h1>
+      <h1>全站传输</h1>
       <button class="ghost-btn" type="button" :disabled="loading" @click="load()">刷新</button>
     </header>
 

@@ -1,24 +1,27 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { ApiError, api } from '@/api'
 import AppIcon from '@/components/AppIcon.vue'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import { createUploadItem, reconcileConservativeUploadedBytes, useUploadQueue } from '@/composables/useUploadQueue'
 import type { TokenInfo } from '@/types'
-import { acquireUploadSessionHold } from '@/useSessionActivity'
 import { buildTransferUrl, formatBytes, formatDate, formatDuration, formatSpeed } from '@/utils'
 
 const route = useRoute()
-const tokenParam = computed(() => String(route.params.token || ''))
+// App 按 token 重建分享页。旧组件的异步回调只认创建时的链接。
+const token = String(route.params.token || '')
+let disposed = false
+const isCurrent = () => !disposed && route.params.token === token
 
 const info = ref<TokenInfo | null>(null)
 const confirmedTokenType = ref<TokenInfo['type']>()
 const loading = ref(true)
 const error = ref('')
 const downloading = ref(false)
-const batchNotice = ref('')
+const downloadStarted = ref(false)
 
 const tokenType = computed(() => info.value?.type || info.value?.kind || confirmedTokenType.value)
 const isUpload = computed(() => tokenType.value === 'upload')
@@ -44,15 +47,30 @@ const reasonLabel = computed(() => {
   if (reason === 'expired') return '该分享链接已超过有效期。'
   if (reason === 'exhausted') return '该分享链接已达到使用次数上限。'
   if (reason === 'upload_quota_exhausted') return '该上传链接已达到累计上传容量上限。'
-  if (reason === 'resource_unavailable') return '该分享对应的资源已被移除。'
+  if (reason === 'resource_unavailable' || reason === 'resource_binding_invalid') return '分享内容已不可用，请联系分享者。'
   if (reason === 'permission_disabled') return '该分享对应的权限已关闭。'
   return '该分享链接当前不可用。'
 })
 
+const downloadSize = computed(() => {
+  const size = info.value?.fileSize
+  return isDownload.value && typeof size === 'number' && Number.isFinite(size) && size >= 0 ? formatBytes(size) : ''
+})
+
+// 只展示公开名称和相对位置，不用内部目录 ID 或主机路径补全缺失字段。
+function publicLocation(value?: string) {
+  const text = value?.trim() || ''
+  return /^(?:[\\/]|[a-z]:)|(?:^|[\\/])\.\.(?:[\\/]|$)/i.test(text) ? '' : text
+}
+const locationName = computed(() => publicLocation(info.value?.dirName))
+const locationPath = computed(() => publicLocation(info.value?.path))
+
 const headline = computed(() => {
   if (!info.value) return '正在准备分享…'
-  if (!validFlag.value) return '分享已失效'
-  return isUpload.value ? '发送文件' : (info.value.path?.split('/').filter(Boolean).pop() || info.value.dirName || '下载文件')
+  if (isUpload.value && finishedCount.value) return finishedCount.value === queue.value.length ? '上传完成' : `已上传 ${finishedCount.value} 个文件`
+  if (isUpload.value && unknownCount.value) return '上传结果待确认'
+  if (!validFlag.value && !downloadStarted.value) return '分享已失效'
+  return isUpload.value ? '发送文件' : (locationPath.value.split(/[\\/]/).filter(Boolean).pop() || locationName.value || '下载文件')
 })
 
 const usesLabel = computed(() => {
@@ -80,7 +98,9 @@ async function loadInfo() {
   loading.value = true
   error.value = ''
   try {
-    info.value = await api.publicTokenInfo(tokenParam.value)
+    const response = await api.publicTokenInfo(token)
+    if (!isCurrent()) return
+    info.value = response
     confirmedTokenType.value = info.value.type || info.value.kind || confirmedTokenType.value
     uploadedBytesSinceInfo.value = 0
   } catch (err) {
@@ -94,12 +114,18 @@ async function loadInfo() {
 async function startPublicDownload() {
   if (!validFlag.value || downloading.value) return
   downloading.value = true
+  downloadStarted.value = false
   error.value = ''
   try {
-    const lease = await api.createPublicDownloadLease(tokenParam.value)
+    const lease = await api.createPublicDownloadLease(token)
+    if (!isCurrent()) return
     // 公开下载先兑换票据：只消耗一次使用次数，后续 Range 续传不会重复扣次。
     window.location.assign(buildTransferUrl(lease.url))
-    try { info.value = await api.publicTokenInfo(tokenParam.value) } catch { /* ignore */ }
+    downloadStarted.value = true
+    try {
+      const response = await api.publicTokenInfo(token)
+      if (isCurrent()) info.value = response
+    } catch { /* 发起下载后刷新失败不改变操作结果。 */ }
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : '下载链接创建失败，请稍后重试。'
   } finally {
@@ -122,40 +148,45 @@ const {
   totalBytes,
   finishedBytes,
   finishedCount,
+  summary,
+  unknownCount,
   overallProgress,
   currentSpeed,
   add: addUploadItem,
   remove: removeItem,
   uploadAll: runUploadAll,
   retry: retryItem,
+  recheck,
   cancel: cancelUpload,
   cancelCurrent: cancelCurrentUpload,
   dispose: disposeUploadQueue,
 } = useUploadQueue({
-  acquireHold: acquireUploadSessionHold,
+  acquireHold: () => () => {},
+  getBatchIdentity: () => isCurrent() ? token : undefined,
+  checkOperation: key => api.checkUploadOperation(key),
   errorMessage: uploadErrorMessage,
   uploadFile: async (item, options) => {
-    await api.publicUpload(tokenParam.value, item.file, options)
+    const result = await api.publicUpload(token, item.file, { ...options, canStartTransfer: isCurrent })
+    item.savedName = result.fileName
   },
   onItemSuccess: async (item) => {
     const previousServerBytes = info.value?.uploadedBytes || 0
     uploadedBytesSinceInfo.value += item.file.size
-    const refreshed = await api.publicTokenInfo(tokenParam.value)
+    const previous = info.value
+    const uses = (previous?.uses ?? previous?.used ?? 0) + 1
+    if (previous?.maxUses && uses >= previous.maxUses) {
+      info.value = { ...previous, uses, valid: false, reason: 'exhausted' }
+    } else if (previous) previous.uses = uses
+    const refreshed = await api.publicTokenInfo(token)
+    if (!isCurrent()) return
     uploadedBytesSinceInfo.value = reconcileConservativeUploadedBytes(
       previousServerBytes,
       uploadedBytesSinceInfo.value,
       refreshed.uploadedBytes || 0,
     )
-    info.value = refreshed
+    if (validFlag.value || refreshed.valid === false) info.value = refreshed
   },
   shouldStopBatch: (_item, queue) => !validFlag.value && queue.some((item) => item.status === 'queued' || item.status === 'error'),
-  onBatchFinished: ({ stopped, succeeded, failed, pending }) => {
-    if (!stopped && succeeded > 0 && failed === 0 && pending === 0) {
-      batchNotice.value = `上传完成，共 ${succeeded} 个文件。`
-    } else if (succeeded > 0 && pending > 0) {
-      batchNotice.value = `已上传 ${succeeded} 个文件，另有 ${pending} 个文件未完成。`
-    }
-  },
 })
 
 function pickFiles() {
@@ -192,7 +223,7 @@ function addFiles(files: FileList | File[]) {
   const maxBytes = info.value?.uploadMaxBytes || 0
   const usedBytes = (info.value?.uploadedBytes || 0) + uploadedBytesSinceInfo.value
   if (maxBytes > 0) {
-    let projected = usedBytes + queue.value.reduce((sum, item) => sum + (item.status === 'queued' || item.status === 'error' ? item.file.size : 0), 0)
+    let projected = usedBytes + queue.value.reduce((sum, item) => sum + (item.status === 'success' ? 0 : item.file.size), 0)
     for (const file of list) {
       projected += file.size
       if (projected > maxBytes) {
@@ -202,7 +233,6 @@ function addFiles(files: FileList | File[]) {
     }
   }
   error.value = ''
-  batchNotice.value = ''
   for (const file of list) {
     // 使用本地唯一 ID 跟踪状态，避免同名文件在队列中互相覆盖。
     addUploadItem(createUploadItem(nextId(), file))
@@ -242,15 +272,40 @@ function onDragOver(event: DragEvent) {
   dragOver.value = true
 }
 
+function needsConfirmation() {
+  return uploadBusy.value || hasPendingUploads.value || unknownCount.value > 0
+}
+
+const leaveDialogOpen = ref(false)
+let resolveLeave: ((leave: boolean) => void) | undefined
+
+function finishLeave(leave: boolean) {
+  leaveDialogOpen.value = false
+  resolveLeave?.(leave)
+  resolveLeave = undefined
+}
+
+function confirmLeave() {
+  finishLeave(false)
+  if (!needsConfirmation()) return true
+  return new Promise<boolean>(resolve => {
+    resolveLeave = resolve
+    leaveDialogOpen.value = true
+  })
+}
+
+onBeforeRouteLeave(confirmLeave)
+onBeforeRouteUpdate(to => to.params.token === token || confirmLeave())
+
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (!uploading.value) return
+  if (!needsConfirmation()) return
   event.preventDefault()
   event.returnValue = '文件正在上传，关闭页面会中断上传。'
 }
 
 async function uploadAll() {
   if (!validFlag.value || uploadBusy.value) return
-  batchNotice.value = ''
+  error.value = ''
   await runUploadAll()
 }
 
@@ -259,6 +314,8 @@ onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
 })
 onUnmounted(() => {
+  disposed = true
+  finishLeave(false)
   window.removeEventListener('beforeunload', beforeUnload)
   disposeUploadQueue()
 })
@@ -278,19 +335,20 @@ onUnmounted(() => {
 
       <article v-if="info" class="share-card" :data-kind="tokenType">
         <div class="share-file-heading">
-          <span class="share-file-icon" :class="{ unavailable: !validFlag }"><AppIcon :name="!validFlag ? 'alert-triangle' : isUpload ? 'inbox' : 'file'" :size="28" /></span>
+          <span class="share-file-icon" :class="{ unavailable: !validFlag && !finishedCount && !downloadStarted }"><AppIcon :name="!validFlag && !finishedCount && !downloadStarted ? 'alert-triangle' : isUpload ? 'inbox' : 'file'" :size="28" /></span>
           <h1>{{ headline }}</h1>
         </div>
 
         <!-- Download mode -->
         <template v-if="isDownload">
+          <div v-if="downloadStarted" class="alert info" role="status">已发起下载，请在浏览器中查看进度。</div>
           <div v-if="validFlag" class="share-actions">
             <button class="primary-btn big" type="button" :disabled="downloading" @click="startPublicDownload">
               <AppIcon name="download" :size="20" />
-              {{ downloading ? '准备下载…' : '下载文件' }}
+              {{ downloading && !downloadStarted ? '准备下载…' : '下载文件' }}
             </button>
           </div>
-          <div v-else class="alert error" role="alert">{{ reasonLabel }}</div>
+          <div v-else-if="!downloadStarted" class="alert error" role="alert">{{ reasonLabel }}</div>
         </template>
 
         <!-- Upload mode -->
@@ -318,14 +376,12 @@ onUnmounted(() => {
             </div>
 
           </template>
-          <div v-else class="alert error" role="alert">{{ reasonLabel }}</div>
-
-            <div v-if="batchNotice" class="alert" :class="queue.every((item) => item.status === 'success') ? 'success' : 'info'" role="status" aria-live="polite">{{ batchNotice }}</div>
+          <div v-else-if="!finishedCount || finishedCount < queue.length" class="alert" :class="finishedCount || unknownCount ? 'info' : 'error'" role="status">{{ reasonLabel }}</div>
 
             <div v-if="queue.length" class="share-actions share-upload-actions">
               <div class="upload-summary share-upload-summary">
                 <div>
-                  <strong>{{ uploading ? `上传中 ${overallProgress}%` : finishedCount ? `已完成 ${finishedCount} / ${queue.length}` : `${queue.length} 个文件` }}</strong>
+                  <strong role="status">{{ summary }}</strong>
                   <small>{{ formatBytes(finishedBytes) }} / {{ formatBytes(totalBytes) }}<template v-if="uploading"> · {{ formatSpeed(currentSpeed) }}</template></small>
                 </div>
                 <div class="upload-progress wide" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
@@ -337,7 +393,7 @@ onUnmounted(() => {
             <ul v-if="queue.length" class="upload-queue">
               <li v-for="item in queue" :key="item.id" :data-status="item.status">
                 <div class="q-file">
-                  <strong>{{ item.file.name }}</strong>
+                  <strong>{{ item.savedName || item.file.name }}</strong>
                   <small>{{ formatBytes(item.file.size) }} · <span class="q-status">{{
                     item.status === 'queued' ? '待上传'
                     : item.status === 'uploading' ? item.progress >= 100 ? '处理中…' : `上传中 ${item.progress}%`
@@ -353,6 +409,7 @@ onUnmounted(() => {
                 </div>
                 <div class="q-actions">
                   <button v-if="validFlag && item.status === 'error'" class="mini-btn" type="button" :disabled="uploadBusy" @click="retryItem(item)">重试</button>
+                  <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
                   <button v-if="item.status === 'uploading'" class="mini-btn danger" type="button" @click="cancelUpload(item)">取消上传</button>
                   <button v-if="item.status !== 'uploading'" class="mini-btn danger" type="button" :disabled="uploadBusy" @click="removeItem(item.id)">移除</button>
                 </div>
@@ -364,17 +421,31 @@ onUnmounted(() => {
         <template v-else>
           <EmptyState title="未知链接类型" description="无法判断该分享的用途，请确认链接是否完整。" />
         </template>
-        <footer v-if="info.expiresAt || usesLabel || info.dirName || info.dir || info.dirId || info.path" class="share-footer">
-          <dl v-if="info.expiresAt || usesLabel" class="share-meta">
+        <footer v-if="info.expiresAt || usesLabel || downloadSize || locationName || locationPath" class="share-footer">
+          <dl v-if="info.expiresAt || usesLabel || downloadSize" class="share-meta">
+            <div v-if="downloadSize"><dt>文件大小</dt><dd>{{ downloadSize }}</dd></div>
             <div v-if="info.expiresAt"><dt>有效期至</dt><dd>{{ formatDate(info.expiresAt) }}</dd></div>
             <div v-if="usesLabel"><dt>使用情况</dt><dd>{{ usesLabel }}</dd></div>
           </dl>
-          <details v-if="info.dirName || info.dir || info.dirId || info.path" class="share-location">
+          <details v-if="locationName || locationPath" class="share-location">
             <summary>{{ isUpload ? '查看保存位置' : '查看文件位置' }}</summary>
-            <dl class="share-meta"><div><dt>共享位置</dt><dd>{{ info.dirName || info.dir || info.dirId || '—' }}</dd></div><div><dt>路径</dt><dd><code>{{ info.path || '/' }}</code></dd></div></dl>
+            <dl class="share-meta">
+              <div v-if="locationName"><dt>共享位置</dt><dd>{{ locationName }}</dd></div>
+              <div v-if="locationPath"><dt>路径</dt><dd><code>{{ locationPath }}</code></dd></div>
+            </dl>
           </details>
         </footer>
       </article>
+      <ConfirmDialog
+        :open="leaveDialogOpen"
+        title="离开上传页面？"
+        message="还有未完成的上传。离开后会清空队列，已发出的文件仍可能保存。"
+        confirm-label="离开页面"
+        cancel-label="留在此页"
+        danger
+        @cancel="finishLeave(false)"
+        @confirm="finishLeave(true)"
+      />
     </div>
   </main>
 </template>

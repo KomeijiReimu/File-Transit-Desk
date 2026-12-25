@@ -1,0 +1,113 @@
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import ShareView from './ShareView.vue'
+
+const api = vi.hoisted(() => ({ publicTokenInfo: vi.fn(), publicUpload: vi.fn(), checkUploadOperation: vi.fn(), createPublicDownloadLease: vi.fn() }))
+vi.mock('@/api', () => ({ api, ApiError: Error }))
+
+async function mountShare() {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/share/:token', component: ShareView }],
+  })
+  await router.push('/share/first')
+  const wrapper = mount(defineComponent(() => () => h(RouterView, { key: String(router.currentRoute.value.params.token) })), {
+    global: { plugins: [router] },
+  })
+  await flushPromises()
+  return { wrapper, router }
+}
+
+async function selectFiles(wrapper: VueWrapper, ...names: string[]) {
+  const input = wrapper.get('input[type=file]')
+  Object.defineProperty(input.element, 'files', { value: names.map(name => new File(['x'], name)) })
+  await input.trigger('change')
+}
+
+describe('ShareView upload lifecycle', () => {
+  beforeEach(() => {
+    api.publicTokenInfo.mockReset().mockImplementation(async () => ({ type: 'upload', valid: true }))
+    api.publicUpload.mockReset().mockResolvedValue({ ok: true })
+    api.checkUploadOperation.mockReset()
+  })
+
+  it('does not replace a one-use success with an expired-link error', async () => {
+    api.publicTokenInfo.mockResolvedValueOnce({ type: 'upload', valid: true, maxUses: 1, uses: 0 })
+      .mockResolvedValueOnce({ valid: false, reason: 'exhausted' })
+    const { wrapper } = await mountShare()
+    await selectFiles(wrapper, 'first.txt')
+    await wrapper.get('.primary-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('h1').text()).toBe('上传完成')
+    expect(wrapper.find('.alert.error').exists()).toBe(false)
+    expect(wrapper.find('input[type=file]').exists()).toBe(false)
+    expect(wrapper.get('.upload-queue li').attributes('data-status')).toBe('success')
+    wrapper.unmount()
+  })
+
+  it('guards token changes, never moves queued files to a different share, and ignores late responses', async () => {
+    const { wrapper, router } = await mountShare()
+    let resolve!: (value: { ok: boolean }) => void
+    api.publicUpload.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    await selectFiles(wrapper, 'private.txt', 'pending.txt')
+    await wrapper.get('.primary-btn').trigger('click')
+    const leaving = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(leaving)
+    expect(leaving.defaultPrevented).toBe(true)
+    const stay = router.push('/share/second')
+    await flushPromises()
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('离开上传页面？')
+    document.querySelector<HTMLButtonElement>('.confirm-actions .ghost-btn')!.click()
+    await stay
+    expect(router.currentRoute.value.params.token).toBe('first')
+    const leave = router.push('/share/second')
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('.confirm-actions .primary-btn')!.click()
+    await leave
+    await flushPromises()
+    expect(router.currentRoute.value.params.token).toBe('second')
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    resolve({ ok: true })
+    await flushPromises()
+    expect(api.publicUpload).toHaveBeenCalledTimes(1)
+    expect(api.publicUpload.mock.calls[0][0]).toBe('first')
+    expect(api.publicTokenInfo.mock.calls.map(([token]) => token)).toEqual(['first', 'second'])
+    expect(wrapper.text()).not.toContain('private.txt')
+    expect(wrapper.find('.upload-queue').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('ShareView downloads', () => {
+  it.each([[0, '0 B'], [2048, '2.0 KB']] as const)('shows the public size %i without leaking internal location fields', async (fileSize, label) => {
+    api.publicTokenInfo.mockResolvedValueOnce({ type: 'download', valid: true, fileSize, dirName: '公共资料', path: '  ', dir: '/internal', dirId: 'secret-id' })
+    const { wrapper } = await mountShare()
+    expect(wrapper.text()).toContain(label)
+    expect(wrapper.get('.share-location').text()).toContain('公共资料')
+    expect(wrapper.get('.share-location').text()).not.toContain('路径')
+    expect(wrapper.text()).not.toMatch(/internal|secret-id/)
+    wrapper.unmount()
+  })
+
+  it('announces download initiation before refreshing the link and hides empty location details', async () => {
+    const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+    api.createPublicDownloadLease.mockResolvedValueOnce({ url: '/download' })
+    let refresh!: (value: { valid: boolean }) => void
+    api.publicTokenInfo.mockResolvedValueOnce({ type: 'download', valid: true, dirName: ' ', path: '/private/path' })
+      .mockImplementationOnce(() => new Promise(resolve => { refresh = resolve }))
+    const { wrapper } = await mountShare()
+    expect(wrapper.find('.share-location').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('private')
+    await wrapper.get('.primary-btn').trigger('click')
+    await flushPromises()
+    expect(assign).toHaveBeenCalledOnce()
+    expect(wrapper.text()).toContain('已发起下载，请在浏览器中查看进度')
+    refresh({ valid: false })
+    await flushPromises()
+    expect(wrapper.text()).not.toMatch(/分享已失效|下载完成/)
+    expect(wrapper.text()).toContain('已发起下载，请在浏览器中查看进度')
+    wrapper.unmount()
+  })
+})

@@ -112,7 +112,7 @@ function tokenStatusLabel(token: TokenInfo) {
     if (token.reason === 'expired') return '已过期'
     if (token.reason === 'exhausted') return '已用尽'
     if (token.reason === 'upload_quota_exhausted') return '容量已满'
-    if (token.reason === 'resource_unavailable') return '资源已移除'
+    if (token.reason === 'resource_unavailable' || token.reason === 'resource_binding_invalid') return '内容不可用'
     if (token.reason === 'permission_disabled') return '权限已关闭'
     return '不可用'
   }
@@ -124,7 +124,8 @@ function canCopyRow(token: TokenInfo) {
 }
 
 function canRevoke(token: TokenInfo) {
-  return token.revoked !== true && token.valid !== false
+  // A consumed share can still have active download links or an upload in progress.
+  return token.revoked !== true && token.reason !== 'revoked'
 }
 
 function deleteLabel(token: TokenInfo) {
@@ -165,7 +166,7 @@ async function load() {
     lastSuccessfulAt.value = new Date()
     dataStale.value = false
   } catch (err) {
-    loadError.value = err instanceof ApiError ? err.message : '令牌数据加载失败。'
+    loadError.value = err instanceof ApiError ? err.message : '无法加载分享链接。'
     dataStale.value = lastSuccessfulAt.value !== null
   } finally {
     loading.value = false
@@ -201,7 +202,7 @@ async function createToken() {
     createdPath.value = sharePathFor(token)
     await load()
   } catch (err) {
-    error.value = err instanceof ApiError ? err.message : '创建令牌失败。'
+    error.value = err instanceof ApiError ? err.message : '分享链接创建失败。'
   } finally {
     saving.value = false
   }
@@ -257,7 +258,7 @@ async function confirmRevoke() {
     pendingRevoke.value = null
     await load()
   } catch (err) {
-    revokeError.value = err instanceof ApiError ? err.message : '撤销令牌失败。'
+    revokeError.value = err instanceof ApiError ? err.message : '分享链接撤销失败。'
   } finally {
     revoking.value = false
   }
@@ -280,7 +281,7 @@ async function confirmRemove() {
     tokens.value = tokens.value.filter((item) => item.id !== token.id)
     pendingDelete.value = null
   } catch (err) {
-    deleteError.value = err instanceof ApiError ? err.message : '删除令牌失败。'
+    deleteError.value = err instanceof ApiError ? err.message : '分享记录删除失败。'
   } finally {
     deleting.value = false
   }
@@ -399,8 +400,8 @@ onMounted(load)
                 <button v-if="canCopyRow(token)" class="mini-btn" type="button" @click="copyRow(token)">
                   {{ rowCopyId === token.id ? '已复制' : '复制链接' }}
                 </button>
-                <button class="mini-btn" :disabled="!canRevoke(token)" :title="canRevoke(token) ? '立即让链接失效' : '该令牌已经不可用，无需再次撤销'" @click="requestRevoke(token)">撤销</button>
-                <button class="mini-btn danger" :title="canRevoke(token) ? '删除记录并让仍可用的令牌失效' : '删除历史记录'" @click="requestRemove(token)">{{ deleteLabel(token) }}</button>
+                <button class="mini-btn" :disabled="!canRevoke(token)" :title="canRevoke(token) ? '让分享链接和已生成的下载链接失效' : '分享已撤销'" @click="requestRevoke(token)">撤销</button>
+                <button class="mini-btn danger" :title="canRevoke(token) ? '删除记录并让链接失效' : '删除历史记录'" @click="requestRemove(token)">{{ deleteLabel(token) }}</button>
               </div>
             </td>
           </tr>

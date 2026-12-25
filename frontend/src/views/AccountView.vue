@@ -1,10 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { ApiError, api } from '@/api'
-import { authState, clearUser } from '@/auth'
+import { ApiError } from '@/api'
+import { authState, changeAccountPassword } from '@/auth'
 
-const router = useRouter()
 const currentPassword = ref('')
 const newPassword = ref('')
 const confirmation = ref('')
@@ -22,12 +20,10 @@ async function changePassword() {
   }
   saving.value = true
   try {
-    await api.changePassword({ currentPassword: currentPassword.value, newPassword: newPassword.value })
+    await changeAccountPassword({ currentPassword: currentPassword.value, newPassword: newPassword.value })
     currentPassword.value = ''
     newPassword.value = ''
     confirmation.value = ''
-    clearUser()
-    await router.replace({ name: 'login', query: { passwordChanged: '1' } })
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : '密码修改失败，请重试。'
   } finally {
@@ -41,7 +37,8 @@ async function changePassword() {
     <header class="page-header"><h1>账号设置</h1></header>
     <div class="account-sheet">
     <aside class="account-identity"><span class="avatar">{{ (authState.user?.name || authState.user?.username || '我').slice(0, 1) }}</span><div><h2>{{ authState.user?.name || authState.user?.username }}</h2><p v-if="authState.user?.name && authState.user.name !== authState.user.username">{{ authState.user?.username }}</p></div></aside>
-    <form v-if="authState.user?.authMethod === 'account'" class="form-grid" @submit.prevent="changePassword">
+    <div v-if="authState.user?.hostGuest" class="alert info">访客密码由管理员设置。</div>
+    <form v-else-if="authState.user?.authMethod === 'account'" class="form-grid" @submit.prevent="changePassword">
       <h2>修改密码</h2>
       <label>当前密码<input v-model="currentPassword" type="password" autocomplete="current-password" required :disabled="saving" /></label>
       <label>新密码<input v-model="newPassword" type="password" autocomplete="new-password" required :disabled="saving" /></label>

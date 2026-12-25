@@ -11,7 +11,7 @@ import {
 } from '@/authEpoch'
 import { invalidateSessionRecovery } from '@/authRecovery'
 import { publishAuthSync, subscribeAuthSync } from '@/authSync'
-import type { UserInfo, UserRole } from '@/types'
+import type { ChangePasswordPayload, UserInfo, UserRole } from '@/types'
 
 export { authenticationEpoch, expireSessionOnce } from '@/authEpoch'
 
@@ -44,6 +44,7 @@ export const authState = reactive({
   ready: false,
   status: 'unknown' as AuthenticationStatus,
   authenticated: false,
+  passwordChanged: false,
   role: undefined as UserRole | undefined,
   // 本地缓存只在 /me 尚未返回时提供名称提示，不参与任何权限判断。
   name: readNameHint(),
@@ -63,6 +64,7 @@ function applyUser(user: UserInfo, fallbackName?: string) {
   advanceAuthenticationEpoch()
   invalidateSessionRecovery()
   authState.user = user
+  authState.passwordChanged = false
   authState.authenticated = user.authenticated !== false
   authState.status = authState.authenticated ? 'authenticated' : 'anonymous'
   authState.ready = true
@@ -79,6 +81,7 @@ export function clearUser(mode: 'anonymous' | 'unknown' = 'anonymous') {
   setCurrentSessionBinding(undefined)
   authState.user = null
   authState.authenticated = false
+  authState.passwordChanged = false
   authState.status = mode
   authState.ready = mode !== 'unknown'
   authState.role = undefined
@@ -232,7 +235,7 @@ export async function login(totp: string) {
   if (authenticationEpoch() !== loginEpoch) throw new Error('认证状态已变更，请重试。')
   if (user.authenticated === false) {
     clearUser()
-    throw new Error('后端未确认登录状态。')
+    throw new Error('未能确认登录状态，请重新登录。')
   }
   applyUser(user)
   publishAuthSync('login')
@@ -245,7 +248,7 @@ export async function accountLogin(username: string, password: string) {
   if (authenticationEpoch() !== loginEpoch) throw new Error('认证状态已变更，请重试。')
   if (user.authenticated === false) {
     clearUser()
-    throw new Error('后端未确认登录状态。')
+    throw new Error('未能确认登录状态，请重新登录。')
   }
   applyUser(user, username)
   publishAuthSync('login')
@@ -258,10 +261,21 @@ export async function adminLogin(username: string, password: string) {
   if (authenticationEpoch() !== loginEpoch) throw new Error('认证状态已变更，请重试。')
   if (user.authenticated === false) {
     clearUser()
-    throw new Error('后端未确认登录状态。')
+    throw new Error('未能确认登录状态，请重新登录。')
   }
   applyUser(user, username)
   publishAuthSync('login')
+}
+
+export async function changeAccountPassword(payload: ChangePasswordPayload) {
+  const requestEpoch = authenticationEpoch()
+  const result = await api.changePassword(payload)
+  if (authenticationEpoch() !== requestEpoch) return
+  if (!result.ok) throw new Error('密码修改失败，请重试。')
+  // 改密接口已撤销会话，无需再发送退出请求。只有本标签页显示改密提示。
+  clearUser()
+  authState.passwordChanged = true
+  publishAuthSync('logout')
 }
 
 export async function logout() {
