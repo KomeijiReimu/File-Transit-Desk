@@ -64,7 +64,7 @@ internal fun SettingsSheet(
                         SheetRow(Symbol.Upload, "上传限制", "单个 ${state.uploadMaxFileMB} MB") { navigate(SettingsPage.Limits) }
                         HorizontalDivider()
                         SheetRow(Symbol.Folder, "导出文件夹", when {
-                            state.exportFolderIssue != null -> "需要重新授权"
+                            state.exportFolderIssue != null -> "文件夹不可用"
                             else -> state.exportFolder ?: "未选择"
                         }) { navigate(SettingsPage.Storage) }
                     }
@@ -318,24 +318,9 @@ private fun RecentAccess(state: DeskState, actions: DeskActions) {
     if (state.events.isEmpty()) Hint("暂无访问记录。") else Group {
         state.events.forEachIndexed { index, event ->
             if (index > 0) HorizontalDivider()
-            val action = when (event.action) {
-                "login_success" -> "登录成功"
-                "login_failed" -> "登录失败"
-                "logout" -> "退出登录"
-                "file_list", "dirs" -> "查看文件列表"
-                "upload" -> "上传文件"
-                "download" -> "下载文件"
-                "download_lease_create", "public_download_lease_create" -> "请求下载"
-                "upload_lease_create" -> "请求上传"
-                "upload_lease_use" -> "开始上传"
-                "download_lease_use" -> "开始下载"
-                "token_use" -> "使用临时链接"
-                "token_create" -> "创建临时链接"
-                "forbidden", "unauthorized", "token_denied" -> "访问被拒绝"
-                else -> "访问记录"
-            }
+            val action = event.actionLabel.takeIf { it.isNotBlank() && it != event.action } ?: "访问记录"
             val source = if (event.ip.isBlank()) "" else " · 来源 IP：${event.ip}"
-            ActivityRow(action, "${localTime(event.createdAt)}$source", event.detail)
+            ActivityRow(action, "${localTime(event.createdAt)}$source", event.detail.takeUnless { it == action }.orEmpty())
         }
     }
 }

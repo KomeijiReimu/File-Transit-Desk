@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"filetrans-backend/internal/config"
 	"filetrans-backend/internal/store"
@@ -60,5 +61,31 @@ func TestHostActiveOnlyTransfers(t *testing.T) {
 	}
 	if n := r.HostActive(); n != 2 {
 		t.Fatalf("expected only active and draining transfers, got %d", n)
+	}
+}
+
+func TestHostTransferEstimates(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name       string
+		age, idle  time.Duration
+		bestEffort bool
+		want       int64
+	}{
+		{"active", 2 * time.Second, 0, false, 1024},
+		{"first chunk", time.Millisecond, 0, false, 0},
+		{"stalled", 6 * time.Second, 4 * time.Second, false, 0},
+		{"unmetered", 2 * time.Second, 0, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := newTransferRegistry()
+			registry.add(&transferRecord{ID: "one", Status: transferActive, BestEffort: tc.bestEffort,
+				StartedAt: now.Add(-tc.age), UpdatedAt: now.Add(-tc.idle),
+				AverageSpeedBps: 1024, TransferredBytes: 2048, TotalBytes: 8192})
+			items := registry.hostSnapshot()
+			if len(items) != 1 || items[0].AverageBps != tc.want || items[0].BestEffort != tc.bestEffort {
+				t.Fatalf("unexpected progress: %+v", items)
+			}
+		})
 	}
 }

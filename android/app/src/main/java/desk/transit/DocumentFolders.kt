@@ -198,7 +198,10 @@ internal class DocumentFolders(context: Context) {
                 files[UUID.randomUUID().toString()] = FolderEntry(uri, title, size, modified)
             }
         }
-        if (files.isEmpty()) throw StorageIssue("未找到可直接读取的文件，请改用文件选择器导入。")
+        if (files.isEmpty()) {
+            val scope = if (truncated) "在前 $IMPORT_LIMIT 项中" else ""
+            throw StorageIssue("${scope}未找到可直接读取的文件，请改用文件选择器导入。")
+        }
         return FolderSelection(tree, name, files, truncated)
     }
 

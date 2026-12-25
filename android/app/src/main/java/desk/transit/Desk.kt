@@ -27,7 +27,7 @@ import org.json.JSONObject
 data class SharedFile(val id: String, val name: String, val disabled: Boolean = false, val size: Long? = null)
 
 data class DeskSession(val name: String, val method: String, val lastSeenAt: String, val expiresAt: String)
-data class DeskEvent(val action: String, val ip: String, val createdAt: String, val detail: String)
+data class DeskEvent(val action: String, val ip: String, val createdAt: String, val detail: String, val actionLabel: String)
 data class DeskMessage(val id: Long, val author: String, val body: String, val mine: Boolean)
 
 internal data class ImportTarget(val serviceId: String?, val running: Boolean, val managementId: String?)
@@ -35,6 +35,7 @@ internal data class ImportTarget(val serviceId: String?, val running: Boolean, v
 data class Transfer(
     val id: String, val fileName: String, val direction: String,
     val bytes: Long, val total: Long, val cancellable: Boolean,
+    val bestEffort: Boolean = false, val averageBps: Long = 0,
 ) {
     val canCancel get() = direction == "upload" && cancellable
 }
@@ -237,13 +238,15 @@ class Desk(private val app: Application) {
             DeskSession(it.optString("name"), it.optString("method"), it.optString("lastSeenAt"), it.optString("expiresAt"))
         }
         val events = activity?.optJSONArray("events").objects {
-            DeskEvent(it.optString("action"), it.optString("ip"), it.optString("createdAt"), it.optString("detail"))
+            DeskEvent(it.optString("action"), it.optString("ip"), it.optString("createdAt"), it.optString("detail"),
+                it.optString("actionLabel"))
         }
         val entries = root.getJSONArray("transfers")
         val transfers = List(entries.length()) { index ->
             val item = entries.getJSONObject(index)
             Transfer(item.getString("id"), item.getString("fileName"), item.getString("direction"),
-                item.getLong("bytes"), item.getLong("total"), item.getBoolean("cancellable"))
+                item.getLong("bytes"), item.getLong("total"), item.getBoolean("cancellable"),
+                item.optBoolean("bestEffort"), item.optLong("averageBps"))
         }
         val incoming = scanInbox { storage.listInbox() }
         current.update {
@@ -326,7 +329,7 @@ class Desk(private val app: Application) {
             } catch (e: StorageIssue) {
                 message(e.message)
             } catch (_: Exception) {
-                message("无法使用此文件夹，请重新授权或改用文件选择器。")
+                message("文件夹操作失败，请重试。")
             } finally {
                 current.update { it.copy(storageBusy = false) }
             }

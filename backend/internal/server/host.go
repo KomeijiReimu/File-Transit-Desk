@@ -156,6 +156,8 @@ type HostTransfer struct {
 	Direction   string `json:"direction"`
 	Bytes       int64  `json:"bytes"`
 	Total       int64  `json:"total"`
+	BestEffort  bool   `json:"bestEffort,omitempty"`
+	AverageBps  int64  `json:"averageBps,omitempty"`
 	Cancellable bool   `json:"cancellable"`
 }
 
@@ -175,6 +177,7 @@ func (r *transferRegistry) hostSnapshot() []HostTransfer {
 	defer r.mu.Unlock()
 	items := make([]HostTransfer, 0, len(r.permits))
 	seen := make(map[string]bool, len(r.permits))
+	now := time.Now()
 	for _, rec := range r.records {
 		if rec.Status != transferActive && rec.Status != transferCanceling {
 			continue
@@ -187,7 +190,14 @@ func (r *transferRegistry) hostSnapshot() []HostTransfer {
 			seen[p.ID] = true
 			cancellable = cancellable && !p.canceling && !p.published
 		}
-		items = append(items, HostTransfer{ID: rec.ID, FileName: rec.FileName, Direction: rec.Type, Bytes: rec.TransferredBytes, Total: rec.TotalBytes, Cancellable: cancellable})
+		item := HostTransfer{ID: rec.ID, FileName: rec.FileName, Direction: rec.Type, Bytes: rec.TransferredBytes, Total: rec.TotalBytes, BestEffort: rec.BestEffort, Cancellable: cancellable}
+		// A single fast buffer, a stalled stream and sendfile downloads are
+		// not reliable rate samples. Hide the estimate rather than invent one.
+		if !rec.BestEffort && rec.Status == transferActive && rec.TransferredBytes > 0 &&
+			rec.UpdatedAt.Sub(rec.StartedAt) >= time.Second && now.Sub(rec.UpdatedAt) <= 3*time.Second {
+			item.AverageBps = rec.AverageSpeedBps
+		}
+		items = append(items, item)
 	}
 	for _, p := range r.permits {
 		if seen[p.ID] {
@@ -257,6 +267,6 @@ func (r *Runtime) HostLinkWithLimits(expected config.Dir, kind string, minutes, 
 	if err := s.store.CreateTokenLimited(token, cfg.Abuse.Creation.MaxActiveTokens); err != nil {
 		return "", err
 	}
-	s.criticalAudit("token_create", "127.0.0.1", "本机创建"+tokenTypeLabel(kind)+"令牌")
+	s.criticalAudit("token_create", "127.0.0.1", "本机创建"+tokenTypeLabel(kind)+"链接")
 	return "/share/" + url.PathEscape(plain), nil
 }

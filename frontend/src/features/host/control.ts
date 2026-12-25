@@ -98,6 +98,7 @@ export interface HostSession {
 
 export interface HostEvent {
   action: string
+  actionLabel?: string
   ip: string
   createdAt: string
   detail: string
@@ -120,10 +121,12 @@ export interface HostLink {
   id: number
   type: string
   dirId: string
-  expiresAt: string
+  expiresAt: string | null
   maxUses: number
   uses: number
   valid: boolean
+  revoked: boolean
+  reason: string
 }
 
 export interface LinkOptions {
@@ -147,6 +150,8 @@ export interface HostTransfer {
   direction: 'upload' | 'download'
   bytes: number
   total: number
+  bestEffort?: boolean
+  averageBps?: number
   cancellable: boolean
 }
 

@@ -360,8 +360,10 @@ private fun TransferRow(task: Transfer, enabled: Boolean, compact: Boolean, deta
     val bytes = task.bytes.coerceAtLeast(0L)
     val sent = Formatter.formatShortFileSize(context, bytes)
     val direction = if (task.direction == "upload") "接收" else "发送"
-    val progress = if (task.total > 0L) (bytes.toDouble() / task.total).coerceIn(0.0, 1.0) else null
-    val detail = if (progress == null) "$direction · 已传输 $sent · 总大小未知" else {
+    val progress = if (!task.bestEffort && task.total > 0L) (bytes.toDouble() / task.total).coerceIn(0.0, 1.0) else null
+    val detail = if (task.bestEffort) {
+        if (task.total > 0L) "正在发送 · 本次传输 ${Formatter.formatShortFileSize(context, task.total)}" else "正在发送"
+    } else if (progress == null) "$direction · 已传输 $sent · 总大小未知" else {
         val percent = if (bytes >= task.total) 100 else (progress * 100).toInt().coerceAtMost(99)
         "$direction · $percent% · $sent / ${Formatter.formatShortFileSize(context, task.total)}"
     }
@@ -377,6 +379,14 @@ private fun TransferRow(task: Transfer, enabled: Boolean, compact: Boolean, deta
                 Text(name, style = MaterialTheme.typography.labelLarge, maxLines = if (compact) 1 else 2,
                     overflow = TextOverflow.Ellipsis)
                 Text(detail, color = field.colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                if (!compact && !task.bestEffort && task.averageBps > 0L) {
+                    val remaining = if (task.total > bytes) {
+                        val seconds = 1L + (task.total - bytes - 1L) / task.averageBps
+                        " · 预计还需 ${android.text.format.DateUtils.formatElapsedTime(seconds)}"
+                    } else ""
+                    Text("平均 ${Formatter.formatShortFileSize(context, task.averageBps)}/s$remaining",
+                        color = field.colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
                 val bar = Modifier.fillMaxWidth().padding(top = 5.dp).height(5.dp).clip(CircleShape)
                 if (progress != null) {
                     val value by animateFloatAsState(progress.toFloat(),

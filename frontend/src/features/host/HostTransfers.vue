@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
-import { formatBytes } from '@/utils'
+import { formatBytes, formatDuration, formatSpeed } from '@/utils'
 import HostDialog from './HostDialog.vue'
 import { control, messageFor, type HostTransfer } from './control'
 
@@ -76,11 +76,14 @@ onBeforeUnmount(() => {
       <li v-for="(transfer, index) in items" :key="transfer.id" data-testid="host-transfer">
         <div class="hd-transfer-title">
           <strong :id="`hd-task-${index}`">{{ transfer.fileName }}</strong>
-          <span v-if="transfer.total > 0" aria-hidden="true">{{ Math.min(100, Math.floor(100 * transfer.bytes / transfer.total)) }}%</span>
+          <span v-if="transfer.total > 0 && !transfer.bestEffort" aria-hidden="true">{{ Math.min(100, Math.floor(100 * transfer.bytes / transfer.total)) }}%</span>
         </div>
-        <progress :value="transfer.total > 0 ? transfer.bytes : undefined" :max="transfer.total > 0 ? transfer.total : undefined" aria-label="传输进度" :aria-describedby="`hd-task-${index}`" />
+        <progress :value="transfer.total > 0 && !transfer.bestEffort ? transfer.bytes : undefined" :max="transfer.total > 0 ? transfer.total : undefined" aria-label="传输进度" :aria-describedby="`hd-task-${index}`" />
         <div class="hd-row">
-          <small>{{ transfer.direction === 'upload' ? '上传' : '下载' }} · {{ formatBytes(transfer.bytes) }}<template v-if="transfer.total > 0"> / {{ formatBytes(transfer.total) }}</template></small>
+          <small v-if="transfer.bestEffort">正在发送<template v-if="transfer.total > 0"> · 本次传输 {{ formatBytes(transfer.total) }}</template></small>
+          <small v-else>{{ transfer.direction === 'upload' ? '接收' : '发送' }} · {{ formatBytes(transfer.bytes) }}<template v-if="transfer.total > 0"> / {{ formatBytes(transfer.total) }}</template>
+            <template v-if="transfer.averageBps && transfer.averageBps > 0"><br />平均 {{ formatSpeed(transfer.averageBps) }}<template v-if="transfer.total > transfer.bytes"> · 预计还需 {{ formatDuration((transfer.total - transfer.bytes) / transfer.averageBps) }}</template></template>
+          </small>
           <div v-if="transfer.cancellable" class="hd-row">
             <button type="button" class="hd-inline hd-cancel" :aria-describedby="`hd-task-${index}`" :disabled="!!cancelling || !!loadError" @click="cancel(transfer.id)">取消传输</button>
           </div>
