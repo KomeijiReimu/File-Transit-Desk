@@ -2266,7 +2266,7 @@ func TestLegacyEmptyResourceFingerprintsAreRejectedWithoutPathLeak(t *testing.T)
 	if err != nil {
 		t.Fatalf("legacy lease download: %v", err)
 	}
-	assertErrorContains(t, leaseResp, http.StatusForbidden, "资源已变化")
+	assertErrorContains(t, leaseResp, http.StatusForbidden, "共享内容已更改，请重新获取下载链接。")
 	if _, err := st.TokenByID(legacyToken.ID); err != nil {
 		t.Fatalf("expected rejected legacy token record to remain: %v", err)
 	}
@@ -2452,7 +2452,7 @@ func TestResourceFingerprintRejectsChangedRootAndPermissionAfterRestart(t *testi
 	if err != nil {
 		t.Fatalf("changed-root lease: %v", err)
 	}
-	assertErrorContains(t, leaseResp, http.StatusForbidden, "资源已变化")
+	assertErrorContains(t, leaseResp, http.StatusForbidden, "共享内容已更改，请重新获取下载链接。")
 
 	permissionCfg := testConfig(oldRoot)
 	permissionCfg.Storage.Dirs[0].AllowDownload = false
