@@ -30,6 +30,7 @@ watch([active, addresses], () => {
   if (!active.value || !addresses.value.includes(preference.value)) preference.value = ''
 })
 const localOnly = computed(() => active.value ? isLoopback(origin.value) : interfaceName(props.settings.host) === '仅本机')
+const localRunning = computed(() => active.value && localOnly.value)
 const url = computed(() => {
   if (!active.value || !origin.value) return ''
   if (!quick.value) return origin.value
@@ -93,6 +94,12 @@ const title = computed(() => {
   if (props.disconnected) return '正在重新连接本机'
   if (props.state.stopping || props.pending === 'stop') return '正在停止共享'
   if (active.value && !origin.value) return addresses.value.length ? '选择本机地址' : '暂无可用地址'
+  if (localRunning.value) {
+    if (!quick.value) return '本机服务已启动'
+    if (!kind.value) return '请选择可分享的内容'
+    if (!props.sharePath) return props.item?.name || '请选择共享内容'
+    return upload.value ? '收件链接已生成' : '下载链接已生成'
+  }
   if (localOnly.value) return '仅本机可访问'
   if (!active.value) return quick.value ? props.item?.name || '先添加文件或收件目录' : '通过账号访问共享内容'
   if (!quick.value) return '扫码登录文件传输台'
@@ -106,7 +113,7 @@ const hint = computed(() => {
   if (props.disconnected || props.state.stopping || props.pending === 'stop') return ''
   if (active.value && !origin.value) return addresses.value.length ? '请选择其他设备能访问的地址。' : '请检查本机的网络连接。'
   if (localOnly.value) return active.value
-    ? '如需其他设备扫码，请先停止服务，选择局域网 IP 后重新启动。'
+    ? '如需其他设备扫码，请先停止服务，改用局域网 IP 后再启动。'
     : localIPs.value.length ? '如需其他设备扫码，请选择与它们在同一网络的 IP。' : '未检测到局域网地址，请检查本机的网络连接。'
   if (qrError.value) return '二维码生成失败，请复制链接。'
   if (!active.value) {
@@ -122,9 +129,12 @@ const hint = computed(() => {
 </script>
 
 <template>
-  <section class="hd-access hd-pane" aria-labelledby="hd-access-title">
+  <section class="hd-access hd-pane" :class="{ 'is-local': localRunning }" aria-labelledby="hd-access-title">
     <header class="hd-row">
-      <h2 id="hd-access-title"><HostIcon name="scan" :size="22" />扫码连接</h2>
+      <h2 id="hd-access-title">
+        <template v-if="localRunning"><AppIcon name="monitor" :size="22" />仅本机可访问</template>
+        <template v-else><HostIcon name="scan" :size="22" />扫码连接</template>
+      </h2>
       <span class="hd-status" :class="{ 'is-active': active }" role="status"><i />{{ status }}</span>
     </header>
     <div class="hd-showcase">
@@ -132,9 +142,19 @@ const hint = computed(() => {
         <img v-if="image" :src="image" :alt="quick ? (upload ? '临时收件二维码' : '临时下载二维码') : '服务登录二维码'" />
         <span v-else role="status">正在生成二维码…</span>
       </div>
+      <div v-else-if="localRunning" class="hd-device" aria-hidden="true">
+        <div class="hd-screen">
+          <AppIcon :name="!quick ? 'shield-check' : sharePath ? 'link' : upload ? 'inbox' : 'download'" :size="44" />
+          <span v-if="url"><HostIcon name="check" :size="24" /></span>
+        </div>
+      </div>
       <HostOrbit v-else />
       <div class="hd-caption" aria-live="polite">
         <h3 :title="title">{{ title }}</h3>
+        <div v-if="localRunning && quick && sharePath && item" class="hd-link-target">
+          <AppIcon :name="upload ? 'folder' : 'file'" :size="17" />
+          <span :title="item.name">{{ item.name }}</span>
+        </div>
         <p v-if="hint">{{ hint }}</p>
       </div>
       <select v-if="!active && !state.stopping && localOnly && localIPs.length" class="hd-lan-pick" aria-label="选择局域网 IP"
@@ -148,7 +168,8 @@ const hint = computed(() => {
     </div>
     <div v-if="active && addresses.length" class="hd-access-tools">
       <div class="hd-address">
-        <HostIcon name="wifi" :size="19" />
+        <AppIcon v-if="localRunning" name="monitor" :size="19" />
+        <HostIcon v-else name="wifi" :size="19" />
         <select v-if="!bound" :value="origin" aria-label="本机地址" @change="preference = ($event.target as HTMLSelectElement).value">
           <option value="" disabled>请选择本机地址</option>
           <option v-for="addr in addresses" :key="addr" :value="addr">{{ addr }}</option>
@@ -156,7 +177,7 @@ const hint = computed(() => {
         <span v-else :title="origin">{{ origin }}</span>
       </div>
       <div v-if="url" class="hd-url-actions">
-        <button class="hd-button" type="button" aria-live="polite" @click="copyLink">
+        <button :class="localRunning && quick ? 'hd-primary' : 'hd-button'" type="button" aria-live="polite" @click="copyLink">
           <HostIcon :name="copied ? 'check' : 'copy'" :size="16" />{{ copied ? '已复制' : quick ? '复制链接' : '复制地址' }}
         </button>
         <button v-if="quick" class="hd-icon-button" type="button" aria-label="重新生成临时链接" title="重新生成临时链接" :disabled="!!pending" @click="$emit('generate')">

@@ -68,7 +68,10 @@ onBeforeUnmount(() => {
     </div>
     <ul v-if="items?.length" class="hd-transfers">
       <li v-for="transfer in items" :key="transfer.id">
-        <strong>{{ transfer.fileName }}</strong>
+        <div class="hd-transfer-title">
+          <strong>{{ transfer.fileName }}</strong>
+          <span v-if="transfer.total > 0" aria-hidden="true">{{ Math.min(100, Math.floor(100 * transfer.bytes / transfer.total)) }}%</span>
+        </div>
         <progress v-if="transfer.total > 0" :value="transfer.bytes" :max="transfer.total" :aria-label="`${transfer.fileName} 传输进度`" />
         <div class="hd-row">
           <small>{{ transfer.direction === 'upload' ? '上传' : '下载' }} · {{ formatBytes(transfer.bytes) }}<template v-if="transfer.total > 0"> / {{ formatBytes(transfer.total) }}</template></small>
