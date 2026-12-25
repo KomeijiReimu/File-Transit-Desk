@@ -16,7 +16,7 @@ Windows PowerShell：
 pwsh -File scripts/dev.ps1
 ```
 
-脚本默认读取管理员文件 `backend/config.yaml` 及同目录的 `settings.yaml`。后端端口由服务设置中的 `server.port` 控制。脚本显式传入 `-dev` 与 `-dev-frontend-port`，直接运行后端默认为生产模式。
+脚本读取管理员文件 `backend/config.yaml` 及同目录的 `settings.yaml`，显式传入 `-dev`、`-dev-port` 和 `-dev-frontend-port`，默认端口分别为后端 `17878`、前端 `5173`。直接运行 `cmd/server` 默认为生产模式，读取 `server.port`。内嵌 Web 的桌面程序和无桌面初始化见[下载和使用](../README.md#下载和使用)。
 启动失败时，脚本显示失败阶段和诊断目录。请查看其中的后端日志，并按错误检查管理员配置或 `settings.yaml`。服务设置的 `file_picker` 与 `storage` 同级。
 
 如只运行后端：
@@ -50,7 +50,7 @@ go run ./cmd/server -config config.yaml
 - 上传默认不覆盖同名文件，会使用原子创建方式自动追加 `-1`、`-2` 等后缀，避免并发同名上传互相覆盖；登录态和公开分享前端默认走原始字节流上传，后端从连接开始直接读取请求体、写临时文件并更新传输进度。旧的 `multipart/form-data` 上传接口仍兼容保留，但不再是前端默认路径；上传还会校验单次文件数量、单文件大小、请求总量、扩展名白/黑名单，以及上传令牌累计容量。
 - 登录态先创建独立上传票据，再通过不依赖 Cookie 的 `upload-raw-by-lease` 传输。票据只保存哈希，绑定账号、目录、路径、文件名、大小、资源授权指纹和期限，且一次性使用。普通会话过期或退出不撤销票据；账号停用、删除、改密或重置密码会撤销尚未开始的上传授权，已准入连接允许完成。资源路径、类型或权限变化后，旧票据失效。前端通过 `Authorization: Bearer` 发送票据，不放入分享链接或页面 URL。所有 `/t/...` 及票据响应设置 `no-store`、`no-referrer`、`noindex`。内置 nginx 脱敏分享路径并忽略查询参数；外部代理日志也需禁止记录票据、Referer 与 Authorization。
 - 管理员可查看活跃上传和下载。原始字节流上传显示已接收进度、速度，并支持取消；下载保留快速发送路径，记录响应处理期间的活跃连接，不提供可靠进度、速度或取消。反向代理应关闭上传请求体缓冲，例如 Nginx `proxy_request_buffering off;`，否则后端观测会滞后。
-- 上传临时文件写在目标目录内，文件名形如 `.upload-*.tmp`；成功提交最终文件后会立即删除临时文件，失败、超限、客户端断开或管理员取消也会尽量删除。服务启动和定时任务会按配置清理超过保留期且不在活跃注册表中的崩溃残留临时文件。
+- 上传临时文件写在目标目录内，使用保留名称 `.upload-*.tmp`。上传结束会清理对应临时文件。长期服务的后台清理只删除已过保留期、能验证本库签名、位置及文件身份并取得独占锁的残留文件。快速共享不扫描目录清理。旧版或无法验证的残留文件需停服后人工核对，不能只按文件名批量删除。
 - 普通账号、TOTP 访客和管理员登录后均可使用聊天；公开分享访客不可使用。所有登录用户可见 `sourceIP`，普通响应不包含撤回原文、`authorKey` 或 `deletedBy`；管理员可见撤回原文，并可单删、批删及清空。来源 IP 是后端观察到的地址，受 NAT、VPN、CDN 和代理影响。删除清除应用数据库当前正文，审计不写正文；历史页、WAL、备份和快照需单独处理。
 
 ## 配置说明
@@ -80,7 +80,7 @@ go run ./cmd/server -config config.yaml
 
 聊天三个速率桶同时生效，任一层拒绝都会返回 429 和 `Retry-After`。所有已登录用户收到的普通聊天消息都包含 `sourceIP`；普通响应仍不会返回撤回原文、`authorKey` 或 `deletedBy`。该地址与限速、审计共用同一解析结果，必须依赖可信代理边界的正确部署；不可信来源的转发头会被忽略，NAT/VPN/CDN 也可能改变观察值。旧 SQLite 中已保存的 `127.0.0.1` 不会被猜测、反推或迁移，配置修正只影响新写入的消息和事件。
 
-生产代理必须在不可信入口处覆盖而不是拼接客户端提交的 `X-Forwarded-For`、`X-Real-IP`、`X-Forwarded-Host` 和 `X-Forwarded-Proto`，不使用的转发头应直接删除。多层 CDN/LB/Nginx 必须逐跳定义信任，每一跳只向下一跳传递自己确认过的链；后端端口应由防火墙、容器网络或安全组限制为仅受信代理可访问。示例 Compose 的 `172.28.0.0/24` 表示信任整个 Docker 网络中的每个地址，不只是 Nginx；只有网络成员完全受控时才应使用，能够固定代理地址时优先收窄为 `/32`。代理信任配置只在启动时构造，修改后需重启。
+生产代理必须在不可信入口处覆盖而不是拼接客户端提交的 `X-Forwarded-For`、`X-Real-IP`、`X-Forwarded-Host` 和 `X-Forwarded-Proto`，不使用的转发头应直接删除。多层 CDN/LB/Nginx 必须逐跳定义信任，每一跳只向下一跳传递自己确认过的链；后端端口应由防火墙、容器网络或安全组限制为仅受信代理可访问。示例 Compose 只信任 Nginx 的 `172.28.0.10/32`。代理信任配置只在启动时构造，修改后需重启。
 - `auth.cookie_secure`：HTTPS 下启用安全 Cookie。
 - `downloads.lease_ttl_seconds`：下载票据默认有效期，点击下载或公开分享下载时兑换。
 - `downloads.lease_max_ttl_seconds`：下载票据最大有效期上限，防止误配置过长。
@@ -104,7 +104,7 @@ go run ./cmd/server -config config.yaml
 - `storage.upload_max_file_mb`：单个文件大小限制，必须小于等于 `storage.upload_max_mb`；默认 102400 MiB（100 GiB）。
 - `storage.min_free_mb` / `storage.min_free_percent`：上传开始前的磁盘保留阈值，两者取较大值；默认 1024 MB / 5%，单项 `0` 表示关闭该阈值。该检查是准入时的磁盘空间快照，不是长期空间 reservation 账本。
 - `storage.upload_max_files`：单次 multipart 请求最多允许的文件数量。
-- `storage.upload_temp_retention_seconds`：`.upload-*.tmp` 临时文件保留时间，默认 86400 秒。超过该时间且不在活跃上传注册表中的临时文件会被清理。
+- `storage.upload_temp_retention_seconds`：可验证归属的临时文件保留时间，默认 86400 秒。
 - `storage.upload_temp_cleanup_max_entries` / `upload_temp_cleanup_max_duration_seconds`：单次后台清理最多扫描的原始目录项和执行秒数，默认 50000 项/5 秒，修改后需重启。启动与资源配置发布只触发后台任务，不同步等待目录扫描；达到预算会记录 `truncated=true`，审计和固定日志不包含真实路径。
 - `storage.upload_temp_cleanup_interval_seconds`：临时文件定时清理间隔，默认 3600 秒；启动时会异步触发一次相同的有界清理。
 - `storage.directory_list_scan_limit` / `directory_list_max_page_size`：普通目录单请求扫描窗口与显式分页上限，默认 5000/200。超过扫描窗口时返回 `truncated=true`，客户端不会自动拉取目录剩余部分。
@@ -215,7 +215,9 @@ python3 scripts/hash-admin-password.py --format bootstrap
 - `POST /api/files/download-lease`：登录态下载前兑换短期票据，请求 `{ "dirId": "default", "path": "a.txt" }`，返回 `{ "url": "/api/files/download-by-lease?lease=...", "expiresAt": "..." }`。
 - `GET /api/files/download-by-lease?lease=...`：使用下载票据下载文件，支持 HTTP Range 断点续传；不要求页面会话仍然有效，但会校验票据未过期、目录仍允许下载、文件大小、修改时间和可用内容哈希未变化。
 - `GET /api/files/download?dirId=default&path=a.txt`：兼容保留的直接下载接口，仍要求请求开始时有有效会话。
-- `POST /api/files/upload-lease`：登录态创建上传票据，请求 `{ "dirId": "default", "path": "subdir", "fileName": "a.bin", "fileSize": 123 }`，返回 `{ "lease": "...", "uploadUrl": "/api/files/upload-by-lease", "rawUploadUrl": "/api/files/upload-raw-by-lease", "expiresAt": "..." }`。票据一次性使用且不依赖 Cookie，适合直连后端或长时间上传。前端或直连客户端应通过 `Authorization: Bearer <lease>` 发送票据，不要把票据放入 URL 查询参数。
+- `POST /api/files/upload-lease`：登录态创建上传票据，请求 `{ "dirId": "default", "path": "subdir", "fileName": "a.bin", "fileSize": 123, "resourceVersion": "...", "operationId": "..." }`。入队时从 `/api/dirs` 保存 `resourceVersion`；返回 409 `resource_version_changed` 时须重新选择目标。响应包含 `lease`、`uploadUrl`、`rawUploadUrl`、`expiresAt`、`operationId` 和 `operationToken`。一次性上传用 `Authorization: Bearer <lease>`，状态查询和取消另用 `operationToken`，二者均不得写入 URL。
+- `GET /t/upload-operation` 和 `POST /t/upload-operation/cancel`：登录态和公开上传共用，携带 `Authorization: Bearer <operationToken>`。以响应中的 `state` 为准：`ready` 尚未开始，`uploading` 正在写入，`committing` 正在发布，`completed` 已保存并返回最终 `fileName`，`failed` 或 `cancelled` 可重试，`unknown` 需核对实际文件。取消请求不能撤回已经发布的文件。终态查询窗口为 24 小时；快速共享的回执随服务停止而失效。
+- 每个文件生成独立 `operationId`（1–128 个 ASCII 字母、数字或 `._:-`）。同一主体重试未保存的文件时沿用该 ID 和原目标。若签票响应丢失且确定尚未发送文件，请在人工重试时换用新 ID。正文发出后若响应丢失，先查回执；遇到 409 `upload_operation_conflict` 或无法确认结果时，不要换 ID 自动重发。
 - `POST /api/files/upload-raw-by-lease`：推荐路径。使用上传票据提交原始文件字节流，必须带 `Authorization: Bearer <lease>`，请求体就是文件内容，`Content-Length` 必须等于创建票据时的 `fileSize`，允许 `0` 字节文件。后端使用票据绑定的目录、路径、文件名、大小和资源授权指纹，不信任 Cookie、查询参数或请求体里的目标字段；同名文件仍不覆盖。该入口会从连接开始登记传输记录，管理员页可实时看到进度并取消。
 - `POST /api/files/upload-by-lease`：兼容保留路径。仅接受登录态上传票据，使用 `multipart/form-data` 文件，必须带 `Authorization: Bearer <lease>`；新前端默认不再使用它。公开上传票据不能调用该接口，公开 raw 上传必须走 `/t/upload-raw-by-lease`，公开旧客户端继续使用 `/t/:token/upload`。
 - `POST /api/files/upload`：兼容保留的登录态 `multipart/form-data` 上传接口，字段 `dirId`、`path`、`file` 或 `files`，兼容多文件。推荐把 `dirId/path` 放在查询参数中；如果放在表单字段中，必须出现在文件字段之前。该接口会流式落盘并执行上传数量、单文件大小、请求总量、扩展名策略校验。返回：
@@ -276,8 +278,8 @@ history 的消息、generation 和高水位来自同一短只读快照。首版�
 - `GET /t/download-by-lease?lease=...`：公开票据下载，支持 Range 续传且不重复消耗令牌次数。
 - `GET /t/:token/download`：兼容保留，会显示确认下载页；用户主动点击后才 `POST` 兑换票据，避免链接预览或安全扫描提前消耗一次性下载次数。
 - `GET /t/:token/upload`：后端兼容保留的简易上传页；推荐对外分享前端 `/share/:token` 页面。
-- `POST /t/:token/upload-lease`：公开上传令牌兑换短期上传票据，请求 `{ "fileName": "a.bin", "fileSize": 123 }`，返回 `{ "lease": "...", "uploadUrl": "/t/{token}/upload", "rawUploadUrl": "/t/upload-raw-by-lease", "expiresAt": "..." }`。创建票据时不会最终消耗公开令牌次数和容量；真正开始 raw 上传时才预占。
-- `POST /t/upload-raw-by-lease`：推荐路径。使用公开上传票据提交原始文件字节流，必须带 `Authorization: Bearer <lease>`，`Content-Length` 必须等于票据文件大小。成功上传会按实际落盘大小校正公开令牌累计容量；失败、取消、断线或超限会清理临时/已保存文件并回滚预占。
+- `POST /t/:token/upload-lease`：请求 `{ "fileName": "a.bin", "fileSize": 123, "operationId": "..." }`，目标由分享链接指定。响应字段与登录态签票一致，`rawUploadUrl` 为 `/t/upload-raw-by-lease`。签票不扣次数和容量。
+- `POST /t/upload-raw-by-lease`：提交原始文件字节流，携带 `Authorization: Bearer <lease>`，`Content-Length` 必须等于票据文件大小。准入时预占一次使用次数和声明容量；确认失败或取消后退回。若进程在文件发布和写入回执之间中断，恢复后状态为 `unknown`，保留预占以避免重复结算。
 - `POST /t/:token/upload`：兼容保留的 `multipart/form-data` 上传接口，字段 `file` 或 `files`。旧客户端可继续使用；新前端默认先兑换公开上传票据并走 raw 上传。
 
 令牌使用次数与上传累计容量通过 SQLite 条件更新原子预占，避免并发绕过 `maxUses` 或累计容量限制。下载令牌会先确认目标文件存在后再预占次数并创建下载票据；后续同一票据的普通下载或 Range 续传不会重复增加 `uses`。上传令牌在保存失败时会释放预占次数和预占容量。
@@ -318,7 +320,7 @@ history 的消息、generation 和高水位来自同一短只读快照。首版�
 
 部署步骤、Compose 命令、端口和挂载权限见[仓库根 README 的“部署”](../README.md#部署)。
 
-示例 Compose 的前后端固定加入 `172.28.0.0/24`。使用内置 Nginx 时，后端配置可显式启用 `trust_proxy_headers` 并将该 CIDR 写入 `trusted_proxy_cidrs`，但这表示信任整个 `/24` 网络；网络内若还允许其他工作负载，应该为代理使用更精确的固定地址并优先配置 `/32`。内置 Nginx 会覆盖而不是追加 `X-Real-IP`、`X-Forwarded-For`、`X-Forwarded-Host` 和 `X-Forwarded-Proto`。若 subnet 冲突，必须同时修改 Compose subnet 和可信 CIDR；代理配置修改后重启后端。后端端口必须只对该受信网络开放，直接运行后端时保持 `false` 和空列表。
+示例 Compose 将 Nginx 固定在 `172.28.0.10`。在后端启用 `server.trust_proxy_headers` 并将 `server.trusted_proxy_cidrs` 设为 `["172.28.0.10/32"]`。内置 Nginx 覆盖 `X-Real-IP`、`X-Forwarded-For`、`X-Forwarded-Host` 和 `X-Forwarded-Proto`。若网段冲突，请同时修改 Compose 子网、Nginx 地址和可信 CIDR，重启后端。直接运行后端时保持 `false` 和空列表。
 
 后端镜像不会包含本地配置、数据库、上传文件或构建产物；最终以非 root 用户 `filetrans` 运行，并通过 `wget` 调用 `/api/health/ready` 做 readiness 检查。部署时必须将宿主机 `backend/config/` 目录挂载到 `/app/config/`，使 `backend/config/config.yaml` 对应容器内 `/app/config/config.yaml`，不能只挂载单个配置文件。
 

@@ -7,6 +7,8 @@ backend/data/
 backend/uploads/
 backend/*.db
 backend/*.db-*
+/ftd-data/
+/downloads/
 *.db
 *.db-*
 *.db.lock
@@ -21,6 +23,8 @@ backend/server
 backend/hash-admin-password
 backend/desktop
 backend/desktop.exe
+backend/FileTransitDesk
+backend/FileTransitDesk.exe
 backend/web/dist/
 
 # 前端依赖与构建产物
