@@ -15,6 +15,9 @@ jobs:
         working-directory: backend
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: backend/go.mod
@@ -23,6 +26,20 @@ jobs:
       - run: go test -race ./...
       - run: go vet ./...
       - run: go build ./cmd/server
+      - name: Verify in-place upgrade and offline rollback from the pre-desktop server
+        if: github.event_name == 'push' && github.ref_type == 'branch' && (startsWith(github.ref, 'refs/heads/candidate/') || github.ref_name == github.event.repository.default_branch)
+        working-directory: .
+        timeout-minutes: 8
+        shell: bash
+        env:
+          BASELINE: faf09e1d9458a2012ef440b28dfdb06366a5216c
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$BASELINE" HEAD
+          old=$(mktemp -d "$RUNNER_TEMP/ftd-old.XXXXXXXX")
+          git archive "$BASELINE" backend | tar -x -C "$old"
+          (cd "$old/backend" && go build -mod=readonly -o "$old/server" ./cmd/server)
+          python3 -B scripts/smoke-upgrade.py "$old/server" "$PWD/backend/server"
       - name: Cross-compile Windows server
         env:
           CGO_ENABLED: "0"
