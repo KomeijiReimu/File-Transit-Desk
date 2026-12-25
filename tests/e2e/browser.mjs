@@ -42,12 +42,16 @@ async function newPage(browser, viewport = desktop, colorScheme = 'light') {
     viewport, isMobile: viewport === phone, hasTouch: viewport === phone,
     locale: 'zh-CN', reducedMotion: 'reduce', colorScheme,
   })
+  monitor(page)
+  return page
+}
+
+function monitor(page) {
   page.setDefaultTimeout(12_000)
   page.on('pageerror', () => { report.at(-1).pageErrors++ })
   page.on('response', response => {
     if (response.status() >= 400) report.at(-1).httpErrors.push(response.status())
   })
-  return page
 }
 
 async function shot(page, name) {
@@ -160,27 +164,58 @@ async function cancelInboxTransfer(page, origin, path, inbox) {
   }
 }
 
-// Loopback intentionally has no QR. Exercise LAN presentation in a separate
-// browser profile using only TEST-NET-1 and a non-redeemable demonstration path.
-// Never bind a LAN socket, load a real control session, or screenshot a live QR.
-async function qrPreview(browser, origin) {
-  const page = await newPage(browser)
+// Only this isolated, offline profile records video. It runs before any desktop
+// process exists and serves the built UI and fake identity entirely in memory.
+async function qrPreview(browser) {
+  const page = await browser.newPage({
+    viewport: desktop, locale: 'zh-CN', colorScheme: 'light', reducedMotion: 'no-preference',
+    serviceWorkers: 'block', offline: true, recordVideo: { dir: process.env.TMPDIR, size: desktop },
+  })
+  monitor(page)
+  const video = page.video()
+  try {
+    await exerciseQr(page)
+  } finally {
+    await page.close()
+    await video.saveAs(join(output, 'control-qr-fixture.webm'))
+    await video.delete()
+  }
+}
+
+async function tabTo(page, target) {
+  await target.waitFor()
+  for (let n = 0; n < 24; n++) {
+    await page.keyboard.press('Tab')
+    if (await target.evaluate(el => el.matches(':focus-visible'))) return
+  }
+  assert.fail('Control was not reachable by keyboard')
+}
+
+async function exerciseQr(page) {
+  const origin = 'http://192.0.2.9:17878'
   const ip = '192.0.2.10'
   const settings = {
-    mode: 'quick', host: '127.0.0.1', port: 17878,
+    mode: 'quick', host: '192.0.2.9', port: 17878,
     resources: [{ id: 'inbox', name: '收件箱', path: '/demo/inbox', type: 'directory', allowUpload: true }],
   }
   let running = false
   let links = 0
-  await page.route(`${origin}/control/api/**`, async route => {
+  await page.context().route('**/*', async route => {
     const request = route.request()
-    const action = new URL(request.url()).pathname.split('/').at(-1)
+    const url = new URL(request.url())
+    if (url.origin !== origin) return route.abort()
+    const path = url.pathname === '/control' ? '/index.html' : url.pathname
+    if (/^\/(index\.html|appearance\.js|workbench-mark\.svg|assets\/[\w.-]+\.(js|css|woff2|svg))$/.test(path)) {
+      return route.fulfill({ path: join('../../frontend/dist', path) })
+    }
+    if (!path.startsWith('/control/api/')) return route.abort()
+    const action = path.slice('/control/api/'.length)
     let json = { ok: true }
     switch (action) {
       case 'exchange': json = { session: 'preview-only' }; break
       case 'system': json = { platform: 'linux', autostartSupported: false }; break
       case 'state':
-        json = { settings, running, active: 0, interfaces: ['127.0.0.1', ip], addresses: running ? [`http://${ip}:17878`] : [] }
+        json = { settings, running, active: 0, interfaces: ['192.0.2.9', ip], addresses: running ? [`http://${ip}:17878`] : [] }
         break
       case 'save': settings.host = request.postDataJSON().host; break
       case 'start': running = settings.host === ip; break
@@ -194,13 +229,35 @@ async function qrPreview(browser, origin) {
     await route.fulfill({ json })
   })
   await page.goto(`${origin}/control#key=preview-only`)
-  await page.getByLabel('监听 IP').selectOption(ip)
-  await button(page, '保存并启动').click()
+  assert(await page.evaluate(() => matchMedia('(prefers-reduced-motion: no-preference)').matches))
+  const binding = page.getByLabel('监听 IP')
+  await binding.waitFor()
+  // Give the opening animation and each keyboard action time on screen in the clip.
+  await page.waitForTimeout(1400)
+  await tabTo(page, binding)
+  await page.keyboard.press('ArrowDown')
+  assert.equal(await binding.inputValue(), ip)
+  await tabTo(page, button(page, '保存并启动'))
+  await page.waitForTimeout(550)
+  await page.keyboard.press('Enter')
   const code = page.getByRole('img', { name: '临时收件二维码' })
   await code.evaluate(image => image.decode())
+  await code.waitFor()
   assert.equal(links, 1)
+  await page.waitForTimeout(850)
   await shot(page, 'control-qr-fixture')
-  await page.close()
+  const dark = button(page, '深色')
+  await tabTo(page, dark)
+  await page.keyboard.press('Space')
+  await page.locator('html[data-theme=dark]').waitFor({ state: 'attached' })
+  assert.equal(await dark.getAttribute('aria-pressed'), 'true')
+  assert(await dark.evaluate(el => el.matches(':focus-visible')))
+  await page.waitForTimeout(850)
+  await page.keyboard.press('Tab')
+  assert(await button(page, '自动').evaluate(el => el.matches(':focus-visible')))
+  assert(await code.isVisible())
+  assert.equal(links, 1)
+  await page.waitForTimeout(550)
 }
 
 async function login(page, username, secret, target) {
@@ -291,6 +348,14 @@ async function uploadAcrossNavigation(page, service) {
   await page.reload()
   for (const item of batch) await text(page.locator('#files-list-table'), item.name).waitFor()
   await shot(page, 'files')
+  await page.setViewportSize({ width: 320, height: 720 })
+  await shot(page, 'files')
+  assert(await page.locator('#files-list-table button:visible').evaluateAll(buttons => buttons.length > 0 && buttons.every(button => {
+    const { left, right } = button.getBoundingClientRect()
+    const row = button.closest('tr').getBoundingClientRect()
+    return left >= Math.max(0, row.left) - 1 && right <= Math.min(innerWidth, row.right) + 1
+  })))
+  await page.setViewportSize(phone)
 }
 
 async function accountSession(page, origin) {
@@ -402,9 +467,9 @@ async function run() {
   await mkdir(output, { recursive: true })
   const browser = await step('Launch Chromium', () => chromium.launch())
   try {
+    await step('Offline QR fixture: keyboard, motion and theme', () => qrPreview(browser))
     await withDesktop(async control => {
       await step('Quick mode: loopback inbox, upload and cancel from desktop', () => quickInbox(browser, control))
-      await step('Visual fixture: auto-generated QR for a simulated LAN address', () => qrPreview(browser, control.origin))
     })
     await withDesktop(async (control, root) => {
       const service = await step('Save settings and start the embedded service', () => startService(control, root))
