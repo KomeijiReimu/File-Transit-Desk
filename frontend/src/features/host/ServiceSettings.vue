@@ -31,8 +31,9 @@ const guest = ref(props.state.guestEnabled)
 const guestPassword = ref('')
 const accessPassword = ref('')
 const problem = ref('')
-const ips = computed(() => [...new Set([...props.state.interfaces, '127.0.0.1', '0.0.0.0'])].filter(ip => ip && ip !== '::'))
+const ips = computed(() => [...new Set([...(props.state.interfaces ?? []), '127.0.0.1', '0.0.0.0'])].filter(ip => ip && ip !== '::'))
 const hasPassword = computed(() => props.state.settings.access === 'password')
+const canUpload = computed(() => props.settings.resources.some(item => item.type === 'directory' && !item.disabled && item.allowUpload))
 const policy = ref(policyFrom(props.settings))
 const impact = computed(() => {
   const live = props.state.settings
@@ -77,6 +78,11 @@ watch(() => policy.value.remoteAdmin, enabled => {
 })
 watch(guest, enabled => { if (!enabled) guestPassword.value = '' })
 function invalid(section: string, reason: string) { page.value = section; problem.value = reason }
+function invalidPassword(label: string, value: string) {
+  if (!value) return invalid('访问方式', `请输入${label}。`)
+  if (!value.trim()) return invalid('访问方式', `${label}不能只包含空格。`)
+  return invalid('访问方式', `${label}不能超过 1024 字节。`)
+}
 function chooseAccess(event: Event, access: Access) {
   // The browser checks a radio before the async profile switch can succeed.
   // Roll back all siblings now: a rejected request won't change the Vue props.
@@ -103,19 +109,19 @@ function submit() {
       input.username = username.value.trim()
       if (!input.username || input.username.toLowerCase() === 'guest' || new TextEncoder().encode(input.username).length > 128) return invalid('访问方式', '请输入管理员账号，不能使用 guest，且不能超过 128 字节。')
       if (!props.state.adminConfigured || password.value) {
-        if (!validPassword(password.value)) return invalid('访问方式', '管理员密码不能为空，且不能超过 1024 字节。')
+        if (!validPassword(password.value)) return invalidPassword('管理员密码', password.value)
         input.password = password.value
       }
     }
     if (guest.value && (guestPassword.value || !props.state.guestEnabled)) {
-      if (!validPassword(guestPassword.value)) return invalid('访问方式', '访客密码不能为空，且不能超过 1024 字节。')
+      if (!validPassword(guestPassword.value)) return invalidPassword('访客密码', guestPassword.value)
       input.guestPassword = guestPassword.value
     }
     if (!guest.value && props.state.guestEnabled) input.disableGuest = true
   } else {
     input.visitorChat = policy.value.visitorChat
     if (input.access === 'password' && (!hasPassword.value || accessPassword.value)) {
-      if (!validPassword(accessPassword.value)) return invalid('访问方式', '访问密码不能为空，且不能超过 1024 字节。')
+      if (!validPassword(accessPassword.value)) return invalidPassword('访问密码', accessPassword.value)
       input.accessPassword = accessPassword.value
     }
   }
@@ -165,14 +171,14 @@ function submit() {
           </section>
           <p v-if="settings.access === 'open'" class="hd-tip">同一网络中的设备无需密码即可访问共享内容。</p>
           <label v-else-if="settings.access === 'password'">访问密码
-            <input v-model="accessPassword" type="password" autocomplete="new-password" :placeholder="hasPassword ? '留空保留原密码' : '输入访问密码'" :required="!hasPassword" />
+            <input v-model="accessPassword" type="password" autocomplete="new-password" :placeholder="hasPassword ? '留空保留原密码' : '输入访问密码'" :aria-required="!hasPassword" />
           </label>
           <template v-else>
             <div class="hd-account-group">
               <label class="hd-toggle">允许访客访问<input v-model="guest" type="checkbox" class="ft-switch" role="switch" /></label>
               <div v-if="guest" class="hd-account-fields">
                 <small id="hd-guest-account">访客登录时，用户名为 <strong>guest</strong>。</small>
-                <label>访客密码<input v-model="guestPassword" type="password" aria-describedby="hd-guest-account" autocomplete="new-password" :placeholder="state.guestEnabled ? '留空保留原密码' : '设置访客密码'" :required="!state.guestEnabled" /></label>
+                <label>访客密码<input v-model="guestPassword" type="password" aria-describedby="hd-guest-account" autocomplete="new-password" :placeholder="state.guestEnabled ? '留空保留原密码' : '设置访客密码'" :aria-required="!state.guestEnabled" /></label>
               </div>
               <label class="hd-toggle">允许注册<input v-model="policy.registrationEnabled" type="checkbox" class="ft-switch" role="switch" /></label>
               <label v-if="policy.registrationEnabled" class="hd-toggle">新账号需要审批<input v-model="policy.registrationApprovalRequired" type="checkbox" class="ft-switch" role="switch" /></label>
@@ -182,12 +188,13 @@ function submit() {
               <label class="hd-toggle">允许浏览器登录管理员账号<input v-model="policy.remoteAdmin" type="checkbox" class="ft-switch" role="switch" /></label>
               <div v-if="policy.remoteAdmin" class="hd-account-fields">
                 <label>管理员账号<input v-model="username" autocomplete="username" spellcheck="false" required /></label>
-                <label>管理员密码<input v-model="password" type="password" autocomplete="new-password" :placeholder="state.adminConfigured ? '留空保留原密码' : '设置管理员密码'" :required="!state.adminConfigured" /></label>
+                <label>管理员密码<input v-model="password" type="password" autocomplete="new-password" :placeholder="state.adminConfigured ? '留空保留原密码' : '设置管理员密码'" :aria-required="!state.adminConfigured" /></label>
               </div>
               <label v-if="settings.totpConfigured" class="hd-toggle">允许使用动态验证码<input v-model="policy.totpEnabled" type="checkbox" class="ft-switch" role="switch" /></label>
             </div>
           </template>
           <div v-if="settings.access !== 'accounts'">
+            <p class="hd-tip">{{ canUpload ? '访客只能向允许上传的共享文件夹发送文件。' : '访客暂时无法上传。请在共享文件夹中勾选「允许上传」。' }}</p>
             <label class="hd-toggle">允许访客发送消息<input v-model="policy.visitorChat" type="checkbox" class="ft-switch" role="switch" /></label>
             <small v-if="policy.visitorChat">本次共享的所有访客都能看到消息。停止或重启共享后，消息会清空。</small>
           </div>

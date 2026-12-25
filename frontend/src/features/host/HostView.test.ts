@@ -1,6 +1,7 @@
 import { flushPromises, mount, type DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toDataURL } from 'qrcode'
+import { formatDate } from '@/utils'
 import HostView from '@/views/HostView.vue'
 import type { HostState, HostTransfer, Resource, SaveRequest, Settings, StorageInfo, SystemInfo } from './control'
 import ResourceEditor from './ResourceEditor.vue'
@@ -1336,6 +1337,7 @@ describe('本机控制中心', () => {
   it('仅在打开传输列表时轮询；检查版本和取消传输都需手动触发', async () => {
     state.running = true
     state.active = 1
+    transfers[0].averageBps = 5
     await openDesk()
     expect(requests('transfers')).toHaveLength(0)
     const trigger = button('传输')
@@ -1343,6 +1345,7 @@ describe('本机控制中心', () => {
     const item = dialog('传输').get(transfer)
     expect(item.text()).toContain('a.txt')
     expect(item.text()).toContain('50%')
+    expect(item.text()).toContain('平均 5 B/s · 预计还需 2 秒')
     const progress = item.get('progress')
     expect(progress.attributes('value')).toBe('10')
     expect(progress.attributes('max')).toBe('20')
@@ -1435,6 +1438,179 @@ describe('本机控制中心', () => {
     await issue('notes.txt', '下载')
     expect(payload('link', 1).managementId).toBe('generation-2')
     expect(wrapper.find(linkQR).exists()).toBe(true)
+  })
+
+  describe('主控操作提示', () => {
+    it('系统直接发送的文件没有逐字节进度，不显示虚假的 0%', async () => {
+      state.running = true
+      state.active = 1
+      transfers = [{ id: 'dl', direction: 'download', fileName: 'dl.txt', bytes: 0, total: 4096, bestEffort: true, cancellable: false }]
+      await openDesk()
+      await click('传输')
+      const item = dialog('传输').get(transfer)
+      expect(item.text()).toContain('正在发送 · 本次传输 4.0 KB')
+      expect(item.text()).not.toContain('0%')
+      expect(item.get('progress').attributes('value')).toBeUndefined()
+    })
+
+    it('仅已撤销的链接隐藏撤销按钮，状态、对象和到期时间可供读屏识别', async () => {
+      state.running = true
+      const endpoint = 'links?managementId=generation-1'
+      const expiresAt = '2026-02-01T12:00:00Z'
+      const link = { type: 'download', dirId: 'notes', maxUses: 2, uses: 1, expiresAt, valid: false, revoked: false }
+      delayed[endpoint] = Promise.resolve(Response.json({ items: [
+        { ...link, id: 1, reason: '', valid: true, type: 'upload', dirId: 'inbox', expiresAt: null },
+        { ...link, id: 2, reason: 'expired' },
+        { ...link, id: 3, reason: 'exhausted', uses: 2, expiresAt: null },
+        { ...link, id: 4, reason: 'unknown' },
+        { ...link, id: 5, reason: 'revoked', revoked: true },
+      ] }))
+      await openDesk()
+      await click('链接')
+      const list = dialog('链接').findAll('li')
+      const due = `${formatDate(expiresAt)} 到期`
+      const statuses = ['有效', '已过期', '次数已用尽', '暂不可用', '已撤销']
+      expect(list).toHaveLength(statuses.length)
+      for (const [i, entry] of list.entries()) {
+        expect(entry.text()).toContain(statuses[i])
+        if (i === 4) {
+          expect(entry.find('button').exists()).toBe(false)
+          continue
+        }
+        const id = button('撤销链接', entry).attributes('aria-describedby')
+        const description = document.getElementById(id ?? '')?.textContent
+        expect(description).toContain(i === 0 ? '收件箱 · 收件' : 'notes.txt · 下载')
+        expect(description).toContain(i % 2 === 0 ? '无到期时间' : due)
+      }
+      await click('撤销链接', list[0])
+      expect(dialog('撤销链接？').text()).toContain('正在上传的文件可能无法保存')
+      expect(dialog('撤销链接？').text()).not.toContain('下载链接')
+      await click('取消', dialog('撤销链接？'))
+      await click('撤销链接', list[1])
+      expect(dialog('撤销链接？').text()).toContain(due)
+      await click('取消', dialog('撤销链接？'))
+      expect(requests('revoke?managementId=generation-1')).toHaveLength(0)
+      await click('撤销链接', list[2])
+      const confirm = dialog('撤销链接？')
+      expect(confirm.text()).toContain('原分享链接和此前通过它生成的下载链接都将失效')
+      expect(confirm.text()).toContain('已开始的下载可继续，但中断后无法续传')
+      const desc = document.getElementById(button('确认撤销', confirm).attributes('aria-describedby') ?? '')
+      expect(desc?.textContent).toContain('notes.txt · 下载')
+      expect(desc?.textContent).toContain('无到期时间')
+      delayed[endpoint] = Promise.resolve(Response.json({ items: [{ ...link, id: 3, reason: 'revoked', revoked: true }] }))
+      await click('确认撤销', confirm)
+      expect(payload('revoke?managementId=generation-1')).toEqual({ id: 3 })
+      expect(dialog('链接').get('li').text()).toContain('已撤销')
+      expect(dialog('链接').get('li').find('button').exists()).toBe(false)
+    })
+
+    it('待审批的账号确认批准，已停用账号仍可启用；无名称会话不猜测身份', async () => {
+      state.running = true
+      state.settings = server
+      const endpoint = 'accounts?managementId=generation-1&page=1'
+      delayed[endpoint] = Promise.resolve(Response.json({ page: 1, total: 2, users: [
+        { id: 10, username: 'review', status: 'pending' }, { id: 12, username: 'other', status: 'disabled' },
+      ] }))
+      await openDesk()
+      await click('账号')
+      await click('启用')
+      await click('取消', dialog('启用账号'))
+      await click('批准')
+      const confirm = dialog('批准注册？')
+      expect(confirm.text()).toContain('review')
+      expect(confirm.text()).not.toContain('启用')
+      delete delayed[endpoint]
+      await click('确认批准', confirm)
+      expect(payload('account?managementId=generation-1')).toEqual({ action: 'enable', id: 10 })
+      await click('关闭', dialog('账号'))
+      delayed['activity?managementId=generation-1'] = Promise.resolve(Response.json({
+        sessions: [{}, { name: '   ' }, { name: 'reader' }],
+        events: [{ action: 'token_create', actionLabel: '创建分享链接', detail: 'notes.txt' }],
+      }))
+      await click('近期访问')
+      expect(dialog('近期访问').text()).toContain('创建分享链接')
+      expect(dialog('近期访问').text()).not.toContain('token_create')
+      expect(dialog('近期访问').findAll('li strong').map(entry => entry.text())).toEqual(['未命名会话', '未命名会话', 'reader'])
+    })
+
+    it.each([true, false])('仅本机或无地址可直达网络设置，不显示扫码提示（回环：%s）', async local => {
+      state.settings.autoHost = !local
+      state.settings.host = local ? '127.0.0.1' : '0.0.0.0'
+      state.interfaces = local ? ['127.0.0.1'] : []
+      state.addresses = local ? [loopback] : []
+      await openDesk()
+      const heading = local ? '仅本机可访问' : '暂无可用地址'
+      expect(wrapper.get('.hd-access h3').text()).toBe(heading)
+      await click('设置')
+      await click('访问方式')
+      await click('取消')
+      await click('开启共享')
+      expect(wrapper.get('.hd-access h3').text()).toBe(heading)
+      expect(wrapper.get('.hd-access').text()).not.toContain('扫码')
+      expect(toDataURL).not.toHaveBeenCalled()
+      await click('网络设置')
+      expect(button('网络', dialog('设置')).attributes('aria-pressed')).toBe('true')
+      expect(toggle('自动选择网络').element.checked).toBe(!local)
+      expect(requests('save')).toHaveLength(0)
+    })
+
+    it('上传权限取决于可用共享文件夹，收件箱只列出默认文件夹', async () => {
+      state.settings.resources[0].disabled = true
+      await openDesk()
+      await click('设置')
+      await click('访问方式')
+      expect(dialog('设置').text()).toContain('访客暂时无法上传')
+      await click('取消')
+      state.settings.resources.push({ ...state.settings.resources[0], id: 'other', name: '资料', path: '/home/other', disabled: false })
+      await poll()
+      await click('设置')
+      await click('访问方式')
+      expect(dialog('设置').text()).toContain('访客只能向允许上传的共享文件夹发送文件')
+      await click('取消')
+      delayed.inbox = Promise.resolve(Response.json({ path: state.inbox, items: [] }))
+      await click('收件箱', wrapper.get('[role="group"][aria-label="文件与传输"]'))
+      expect(dialog('收件箱').text()).toContain(state.inbox)
+      expect(dialog('收件箱').text()).toContain('上传到其他共享文件夹')
+    })
+
+    it.each(['访问密码', '管理员密码', '访客密码'])('%s 区分空值、纯空格与 UTF-8 字节超限，不改写有效密码', async label => {
+      if (label !== '访问密码') state.settings = server
+      await openDesk()
+      await click('设置')
+      await click('访问方式')
+      if (label === '访问密码') await press(radio('访问密码'))
+      else await press(toggle(label === '管理员密码' ? '允许浏览器登录管理员账号' : '允许访客访问'))
+      for (const [value, reason] of [['', `请输入${label}`], ['　 ', `${label}不能只包含空格`], ['字'.repeat(342), `${label}不能超过 1024 字节`]]) {
+        await field(label).setValue(value)
+        await click('保存设置')
+        expect(dialog('设置').get('[role="alert"]').text()).toContain(reason)
+        expect(requests('save')).toHaveLength(0)
+      }
+      await field(label).setValue(' 1 ')
+      await click('保存设置')
+      const key = label === '访问密码' ? 'accessPassword' : label === '访客密码' ? 'guestPassword' : 'password'
+      expect(payload('save')[key]).toBe(' 1 ')
+    })
+
+    it('普通账号保留原有空格策略，空值和过长密码分别提示', async () => {
+      state.settings = server
+      state.managementId = 'stopped'
+      await openDesk()
+      await click('账号')
+      await click('新建账号')
+      const form = dialog('新建账号')
+      await field('账号').setValue('reader')
+      await click('新建账号', form)
+      expect(form.get('[role="alert"]').text()).toContain('请输入密码')
+      await field('密码').setValue('字'.repeat(342))
+      await click('新建账号', form)
+      expect(form.get('[role="alert"]').text()).toContain('密码不能超过 1024 字节')
+      expect(requests('account?managementId=stopped')).toHaveLength(0)
+      await field('密码').setValue('  ')
+      expect(form.text()).toContain('密码只有空格')
+      await click('新建账号', form)
+      expect(payload('account?managementId=stopped').password).toBe('  ')
+    })
   })
 
   it('管理面板按打开时的服务代际请求，换代后旧响应不能污染新会话', async () => {

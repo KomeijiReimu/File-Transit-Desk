@@ -176,7 +176,7 @@ async function closeTransfers() {
         </div>
         <div class="hd-workspace">
           <HostAccess :state="state" :pending="pending" :disconnected="!!connectionError" :addresses="addresses" :origin="origin"
-            @start="start()" @stop="stop()" @select="preferred = $event" @transmit="open('transfers')" />
+            @start="start()" @stop="stop()" @select="preferred = $event" @transmit="open('transfers')" @network="openSettings()" />
           <section class="hd-library hd-pane ft-glass" :class="{ 'is-dragging': dragging }" aria-labelledby="hd-library-title">
             <div class="hd-tabs" role="group" aria-label="文件与传输">
               <h2 id="hd-library-title">共享文件<small aria-hidden="true">{{ settings.resources.length }}</small></h2>

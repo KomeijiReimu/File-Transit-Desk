@@ -34,6 +34,8 @@ const operation = ref<AccountRequest['action']>()
 const account = shallowRef<HostAccount>()
 const revoking = shallowRef<HostLink>()
 const accountActions = { create: '新建账号', reset: '重置密码', enable: '启用账号', disable: '停用账号', delete: '删除账号' }
+const approving = computed(() => operation.value === 'enable' && account.value?.status === 'pending')
+const accountAction = computed(() => operation.value ? accountActions[operation.value] : '')
 const status: Record<string, string> = { active: '正常', disabled: '已停用', pending: '待审批', deleted: '已删除' }
 const problem = ref('')
 const loading = ref(false)
@@ -87,7 +89,12 @@ async function commit() {
       if (action === 'create') request.username = username.value.trim()
       else if (account.value) request.id = account.value.id
       else return
-      if (action === 'create' || action === 'reset') request.password = password.value
+      if (action === 'create' || action === 'reset') {
+        // Ordinary accounts, unlike access settings, accept spaces verbatim.
+        if (!password.value) { problem.value = '请输入密码。'; return }
+        if (new TextEncoder().encode(password.value).length > 1024) { problem.value = '密码不能超过 1024 字节。'; return }
+        request.password = password.value
+      }
       await control.account(managementId, request)
     } else if (revoking.value) await control.revoke(managementId, revoking.value.id)
     else if (props.page === 'messages' && text.value.trim()) {
@@ -100,7 +107,22 @@ async function commit() {
   finally { pending.value = false }
   await load()
 }
-function resourceName(id: string) { return props.state.settings.resources.find(r => r.id === id)?.name || '原共享内容' }
+function linkName(link: HostLink) {
+  const name = props.state.settings.resources.find(r => r.id === link.dirId)?.name || '原共享内容'
+  return `${name} · ${link.type === 'upload' ? '收件' : '下载'}`
+}
+function expiry(link: HostLink) {
+  return link.expiresAt ? `${formatDate(link.expiresAt)} 到期` : '无到期时间'
+}
+function linkStatus(link: HostLink) {
+  if (link.revoked) return '已撤销'
+  if (link.valid) return '有效'
+  if (link.reason === 'expired') return '已过期'
+  if (link.reason === 'exhausted') return '次数已用尽'
+  if (link.reason === 'upload_quota_exhausted') return '上传容量已用尽'
+  if (link.reason === 'permission_disabled') return '访问权限已关闭'
+  return '暂不可用'
+}
 onBeforeUnmount(() => { lifetime.abort(); window.clearTimeout(timer) })
 void load()
 </script>
@@ -123,12 +145,13 @@ void load()
       <p v-if="problem && !operation && !revoking" role="alert" class="hd-error">{{ problem }}</p>
       <template v-if="inbox">
         <p class="hd-path">{{ inbox.path }}</p>
+        <p class="hd-tip">这里只显示默认收件箱中的文件。上传到其他共享文件夹的文件，请到对应文件夹查看。</p>
         <ul v-if="inbox.items?.length" class="hd-records">
           <li v-for="entry in inbox.items" :key="entry.name">
             <FileGlyph :name="entry.name" /><div><strong>{{ entry.name }}</strong><small>{{ formatBytes(entry.size) }} · {{ formatDate(entry.modifiedAt) }}</small></div>
           </li>
         </ul>
-        <p v-else class="hd-empty">还没有收到文件</p>
+        <p v-else class="hd-empty">收件箱里还没有文件</p>
         <small v-if="inbox.truncated">更多文件请在收件箱文件夹中查看。</small>
       </template>
       <template v-if="accounts">
@@ -154,13 +177,17 @@ void load()
         <h3>当前会话</h3>
         <ul v-if="activity.sessions?.length" class="hd-records">
           <li v-for="(session, index) in activity.sessions" :key="index">
-            <div><strong>{{ session.name || '访客' }}</strong><small>最近访问 {{ formatDate(session.lastSeenAt) }}</small></div>
+            <div><strong>{{ session.name?.trim() || '未命名会话' }}</strong><small>最近访问 {{ formatDate(session.lastSeenAt) }}</small></div>
           </li>
         </ul>
         <p v-else class="hd-tip">暂无会话</p>
         <h3>访问记录</h3>
         <ul v-if="activity.events?.length" class="hd-records">
-          <li v-for="(event, index) in activity.events" :key="index"><div>{{ event.detail || event.action }}<small>{{ formatDate(event.createdAt) }}</small></div></li>
+          <li v-for="(event, index) in activity.events" :key="index"><div>
+            {{ event.actionLabel && event.actionLabel !== event.action ? event.actionLabel : '访问记录' }}
+            <small v-if="event.detail && event.detail !== event.actionLabel">{{ event.detail }}</small>
+            <small>{{ formatDate(event.createdAt) }}</small>
+          </div></li>
         </ul>
         <p v-else class="hd-tip">暂无访问记录</p>
       </template>
@@ -178,26 +205,38 @@ void load()
       <template v-if="links">
         <ul v-if="links.length" class="hd-records">
           <li v-for="link in links" :key="link.id">
-            <div><strong>{{ resourceName(link.dirId) }} · {{ link.type === 'upload' ? '收件' : '下载' }}</strong>
-              <small>已使用 {{ link.uses }}{{ link.maxUses ? ` / ${link.maxUses}` : '' }} 次 · {{ formatDate(link.expiresAt) }} 到期</small></div>
-            <button v-if="link.valid" class="hd-inline hd-cancel" type="button" @click="revoking = link">撤销链接</button><small v-else>已失效</small>
+            <div :id="`hd-link-${link.id}`">
+              <strong>{{ linkName(link) }}</strong>
+              <small>{{ linkStatus(link) }} · 已使用 {{ link.uses }}{{ link.maxUses ? ` / ${link.maxUses}` : '' }} 次</small>
+              <small>{{ expiry(link) }}</small>
+            </div>
+            <button v-if="!link.revoked" class="hd-inline hd-cancel" type="button" :aria-describedby="`hd-link-${link.id}`"
+              :disabled="loading || pending" @click="revoking = link">撤销链接</button>
           </li>
         </ul>
         <p v-else class="hd-empty">暂无临时链接</p>
       </template>
     </template>
-    <HostDialog v-if="operation || revoking" :title="operation ? accountActions[operation] : '撤销链接？'" :pending="pending" @close="dismiss">
-      <form class="hd-form" @submit.prevent="commit">
+    <HostDialog v-if="operation || revoking" :title="approving ? '批准注册？' : accountAction || '撤销链接？'" :pending="pending" @close="dismiss">
+      <form class="hd-form" @submit.prevent="commit" @input="problem = ''">
         <label v-if="operation === 'create'">账号<input v-model="username" required spellcheck="false" autocomplete="off" data-initial-focus /></label>
-        <p v-else-if="account">账号：{{ account.username }}</p>
-        <label v-if="operation === 'create' || operation === 'reset'">密码<input v-model="password" type="password" autocomplete="new-password" required /></label>
+        <p v-else-if="account" id="hd-confirm-target">账号：{{ account.username }}</p>
+        <template v-if="operation === 'create' || operation === 'reset'">
+          <label>密码<input v-model="password" type="password" autocomplete="new-password" aria-required="true" /></label>
+          <small v-if="password && !password.trim() && !problem" role="status">密码只有空格，登录时也要输入相同的空格。</small>
+        </template>
         <p v-if="operation === 'delete'">删除后无法恢复。该账号会退出登录，已开始的传输可继续。</p>
         <p v-else-if="operation === 'disable' || operation === 'reset'">该账号会退出登录，已开始的传输可继续。</p>
-        <p v-if="revoking">原链接将无法继续用于{{ revoking.type === 'upload' ? '上传' : '下载' }}「{{ resourceName(revoking.dirId) }}」。</p>
+        <template v-if="revoking">
+          <div id="hd-confirm-target"><strong>{{ linkName(revoking) }}</strong><p class="hd-tip">{{ expiry(revoking) }}</p></div>
+          <p v-if="revoking.type === 'upload'">此链接将无法再接收文件。正在上传的文件可能无法保存。</p>
+          <p v-else>原分享链接和此前通过它生成的下载链接都将失效。已开始的下载可继续，但中断后无法续传。</p>
+        </template>
         <p v-if="problem || blocked" role="alert" class="hd-error">{{ problem || blocked }}</p>
         <div class="hd-actions">
           <button type="button" class="hd-button" :disabled="pending" @click="dismiss">取消</button>
-          <button class="hd-primary" :class="{ 'hd-stop': revoking || operation === 'delete' }" type="submit" :disabled="pending || loading || !available">{{ operation ? accountActions[operation] : '确认撤销' }}</button>
+          <button class="hd-primary" :class="{ 'hd-stop': revoking || operation === 'delete' }" type="submit" :disabled="pending || loading || !available"
+            :aria-describedby="revoking || account ? 'hd-confirm-target' : undefined">{{ approving ? '确认批准' : accountAction || '确认撤销' }}</button>
         </div>
       </form>
     </HostDialog>

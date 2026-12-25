@@ -6,7 +6,7 @@ import HostCode from './HostCode.vue'
 import HostCopy from './HostCopy.vue'
 import HostIcon from './HostIcon.vue'
 import type { HostState } from './control'
-import { interfaceName, isLoopback } from './sharing'
+import { isLoopback } from './sharing'
 
 const props = defineProps<{
   state: HostState
@@ -15,11 +15,15 @@ const props = defineProps<{
   addresses: string[]
   origin: string
 }>()
-defineEmits<{ start: []; stop: []; select: [origin: string]; transmit: [] }>()
+defineEmits<{ start: []; stop: []; select: [origin: string]; transmit: []; network: [] }>()
 const stopping = computed(() => props.state.stopping || ['quit', 'stop', 'stop-now'].includes(props.pending ?? ''))
 const active = computed(() => props.state.running && !stopping.value && !props.disconnected)
-const local = computed(() => isLoopback(props.origin))
-const scan = computed(() => active.value && props.origin && !local.value)
+const localHost = (host: string) => host === '::1' || isLoopback(`http://${host}`)
+const local = computed(() => active.value ? isLoopback(props.origin) : !props.state.settings.autoHost && localHost(props.state.settings.host))
+const noAddress = computed(() => active.value ? !props.origin : !props.state.interfaces?.some(ip => ip && !localHost(ip)))
+const scan = computed(() => active.value && !noAddress.value && !local.value)
+const canManage = computed(() => active.value && props.origin && props.state.settings.access === 'accounts' && props.state.settings.remoteAdmin)
+const showNetwork = computed(() => !props.disconnected && !stopping.value && (local.value || noAddress.value))
 const status = computed(() => {
   if (props.disconnected) return '连接中断'
   if (props.pending === 'quit') return '正在退出'
@@ -37,7 +41,8 @@ const intent = computed(() => {
   return '连接这台设备'
 })
 const hint = computed(() => {
-  if (!props.state.settings.autoHost && interfaceName(props.state.settings.host) === '仅本机') return '当前仅限本机访问。可在设置中更改网络。'
+  if (local.value) return '要让其他设备连接，请选择局域网地址。'
+  if (noAddress.value) return '请检查本机的网络连接。'
   if (props.state.settings.access === 'accounts') return '开启后，其他设备可登录账号访问共享内容。'
   if (props.state.settings.access === 'password') return '开启后，其他设备需输入访问密码。'
   return `开启后，同一网络中的设备无需密码即可${intent.value}。`
@@ -67,14 +72,19 @@ const hint = computed(() => {
           </div>
           <HostCopy v-if="origin" :url="origin" />
           <p v-else class="hd-tip">请检查本机的网络连接。</p>
-          <a v-if="origin && state.settings.access === 'accounts' && state.settings.remoteAdmin" :href="origin" target="_blank" rel="noopener noreferrer" class="hd-inline">
-            打开管理<HostIcon name="external" :size="15" />
-          </a>
         </template>
         <template v-else>
-          <h3>和附近的设备传文件</h3>
+          <h3>{{ local ? '仅本机可访问' : noAddress ? '暂无可用地址' : '和附近的设备传文件' }}</h3>
           <p class="hd-tip">{{ hint }}</p>
         </template>
+        <div v-if="showNetwork || canManage" class="hd-connection-actions">
+          <button v-if="showNetwork" type="button" class="hd-inline" :disabled="!!pending" @click="$emit('network')">
+            <HostIcon name="wifi" :size="16" />网络设置
+          </button>
+          <a v-if="canManage" :href="origin" target="_blank" rel="noopener noreferrer" class="hd-inline">
+            打开管理<HostIcon name="external" :size="15" />
+          </a>
+        </div>
       </div>
       <button v-if="state.stopping || pending === 'quit'" class="hd-button hd-main-action" type="button" @click="$emit('transmit')">查看传输</button>
       <button v-else class="hd-main-action" :class="state.running ? 'hd-button hd-cancel' : 'hd-primary'" type="button"

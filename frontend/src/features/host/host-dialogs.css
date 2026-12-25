@@ -71,7 +71,7 @@ body:has(.hd-dialog[open]) { overflow: hidden; }
 .hd-account-fields small strong { color: var(--ft-deep); font-weight: 700; }
 .hd-settings-body .hd-profile { display: grid; gap: 8px; padding: 12px 14px; background: var(--ft-tint); border-radius: 15px; }
 .hd-profile strong { font-size: .86rem; color: var(--ft-deep); }
-.hd-settings-body .hd-profile li { display: flex; align-items: start; justify-content: space-between; gap: 9px; padding-block: 6px; font-size: .87rem; }
+.hd-settings-body .hd-profile li { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 4px 9px; padding-block: 6px; font-size: .87rem; }
 .hd-profile li small { flex: none; }
 .hd-settings-body .hd-ips button { display: flex; align-items: center; gap: 9px; font-size: .88rem; text-align: left; padding: 10px 11px; min-height: 48px; }
 .hd-settings-foot { padding: 13px 24px 17px; border-top: 1px solid var(--ft-line); max-height: 35dvh; overflow-y: auto; }
@@ -80,6 +80,8 @@ body:has(.hd-dialog[open]) { overflow: hidden; }
 .hd-settings-foot .hd-restart-note { display: block; margin-bottom: 11px; }
 .hd-dialog .hd-path { padding: 12px 14px; background: var(--ft-tint); border-radius: 12px; }
 .host-desk .hd-management { width: min(640px, calc(100vw - 32px)); }
+.hd-management > .hd-row:not(.hd-compose) { flex-wrap: wrap; }
+.hd-management :is(.hd-inline, .hd-button, .hd-primary) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .hd-management .hd-empty { min-height: 135px; }
 .hd-management .hd-dialog { width: min(460px, calc(100vw - 32px)); }
 .hd-dialog :is(.hd-records, .hd-transfers, .hd-import-list) { margin: 14px 0; }
