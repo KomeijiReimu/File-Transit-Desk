@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict'
+import { join, sep } from 'node:path'
+import { guardLoopback } from './desktop.mjs'
+import { accessPassword } from './visitor.mjs'
+
+export const adminUsername = 'e2e-admin'
+export const button = (scope, name) => scope.getByRole('button', { name, exact: true })
+export const dialog = (page, name) => page.getByRole('dialog', { name, exact: true })
+export const resource = (page, name) => page.getByTestId('host-resource').filter({ has: button(page, name) })
+
+export async function connectDesk(page, control, root) {
+  const endpoint = await guardLoopback(page, control)
+  const api = `${control.origin}/control/api`
+  const [response] = await Promise.all([page.waitForResponse(`${api}/state`), page.goto(control.href)])
+  assert(response.ok())
+  const state = await response.json()
+  await button(page, '开启共享').waitFor()
+  assert(!new URL(page.url()).hash)
+  assert(state.settings.mode === 'quick' && state.settings.access === 'open' && !state.running)
+  assert(state.inbox.startsWith(join(root, 'data') + sep))
+  const desk = { page, api, ...endpoint, inbox: state.inbox, state, issued: 0 }
+  page.on('request', request => {
+    if (request.url() === `${api}/link`) desk.issued++
+  })
+  return desk
+}
+
+// Do not issue lifecycle writes from the harness. Observe the UI's command and
+// the matching post-command state, ignoring polls from the previous profile.
+async function transition(desk, command, trigger, matches, { localOnly = false } = {}) {
+  const { page, api, host, port } = desk
+  let acknowledged = false
+  const [write, read] = await Promise.all([
+    page.waitForResponse(response => {
+      if (response.url() !== `${api}/${command}` || response.request().method() !== 'POST') return false
+      acknowledged = response.ok()
+      return true
+    }),
+    page.waitForResponse(async response => {
+      if (!acknowledged || response.url() !== `${api}/state` || !response.ok()) return false
+      const state = await response.json().catch(() => null)
+      return state && !state.stopping && matches(state)
+    }),
+    trigger.click(),
+  ])
+  assert(write.ok() && write.request().method() === 'POST')
+  const state = await read.json()
+  if (command === 'save' && state.settings.access === 'accounts') {
+    const submitted = write.request().postDataJSON()
+    assert(submitted.remoteAdmin === !localOnly && state.settings.remoteAdmin === !localOnly)
+    if (localOnly) {
+      assert(!Object.hasOwn(submitted, 'password') && !Object.hasOwn(submitted, 'guestPassword'))
+      assert(state.adminConfigured === false && state.guestEnabled === false)
+    }
+  }
+  assert(state.settings.autoHost === false && state.settings.host === host && state.settings.port === port)
+  desk.state = state
+  return state
+}
+
+export async function configure(desk, access, { admin, guest, visitorChat = false, localOnly = false } = {}) {
+  const { page, host, port, state: previous } = desk
+  await button(page, '设置').click()
+  const form = dialog(page, '设置')
+  await button(form, '访问方式').click()
+  const modes = form.getByRole('radiogroup', { name: '访问方式' })
+  const option = modes.getByRole('radio', { name: { open: '无需密码', password: '访问密码', accounts: '账号登录' }[access], exact: true })
+  if (access === 'open') {
+    assert(await option.isChecked())
+    assert.equal(await form.locator('input[type=password]:visible').count(), 0)
+    const chat = form.getByRole('switch', { name: '允许访客发送消息', exact: true })
+    assert(!await chat.isChecked())
+    if (visitorChat) await chat.check()
+  } else {
+    // The controlled radio loads a different profile asynchronously on click.
+    if (!await option.isChecked()) await option.locator('..').click()
+    if (access === 'accounts') {
+      const remote = form.getByRole('switch', { name: '允许浏览器登录管理员账号', exact: true })
+      assert(!await remote.isChecked())
+      const username = form.getByRole('textbox', { name: '管理员账号', exact: true })
+      const secret = form.getByLabel('管理员密码', { exact: true })
+      const allowGuest = form.getByRole('switch', { name: '允许访客访问', exact: true })
+      if (localOnly) {
+        assert.equal(await username.count(), 0)
+        assert.equal(await secret.count(), 0)
+        assert(!await allowGuest.isChecked())
+      } else {
+        await remote.check()
+        await username.fill(adminUsername)
+        await secret.fill(admin)
+        await allowGuest.check()
+        await form.getByLabel('访客密码').fill(guest)
+      }
+    } else {
+      await form.getByLabel('访问密码').and(form.locator('input[type=password]')).fill(accessPassword)
+    }
+  }
+  // Switching to accounts loads a different profile, including its network
+  // defaults. Always bind the selected profile, never the outgoing one.
+  await button(form, '网络').click()
+  await form.getByRole('switch', { name: '自动选择网络' }).uncheck()
+  await form.getByLabel('本机 IP 地址', { exact: true }).fill(host)
+  await form.getByRole('spinbutton', { name: '端口' }).fill(String(port))
+  const state = await transition(desk, 'save', button(form, '保存设置'), next =>
+    next.settings.access === access && next.settings.host === host && next.settings.port === port && next.settings.autoHost === false
+    && next.running === previous.running && (access !== 'open' || Boolean(next.settings.visitorChat) === visitorChat), { localOnly })
+  await form.waitFor({ state: 'hidden' })
+  if (state.running) await checkAddress(page, desk.origin)
+  return state
+}
+
+async function checkAddress(page, origin) {
+  const address = page.getByTestId('host-address')
+  await address.waitFor()
+  assert(new URL((await address.innerText()).trim()).href === `${origin}/`)
+  await page.getByRole('heading', { name: '仅本机可访问' }).waitFor()
+  await button(page, '复制链接').waitFor()
+  assert.equal(await page.getByRole('img', { name: /二维码/ }).count(), 0)
+}
+
+export async function startSharing(desk) {
+  const { page, state: { settings }, host, port, issued } = desk
+  assert(settings.autoHost === false && settings.host === host && settings.port === port)
+  const state = await transition(desk, 'start', button(page, '开启共享'), next => next.running)
+  assert.equal(state.settings.access, settings.access)
+  await button(page, '停止共享').waitFor()
+  assert.equal(await page.getByRole('dialog').count(), 0)
+  await checkAddress(page, desk.origin)
+  assert.equal(desk.issued, issued)
+  return state
+}
+
+export async function stopSharing(desk) {
+  await transition(desk, 'stop', button(desk.page, '停止共享'), state => !state.running)
+  await button(desk.page, '开启共享').waitFor()
+}
+
+export async function pauseVisitorResource(desk, target) {
+  const row = resource(desk.page, target.name)
+  const toggle = row.getByRole('switch', { name: `共享 ${target.name}`, exact: true })
+  assert(await toggle.isChecked())
+  await toggle.click()
+  const warning = dialog(desk.page, '暂停共享这项内容？')
+  await transition(desk, 'save', button(warning, '确认暂停'), next => next.running &&
+    next.settings.resources.some(item => item.id === target.id && item.path === target.path && item.disabled === true))
+  await warning.waitFor({ state: 'hidden' })
+  await row.getByText(/已暂停/).waitFor()
+  assert(!await toggle.isChecked())
+  assert.equal(await button(row, '生成收件链接').count(), 0)
+}
+
+export async function setResource(desk, { path, name, file = false, download = false, upload = !file, edit = false }) {
+  const { page } = desk
+  const row = resource(page, name)
+  const editing = edit && await row.count() === 1
+  if (editing) await button(row, '编辑').click()
+  else await button(page, '添加共享内容').click()
+  const form = page.getByRole('dialog')
+  if (!editing) await form.getByRole('radio', { name: file ? '文件' : '文件夹', exact: true }).locator('..').click()
+  const field = form.getByLabel(file ? '文件路径' : '文件夹路径')
+  const apply = button(form, '应用')
+  if (!edit) {
+    await field.fill(`${path} `)
+    await form.getByRole('alert').waitFor()
+    assert(await apply.isDisabled())
+  }
+  await field.fill(path)
+  await form.getByLabel('显示名称').fill(name)
+  if (!file) {
+    await form.getByLabel('允许浏览和下载').setChecked(download)
+    await form.getByLabel('允许上传').setChecked(upload)
+  }
+  // Hot updates may keep the same management ID. Verify the persisted resource
+  // itself, including its access domain and both permission flags.
+  const matches = item => item.id && item.name === name && item.path === path && item.type === (file ? 'file' : 'directory')
+    && item.allowUpload === upload && item.allowDownload === (file || download)
+  const state = await transition(desk, 'save', apply, next =>
+    next.settings.access === desk.state.settings.access && next.settings.resources.some(matches))
+  await form.waitFor({ state: 'hidden' })
+  const saved = state.settings.resources.find(matches)
+  await row.waitFor()
+  if (!edit) assert.equal(await button(row, name).getAttribute('aria-pressed'), 'true')
+  return saved
+}
+
+export async function inboxLink(page, origin, name) {
+  await button(resource(page, name), '生成收件链接').click()
+  const form = dialog(page, '临时收件链接')
+  await form.getByRole('spinbutton', { name: /有效期/ }).fill('30')
+  // A successful delivery and the half-written cancellation each need a lease.
+  await form.getByRole('spinbutton', { name: '可用次数' }).fill('3')
+  const [response] = await Promise.all([
+    page.waitForResponse(new URL('/control/api/link', page.url()).href),
+    button(form, '生成链接').click(),
+  ])
+  assert(response.ok())
+  const { path } = await response.json()
+  assert(/^\/share\/[\w.~-]+$/.test(path))
+  await button(form, '复制链接').waitFor()
+  assert(await form.getByRole('textbox', { name: '临时链接' }).inputValue() === origin + path)
+  const qr = form.getByRole('img', { name: '临时收件二维码' })
+  if (new URL(origin).hostname === '127.0.0.1') assert.equal(await qr.count(), 0)
+  else {
+    await qr.evaluate(image => image.decode())
+    await qr.waitFor()
+  }
+  await button(form, '关闭').click()
+  await form.waitFor({ state: 'hidden' })
+  return path
+}

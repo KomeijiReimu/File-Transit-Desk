@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { chromium } from 'playwright'
-import { freePort, password, withDesktop } from './desktop.mjs'
+import { password, scratch, withDesktop } from './desktop.mjs'
+import { adminUsername, button, configure, connectDesk, dialog, inboxLink, resource, setResource, startSharing, stopSharing } from './control.mjs'
+import { openInbox, passwordInbox, tap } from './visitor.mjs'
+import { mobileWorkspace } from './mobile.mjs'
 
 const output = 'artifacts'
 const report = []
 const phone = { width: 390, height: 844 }
 const desktop = { width: 1440, height: 900 }
-const adminUsername = 'e2e-admin'
-const button = (page, name) => page.getByRole('button', { name, exact: true })
 const link = (page, name) => page.getByRole('link', { name, exact: true })
 const text = (page, value) => page.getByText(value, { exact: true })
 const file = (name, contents) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(contents) })
@@ -29,7 +30,7 @@ async function step(name, run) {
     return result
   } catch (error) {
     record.status = 'failed'
-    record.location = error.stack?.match(/(?:browser|desktop)\.mjs:\d+:\d+/g)
+    record.location = error.stack?.match(/(?:browser|desktop|visitor|control|mobile)\.mjs:\d+:\d+/g)
     record.timeout = error.name === 'TimeoutError'
     throw error
   } finally {
@@ -41,7 +42,7 @@ async function newPage(browser, viewport = desktop, colorScheme = 'light') {
   // A fresh profile per role; public shares must work without an account cookie.
   const page = await browser.newPage({
     viewport, isMobile: viewport === phone, hasTouch: viewport === phone,
-    locale: 'zh-CN', reducedMotion: 'reduce', colorScheme,
+    locale: 'zh-CN', reducedMotion: 'reduce', colorScheme, serviceWorkers: 'block',
   })
   monitor(page)
   return page
@@ -55,70 +56,116 @@ function monitor(page) {
   })
 }
 
-async function shot(page, name) {
+async function shot(page, name, { fullPage = true } = {}) {
   await page.evaluate(() => document.fonts.ready)
   const { width, height } = page.viewportSize()
   const scheme = await page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
   await page.locator(`html[data-theme=${scheme}]`).waitFor({ state: 'attached' })
-  const mask = [page.locator('input[type=password], [autocomplete*=password], input[readonly], .qr, [id*=qr i], [class*=qr i], canvas')]
-  if (name !== 'control-qr-fixture') mask.push(page.locator('.hd-code img'))
+  const demo = name === 'control-qr-fixture'
+  const mask = [page.locator('input[type=password], [autocomplete*=password], input[readonly], textarea[readonly]')]
+  if (!demo) mask.push(page.locator('img[alt*=二维码], .qr, [id*=qr i], [class*=qr i], canvas:not(.ft-optics canvas), .service-address-card, #picker-address-input, .hd-item-copy [title]'))
   await page.screenshot({
-    path: join(output, `${name}-${width}x${height}-${scheme}.png`), fullPage: true,
-    animations: 'disabled', caret: 'hide', mask,
+    path: join(output, `${name}-${width}x${height}-${scheme}.png`), fullPage,
+    animations: demo ? 'allow' : 'disabled', caret: 'hide', mask,
   })
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
 }
 
-async function quickInbox(browser, control) {
+async function startOpen(browser, control, root) {
   const page = await newPage(browser)
-  const [state] = await Promise.all([
-    page.waitForResponse(`${control.origin}/control/api/state`),
-    page.goto(control.href),
-  ])
-  assert(state.ok())
-  const initial = await state.json()
-  assert(initial.settings.mode === 'quick' && !initial.running)
-  await button(page, '开始共享').waitFor()
-  assert.equal(new URL(page.url()).hash, '')
+  const desk = await connectDesk(page, control, root)
   await shot(page, 'control')
   await page.setViewportSize({ width: 768, height: 1024 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await shot(page, 'control')
-
-  const port = await freePort()
-  const origin = `http://127.0.0.1:${port}`
-  await button(page, '服务设置').click()
-  const settings = page.getByRole('dialog', { name: '快速共享设置' })
-  await settings.getByLabel('监听 IP').fill('127.0.0.1')
-  await settings.getByRole('spinbutton').fill(String(port))
-  await button(settings, '保存设置').click()
-  await settings.waitFor({ state: 'hidden' })
-  await button(page, '开始共享').click()
-  await text(page, origin).waitFor()
-  await page.getByRole('heading', { name: '仅本机可访问' }).waitFor()
-  const [response] = await Promise.all([
-    page.waitForResponse(`${control.origin}/control/api/link`),
-    button(page, '生成收件链接').click(),
-  ])
-  assert(response.ok())
-  const { path } = await response.json()
-  assert(/^\/share\/[\w.~-]+$/.test(path))
-  await button(page, '复制链接').waitFor()
-  assert.equal(await page.locator('.hd-code').count(), 0)
+  await page.setViewportSize({ width: 760, height: 540 })
+  await shot(page, 'control')
+  await page.setViewportSize({ width: 1080, height: 760 })
+  await configure(desk, 'open')
+  const state = await startSharing(desk)
+  assert.equal(desk.issued, 0)
+  assert.equal(state.settings.resources.length, 1)
+  const [inbox] = state.settings.resources
+  assert(inbox.path === desk.inbox && inbox.allowUpload && !inbox.allowDownload)
   await shot(page, 'quick-local')
-  const visitor = await newPage(browser, phone)
-  await visitor.goto(origin + path)
-  await sendPublicFile(visitor, initial.inbox, file('inbox.txt', 'Quick inbox\n'))
-  await visitor.close()
-  await cancelInboxTransfer(page, origin, path, initial.inbox)
-  return { page, origin, inbox: initial.inbox }
+  return desk
 }
 
-async function checkQuickTarget(browser, root, { page, origin, inbox }) {
-  await button(page.getByRole('dialog', { name: '正在传输' }), '关闭').click()
-  await page.getByRole('button', { name: /正在传输\s*0$/ }).waitFor()
-  await button(page, '停止共享').click()
-  await button(page, '开始共享').waitFor()
+async function quickInbox(browser, { page, origin, inbox }) {
+  const path = await inboxLink(page, origin, '收件箱')
+  assert.equal(await page.getByRole('img', { name: /二维码/ }).count(), 0)
+  const visitor = await newPage(browser, phone)
+  await visitor.goto(origin + path)
+  await sendPublicFile(visitor, inbox, file('inbox.txt', 'Quick inbox\n'))
+  await visitor.close()
+  await cancelInboxTransfer(page, origin, path, inbox)
+  await button(dialog(page, '传输'), '关闭').click()
+}
+
+async function visitorMessages(browser, control, root) {
+  const host = await newPage(browser)
+  const visitor = await newPage(browser, phone)
+  try {
+    const desk = await connectDesk(host, control, root)
+    await configure(desk, 'open')
+    await startSharing(desk)
+    const chat = link(visitor, '交流')
+    const room = visitor.getByRole('region', { name: '交流', exact: true })
+    const panel = dialog(host, '消息')
+    await visitor.goto(desk.origin)
+    await button(visitor, '发送文件').waitFor()
+    assert.equal(await chat.count(), 0)
+    await visitor.goto(`${desk.origin}/chat`)
+    await visitor.waitForURL(url => url.pathname === '/files')
+    await button(visitor, '发送文件').waitFor()
+    assert.equal(await room.count(), 0)
+
+    await configure(desk, 'open', { visitorChat: true })
+    await visitor.reload()
+    await tap(chat)
+    await text(room, '还没有消息').waitFor()
+    const question = '请确认收到文件。'
+    const answer = '文件已收到。'
+    const field = { name: '消息内容', exact: true }
+    await room.getByRole('textbox', field).fill(question)
+    await tap(button(room, '发送消息'))
+    await text(room, question).waitFor()
+    await button(host, '消息').click()
+    await text(panel, question).waitFor()
+    await panel.getByRole('textbox', field).fill(answer)
+    await button(panel, '发送').click()
+    await text(panel, answer).waitFor()
+    await text(room, answer).waitFor()
+    for (const view of [room, panel]) {
+      assert.equal(await view.locator('.chat-source-ip, .message-details').count(), 0)
+      assert(!/(?:\d{1,3}\.){3}\d{1,3}|::1/.test(await view.textContent()))
+    }
+    // Only the synthetic conversation is captured, never the management URL.
+    await shot(visitor, 'visitor-chat', { fullPage: false })
+    await button(panel, '关闭').click()
+    await visitor.goto('about:blank')
+
+    await stopSharing(desk)
+    const restarted = await startSharing(desk)
+    assert(restarted.settings.visitorChat === true)
+    await visitor.goto(desk.origin)
+    await tap(chat)
+    await text(room, '还没有消息').waitFor()
+    await button(host, '消息').click()
+    await text(panel, '还没有消息').waitFor()
+    for (const view of [room, panel]) {
+      assert.equal(await text(view, question).count(), 0)
+      assert.equal(await text(view, answer).count(), 0)
+    }
+  } finally {
+    await visitor.close()
+    await host.close()
+  }
+}
+
+async function checkQuickTarget(browser, root, desk) {
+  const { page, origin, inbox } = desk
+  await stopSharing(desk)
 
   const sample = file('sample-A.txt', 'Synthetic download fixture\n')
   const source = join(root, 'source')
@@ -127,37 +174,15 @@ async function checkQuickTarget(browser, root, { page, origin, inbox }) {
   await mkdir(destination)
   await writeFile(join(source, sample.name), sample.buffer)
   const before = await readdir(inbox)
-  const selected = page.locator('.hd-items [aria-pressed=true] strong')
-
-  // Both new resources lack IDs until saved. The backend may regroup directories
-  // ahead of files; the selected target must follow D, not its former row index.
-  for (const [kind, label, path, name] of [
-    ['单文件', '文件路径', join(source, sample.name), sample.name],
-    ['目录', '目录路径', destination, 'inbox-D'],
-  ]) {
-    await button(page, '添加共享内容').click()
-    const dialog = page.getByRole('dialog', { name: '添加共享内容' })
-    await button(dialog, kind).click()
-    // Do not reinterpret the whitespace suffix as the existing file or folder.
-    await dialog.getByLabel(label).fill(`${path} `)
-    await dialog.getByRole('alert').waitFor()
-    assert(await button(dialog, '添加').isDisabled())
-    await dialog.getByLabel(label).fill(path)
-    await button(dialog, '添加').click()
-    await dialog.waitFor({ state: 'hidden' })
-    assert.equal(await selected.textContent(), name)
-  }
-  assert.deepEqual(await page.locator('.hd-items strong').allTextContents(), ['收件箱', sample.name, 'inbox-D'])
-  await button(page, '保存并启动').click()
-  await text(page, origin).waitFor()
-  assert.equal(await selected.textContent(), 'inbox-D')
-  const [response] = await Promise.all([
-    page.waitForResponse(new URL('/control/api/link', page.url()).href),
-    button(page, '生成收件链接').click(),
-  ])
-  assert(response.ok())
-  const { path } = await response.json()
-  assert(/^\/share\/[\w.~-]+$/.test(path))
+  // Each Apply now persists immediately. D must stay selected even if Go groups
+  // the directories ahead of A; verify this before the row action selects D.
+  await setResource(desk, { path: join(source, sample.name), name: sample.name, file: true })
+  await setResource(desk, { path: destination, name: 'inbox-D' })
+  assert.equal(await page.getByTestId('host-resource').count(), 3)
+  for (const name of ['收件箱', sample.name, 'inbox-D']) await resource(page, name).waitFor()
+  await startSharing(desk)
+  assert.equal(await button(resource(page, 'inbox-D'), 'inbox-D').getAttribute('aria-pressed'), 'true')
+  const path = await inboxLink(page, origin, 'inbox-D')
   const visitor = await newPage(browser, phone)
   const info = await visitor.request.get(`${origin}/t/${path.split('/').at(-1)}/info`)
   assert(info.ok())
@@ -199,9 +224,9 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
   const closed = new Promise(resolve => upload.once('close', resolve))
   try {
     upload.write(Buffer.alloc(fileSize / 2, 65))
-    await page.getByRole('button', { name: /正在传输/ }).click()
-    const panel = page.getByRole('dialog')
-    const transfer = panel.getByRole('listitem').filter({ has: text(page, fileName) })
+    await button(page, '传输').click()
+    const panel = dialog(page, '传输')
+    const transfer = panel.getByTestId('host-transfer').filter({ hasText: fileName })
     const progress = transfer.locator('progress[value]:not([value="0"])')
     await progress.waitFor()
     let quitResponse
@@ -215,11 +240,14 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
         .finally(() => { quitSettled = true })
       const [quit] = await Promise.all([
         page.waitForRequest(quitUrl),
-        button(panel, '退出程序').click(),
+        button(dialog(page, '退出文件传输台？'), '确认退出').click(),
       ])
       assert.equal(quit.method(), 'POST')
       // The quit flow must reopen the live transfer list without another click.
-      await text(panel, '传输结束后将退出。关闭列表不会中断传输。').waitFor()
+      await page.getByTestId('host-draining').filter({ hasText: '正在等待传输完成' }).first().waitFor()
+      await progress.waitFor()
+      await button(panel, '关闭').click()
+      await button(page, '传输').click()
       await progress.waitFor()
     } else {
       await shot(page, 'control-transfer-active')
@@ -230,11 +258,11 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
     const [pendingAtCancel, response] = await Promise.all([
       page.waitForRequest(cancelUrl).then(req => req.method() === 'POST' && !quitSettled),
       page.waitForResponse(cancelUrl),
-      button(transfer, '确认取消').click(),
+      button(dialog(page, '取消传输？'), '确认取消').click(),
     ])
     assert(pendingAtCancel)
     assert(response.ok())
-    if (!quitting) await text(panel, '当前没有传输任务').waitFor()
+    if (!quitting) await panel.getByTestId('host-transfers-empty').filter({ hasText: '暂无传输任务' }).waitFor()
     await closed
     assert(!deadline.aborted)
     if (quitting) {
@@ -278,18 +306,59 @@ async function qrPreview(browser) {
 
 async function tabTo(page, target) {
   await target.waitFor()
-  for (let n = 0; n < 24; n++) {
+  for (let n = 0; n < 40; n++) {
     await page.keyboard.press('Tab')
     if (await target.evaluate(el => el.matches(':focus-visible'))) return
   }
   assert.fail('Control was not reachable by keyboard')
 }
 
+// Sample only the synthetic page. The first frame showing changed button state
+// is a headless response proxy, not a device input-to-display measurement.
+async function observeOpening(start) {
+  return start.evaluateHandle(button => {
+    const lens = document.querySelector('.ft-optics .lens')
+    const label = button.innerText
+    const transforms = new Set()
+    const intervals = []
+    let frame, previous, firstResponseMs, started = false, ended = false
+    lens.addEventListener('animationstart', () => { started = true }, { once: true })
+    lens.addEventListener('animationend', () => { ended = true }, { once: true })
+    button.addEventListener('click', () => {
+      const activated = performance.now()
+      function sample(time) {
+        if (previous !== undefined) intervals.push(time - previous)
+        previous = time
+        if (firstResponseMs == null && (button.getAttribute('aria-disabled') === 'true' || button.innerText !== label)) {
+          firstResponseMs = performance.now() - activated
+        }
+        if (lens.parentElement.classList.contains('lit')) transforms.add(getComputedStyle(lens).transform)
+        frame = requestAnimationFrame(sample)
+      }
+      frame = requestAnimationFrame(sample)
+    }, { capture: true, once: true })
+    return () => {
+      cancelAnimationFrame(frame)
+      const rounded = ms => Number.isFinite(ms) ? Math.round(ms * 10) / 10 : null
+      const sorted = [...intervals].sort((a, b) => a - b)
+      const percentile = p => rounded(sorted[Math.ceil(sorted.length * p) - 1])
+      return {
+        environment: 'headless Chromium, recording WebM', firstResponseMs: rounded(firstResponseMs),
+        rafIntervalsMs: intervals.map(rounded), medianMs: percentile(.5), p95Ms: percentile(.95), maxMs: percentile(1),
+        ringAnimationStarted: started, ringAnimationEnded: ended, distinctRingTransforms: transforms.size,
+      }
+    }
+  })
+}
+
 async function exerciseQr(page) {
-  const origin = 'http://192.0.2.9:17878'
+  const origin = 'http://192.0.2.9:21990'
   const ip = '192.0.2.10'
+  const address = `http://${ip}:17878`
   const settings = {
-    mode: 'quick', host: '192.0.2.9', port: 17878,
+    mode: 'quick', access: 'open', host: '192.0.2.9', port: 17878, autoHost: false, username: '', remoteAdmin: false,
+    revision: 'demo-revision',
+    uploadMaxMB: 100, uploadMaxFileMB: 50,
     resources: [{ id: 'inbox', name: '收件箱', path: '/demo/inbox', type: 'directory', allowUpload: true, allowDownload: false }],
   }
   let running = false
@@ -307,15 +376,24 @@ async function exerciseQr(page) {
     let json = { ok: true }
     switch (action) {
       case 'exchange': json = { session: 'preview-only' }; break
-      case 'system': json = { platform: 'linux', autostartSupported: false }; break
+      case 'storage': json = { root: '/demo', portable: '/demo', system: '/demo', fixed: true, existing: true }; break
+      case 'system': json = { platform: 'linux', version: 'preview', autostartSupported: false }; break
+      case 'inbox': json = { items: [], path: '/demo/inbox', truncated: false }; break
+      case 'transfers': json = { items: [] }; break
       case 'state':
-        json = { settings, running, active: 0, interfaces: ['192.0.2.9', ip], addresses: running ? [`http://${ip}:17878`] : [] }
+        json = {
+          settings, running, stopping: false, active: 0, inbox: '/demo/inbox', adminConfigured: false, guestEnabled: false,
+          managementId: running ? 'preview-live' : 'preview-idle', interfaces: ['192.0.2.9', ip], addresses: running ? [address] : [],
+        }
         break
       case 'save': settings.host = request.postDataJSON().host; break
       case 'start': running = settings.host === ip; break
+      case 'stop': running = false; break
       case 'link':
         if (!running || request.postDataJSON().kind !== 'upload') return route.abort()
-        assert.deepEqual(request.postDataJSON(), { id: 'inbox', kind: 'upload', expected: settings.resources[0] })
+        assert.deepEqual(request.postDataJSON(), {
+          id: 'inbox', kind: 'upload', expected: settings.resources[0], managementId: 'preview-live', ttlMinutes: 30, maxUses: 3,
+        })
         links++
         json = { path: '/share/preview-only' }
         break
@@ -325,21 +403,38 @@ async function exerciseQr(page) {
   })
   await page.goto(`${origin}/control#key=preview-only`)
   assert(await page.evaluate(() => matchMedia('(prefers-reduced-motion: no-preference)').matches))
-  const binding = page.getByLabel('监听 IP')
-  await binding.waitFor()
-  // Give the opening animation and each keyboard action time on screen in the clip.
+  const start = button(page, '开启共享')
+  await start.waitFor()
+  await page.evaluate(() => document.fonts.ready)
+  // Real-time holds preserve the optical transition in both directions. Never
+  // freeze animations or use a reduced-motion screenshot as evidence of motion.
   await page.waitForTimeout(1400)
-  await tabTo(page, binding)
-  await page.keyboard.press('ArrowDown')
-  assert.equal(await binding.inputValue(), ip)
-  await tabTo(page, button(page, '保存并启动'))
-  await page.waitForTimeout(550)
+  await tabTo(page, button(page, '设置'))
   await page.keyboard.press('Enter')
-  const code = page.getByRole('img', { name: '临时收件二维码' })
+  const network = dialog(page, '设置')
+  const binding = network.getByLabel('本机 IP 地址', { exact: true })
+  await tabTo(page, binding)
+  await page.keyboard.press('Control+a')
+  await page.keyboard.type(ip, { delay: 60 })
+  assert.equal(await binding.inputValue(), ip)
+  await button(network, '保存设置').click()
+  await network.waitFor({ state: 'hidden' })
+  assert.equal(settings.host, ip)
+  await tabTo(page, start)
+  await page.waitForTimeout(550)
+  const opening = await observeOpening(start)
+  await page.keyboard.press('Enter')
+  const code = page.getByRole('img', { name: '局域网共享二维码' })
   await code.evaluate(image => image.decode())
   await code.waitFor()
-  assert.equal(links, 1)
-  await page.waitForTimeout(850)
+  assert.equal(links, 0)
+  await page.waitForTimeout(1500)
+  const motion = await opening.evaluate(stop => stop())
+  report.at(-1).motion = motion
+  await opening.dispose()
+  assert(motion.firstResponseMs !== null && motion.rafIntervalsMs.length > 0)
+  assert(motion.ringAnimationStarted && motion.ringAnimationEnded && motion.distinctRingTransforms > 1)
+  const mainQr = await code.getAttribute('src')
   await shot(page, 'control-qr-fixture')
   const dark = button(page, '深色')
   await tabTo(page, dark)
@@ -349,63 +444,81 @@ async function exerciseQr(page) {
   assert(await dark.evaluate(el => el.matches(':focus-visible')))
   await page.waitForTimeout(850)
   await page.keyboard.press('Tab')
-  assert(await button(page, '自动').evaluate(el => el.matches(':focus-visible')))
+  assert(await button(page, '跟随系统').evaluate(el => el.matches(':focus-visible')))
   assert(await code.isVisible())
-  assert.equal(links, 1)
+  assert.equal(links, 0)
   await page.waitForTimeout(550)
+  await inboxLink(page, address, '收件箱')
+  assert.equal(links, 1)
+  assert(await code.getAttribute('src') === mainQr)
+  await tabTo(page, button(page, '停止共享'))
+  await page.keyboard.press('Enter')
+  await start.waitFor()
+  await code.waitFor({ state: 'hidden' })
+  await page.waitForTimeout(1400)
 }
 
-async function startService(browser, control, root) {
+async function localAccount(browser, desk) {
+  const { page, origin } = desk
+  await configure(desk, 'accounts', { localOnly: true })
+  const username = 'desk-member'
+  const secret = password()
+  await button(page, '账号').click()
+  const accounts = dialog(page, '账号')
+  await button(accounts, '新建账号').click()
+  const create = dialog(page, '新建账号')
+  await create.getByRole('textbox', { name: '账号', exact: true }).fill(username)
+  await create.getByLabel('密码', { exact: true }).fill(secret)
+  await button(create, '新建账号').click()
+  await create.waitFor({ state: 'hidden' })
+  await text(accounts, username).waitFor()
+  await button(accounts, '关闭').click()
+
+  const state = await startSharing(desk)
+  assert(state.settings.access === 'accounts' && state.settings.remoteAdmin === false && !state.adminConfigured)
+  const web = await newPage(browser)
+  try {
+    const [response] = await Promise.all([web.waitForResponse(`${origin}/api/auth/options`), web.goto(origin)])
+    assert(response.ok())
+    const options = await response.json()
+    assert(options.accountLoginEnabled === true && options.adminLoginEnabled === false)
+    await web.getByRole('tab', { name: '账号登录', exact: true }).waitFor()
+    assert.equal(await web.getByRole('tab', { name: '管理员', exact: true }).count(), 0)
+    await login(web, username, secret, '/files')
+    const { user } = await accountSession(web, origin)
+    assert(user.role === 'user' && user.authMethod === 'account' && !user.hostGuest && user.username === username)
+    await button(web, '设置').click()
+    const settings = dialog(web, '设置')
+    await link(settings, '账号设置').waitFor()
+    assert.equal(await settings.getByRole('navigation', { name: '管理', exact: true }).count(), 0)
+    assert.equal(await settings.locator('a[href="/config"], a[href="/users"]').count(), 0)
+  } finally {
+    await web.close()
+  }
+  await stopSharing(desk)
+}
+
+async function startService(desk, root) {
   const shared = join(root, 'shared')
   const empty = join(shared, 'empty')
   await mkdir(empty, { recursive: true })
-  // The quick-mode process has exited. Only this fresh, unrecorded context
-  // redeems the new launch key and sees the service settings form.
-  const page = await newPage(browser)
+  // The mobile fixture used a separate profile. Its resources must not be
+  // substituted for the account directory after switching access methods.
   try {
-    await page.goto(control.href)
-    await button(page, '长期服务').click()
-    await text(page, '首次启动需设置管理员密码').waitFor()
-    assert(!new URL(page.url()).hash)
-
-    await button(page, '编辑收件箱').click()
-    const editor = page.getByRole('dialog', { name: '编辑共享内容' })
-    await editor.getByLabel('目录路径').fill(shared)
-    await editor.getByLabel('允许浏览和下载').check()
-    await editor.getByLabel('允许上传').check()
-    await button(editor, '应用更改').click()
-    await editor.waitFor({ state: 'hidden' })
-
-    await button(page, '保存并启动').click()
-    const form = page.getByRole('dialog', { name: '长期服务设置' })
-    const host = '127.0.0.1'
-    const port = await freePort()
-    const origin = `http://${host}:${port}`
     const admin = password()
     const guest = password()
-    await form.getByLabel('监听 IP').fill(host)
-    await form.getByRole('spinbutton', { name: '端口' }).fill(String(port))
-    await form.getByLabel('管理员账号').fill(adminUsername)
-    await form.getByLabel('管理员密码').fill(admin)
-    await form.getByRole('switch', { name: '允许普通账号 guest 登录' }).check()
-    await form.getByLabel('guest 密码').fill(guest)
-
-    // Saving refreshes state once before start. Observe the subsequent running
-    // state from the UI's own GET, without reading the credential-bearing POST.
-    const [response] = await Promise.all([
-      page.waitForResponse(async res => res.url() === `${control.origin}/control/api/state` && res.ok() && (await res.json()).running),
-      button(form, '保存并启动').click(),
-    ])
-    const { settings, adminConfigured, guestEnabled } = await response.json()
+    await configure(desk, 'accounts', { admin, guest })
+    assert(!desk.state.settings.resources.some(item => item.name === 'media-readonly' || item.name === 'mobile-inbox'))
+    // Account profiles own their resource list; never edit a visitor draft.
+    await setResource(desk, { path: shared, name: '收件箱', edit: true, download: true })
+    const { settings, adminConfigured, guestEnabled } = await startSharing(desk)
     assert(adminConfigured && guestEnabled && settings.username === adminUsername)
-    assert(settings.mode === 'server' && settings.host === host && settings.port === port)
+    assert(settings.mode === 'server' && settings.access === 'accounts')
     const directory = settings.resources.find(resource => resource.path === shared)
     assert(directory?.id && directory.type === 'directory' && directory.allowDownload && directory.allowUpload)
-    await text(page, origin).waitFor()
-    assert.equal(await link(page, '打开管理').getAttribute('href'), origin)
-    return { origin, shared, empty, dirId: directory.id, admin, guest }
+    return { origin: desk.origin, shared, empty, dirId: directory.id, admin, guest }
   } finally {
-    await page.close()
+    await desk.page.close()
   }
 }
 
@@ -445,7 +558,7 @@ async function pickEmpty(page, service) {
   await dialog.locator('#picker-address-input').fill(service.empty)
   const [listing] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === '/api/config/file-picker/list'),
-    dialog.locator('form button[type=submit]').click(),
+    button(dialog, '打开').click(),
   ])
   assert(listing.ok())
   assert.deepEqual((await listing.json()).items, [])
@@ -611,21 +724,40 @@ async function oneTimeShare(browser, admin, service, kind) {
 }
 
 async function run() {
-  process.env.TMPDIR = resolve('../../.slim/temp')
+  process.env.TMPDIR = scratch
   await mkdir(process.env.TMPDIR, { recursive: true })
   await mkdir(output, { recursive: true })
   const browser = await step('Launch Chromium', () => chromium.launch())
   try {
     await step('Offline QR fixture: keyboard, motion and theme', () => qrPreview(browser))
     await withDesktop(async (control, root) => {
-      const quick = await step('Quick mode: loopback inbox, upload and cancel from desktop', () => quickInbox(browser, control))
-      const target = await step('Quick mode: keep the selected inbox after saving mixed resources', () => checkQuickTarget(browser, root, quick))
-      await step('Quick mode: cancel an active upload while quit is draining', () =>
-        cancelInboxTransfer(quick.page, quick.origin, target.path, target.destination, { quitting: true }))
-      await quick.page.close()
+      const desk = await step('Desktop: start passwordless loopback sharing without issuing a link', () => startOpen(browser, control, root))
+      const visitor = await newPage(browser, phone)
+      await step('Visitor: private inbox, forced colors, zoom and mobile upload', () => openInbox(visitor, desk, shot))
+      await step('Desktop: inbox link, public upload and operator cancellation', () => quickInbox(browser, desk))
+      await step('Visitor: enforce access password, invalidate old session and retry', async () => {
+        await configure(desk, 'password')
+        await passwordInbox(visitor, desk.origin, shot)
+        await visitor.close()
+      })
+      const target = await step('Desktop: keep the selected inbox after saving mixed resources', () => checkQuickTarget(browser, root, desk))
+      await step('Desktop: cancel an active upload while quit is draining', () =>
+        cancelInboxTransfer(desk.page, desk.origin, target.path, target.destination, { quitting: true }))
+      await desk.page.close()
     })
     await withDesktop(async (control, root) => {
-      const service = await step('Desktop: configure and start the long-term service through the UI', () => startService(browser, control, root))
+      const desk = await step('Mobile: touch previews, read-only library and upload-only target', async () => {
+        const desk = await connectDesk(await newPage(browser), control, root)
+        const mobile = await newPage(browser, phone, 'dark')
+        try {
+          await mobileWorkspace(mobile, desk, root, shot)
+        } finally {
+          await mobile.close()
+        }
+        return desk
+      })
+      await step('Desktop: create a local account without enabling web administration', () => localAccount(browser, desk))
+      const service = await step('Desktop: configure and start account access through the UI', () => startService(desk, root))
       const admin = await newPage(browser)
       await step('Administrator: browse and select an empty directory', () => pickEmpty(admin, service))
       const guest = await newPage(browser, phone, 'dark')
@@ -635,7 +767,10 @@ async function run() {
       await step('Personal account: password change notice and new login', () => changePassword(browser, admin, service, guestId))
       await step('Anonymous: use a single-use download', () => oneTimeShare(browser, admin, service, 'download'))
       await step('Anonymous: use a single-use upload', () => oneTimeShare(browser, admin, service, 'upload'))
+      await admin.close()
     })
+    await step('Visitor: opt-in chat, two-way messages without IPs and restart cleanup', () =>
+      withDesktop((control, root) => visitorMessages(browser, control, root)))
   } finally {
     await browser.close()
   }
@@ -643,7 +778,7 @@ async function run() {
 
 run().catch(async error => {
   if (report.at(-1)?.status !== 'failed') {
-    report.push({ name: 'Fixture setup or teardown', status: 'failed', location: error.stack?.match(/(?:browser|desktop)\.mjs:\d+:\d+/g) })
+    report.push({ name: 'Fixture setup or teardown', status: 'failed', location: error.stack?.match(/(?:browser|desktop|control|visitor|mobile)\.mjs:\d+:\d+/g) })
     await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2)).catch(() => {})
   }
   console.error('Browser regression failed. See the sanitized report and screenshots.')
