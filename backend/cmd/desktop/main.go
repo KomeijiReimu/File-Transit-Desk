@@ -122,13 +122,19 @@ func run() error {
 			log.Print("无法打开窗口，请使用 -no-open 在本机浏览器中打开控制中心。")
 		}
 	}
+	wait := func() error { return waitControl(ctx, httpd, done) }
 	if !*noOpen {
 		_ = os.Remove(filepath.Join(private, "reopen"))
 		cleanup := startTray(open, quit)
 		defer cleanup()
 		go watchReopen(ctx, private, desk, open)
+		return runControlApp(open, quit, wait)
 	}
 	go open()
+	return wait()
+}
+
+func waitControl(ctx context.Context, httpd *http.Server, done <-chan error) error {
 	select {
 	case err := <-done:
 		return err

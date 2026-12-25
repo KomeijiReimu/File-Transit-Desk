@@ -2,18 +2,9 @@ name: Packages
 
 on:
   push:
-    branches: ['**'] # Tags enter through release.yml only.
-    paths:
-      - '.github/workflows/packages.yml'
-      - '.github/workflows/release.yml'
-      - 'backend/**'
-      - 'frontend/**'
-      - 'packaging/**'
-      - 'scripts/smoke-desktop.py'
-      - 'scripts/smoke-image.sh'
-      - 'scripts/hash-admin-password.py'
-      - 'LICENSE'
-      - '!**/*.md'
+    # A candidate needs packages for its exact SHA, even after an Android-only fix.
+    # Feature branches use CI; tags enter through release.yml only.
+    branches: [master, 'candidate/**']
   workflow_dispatch:
     inputs:
       windows_arm64:
@@ -117,7 +108,11 @@ jobs:
         working-directory: backend
         run: |
           go test -count=1 -v ./internal/server ./internal/host \
-            -run '^Test(UploadTempCleanupRequiresOwnership|UploadTempQuickModeOnlyCleansOwnHandle|UploadRejectsReplacedStagingFileAtCommit|StartupUploadTempCleanupHonorsRetention|UploadPublicationAvoidsStagingNames|RawUploadAtomicReceiptAndAudits|HostInterruptedSave|HostSaveRollbackAndExplicitEmpty)$'
+            -run '^Test(UploadTempCleanupRequiresOwnership|UploadTempCleanupCancellationAndActiveTemp|UploadTempQuickModeOnlyCleansOwnHandle|UploadRejectsReplacedStagingFileAtCommit|StartupUploadTempCleanupHonorsRetention|UploadPublicationAvoidsStagingNames|MultipartRollbackOnlyRemovesOwnPublications|RawUploadAtomicReceiptAndAudits|HostInterruptedSave|HostSaveRollbackAndExplicitEmpty|HostHeadlessProfile)$'
+      - name: Verify the native AppKit launch, reopen and quit callbacks
+        if: matrix.system == 'darwin'
+        working-directory: backend
+        run: go test -count=1 -v ./cmd/desktop -run '^TestMacOSControlReopen$'
       - name: Sign Windows executable and verify timestamp
         id: authenticode
         if: matrix.system == 'windows' && matrix.sign && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected
