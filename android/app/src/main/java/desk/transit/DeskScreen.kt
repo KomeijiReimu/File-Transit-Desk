@@ -34,8 +34,22 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 internal const val Loopback = "127.0.0.1"
+
+// Desk.link also uses the first advertised origin. Never encode a stale listener
+// or an address that is no longer on a Wi-Fi interface. Loopback is copy-only.
+private val DeskState.currentAddress: String?
+    get() {
+        if (!ready || !running || starting || stopping || host.isBlank() || port !in 1..65535) return null
+        if (host != Loopback && (networkHint != null || host !in interfaces)) return null
+        val authority = if (':' in host) "[$host]:$port" else "$host:$port"
+        return addresses.firstOrNull()?.takeIf { value ->
+            val origin = value.trimEnd('/')
+            origin == "http://$authority" || origin == "https://$authority"
+        }
+    }
+
 internal val DeskState.canLink: Boolean
-    get() = ready && running && !busy && !stopping && !importing && addresses.isNotEmpty()
+    get() = !busy && !importing && currentAddress != null
 
 @Composable
 fun DeskScreen(state: DeskState, actions: DeskActions) {
@@ -62,7 +76,11 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                     val copied = copyLink(context, value)
                     scope.launch {
                         messages.currentSnackbarData?.dismiss()
-                        messages.showSnackbar(if (copied) "已复制共享链接" else "复制失败，请重试。")
+                        messages.showSnackbar(when {
+                            !copied -> "复制失败，请重试。"
+                            state.host == Loopback -> "已复制本机地址"
+                            else -> "已复制共享链接"
+                        })
                     }
                 },
             )
@@ -142,7 +160,7 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                 }
             }
             link != null && state.running && !state.stopping -> key(link) {
-                TemporaryLink(link, state.host == Loopback, actions::dismissLink)
+                TemporaryLink(link, state, actions::dismissLink)
             }
             state.importFolder != null -> ImportSelection(state, actions)
             addFiles -> AddFiles(state, actions) { addFiles = false }
@@ -176,7 +194,7 @@ private fun ConnectionCard(
     val field = LocalField.current
     val colors = field.colors
     val sharing = state.running && !state.stopping
-    val address = state.addresses.firstOrNull()?.takeIf { sharing && state.ready && it.isNotBlank() }
+    val address = state.currentAddress
     val local = state.host == Loopback
     val status = when {
         state.starting -> "正在开启"
@@ -202,41 +220,56 @@ private fun ConnectionCard(
                     color = signal, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
             }
         }
-        ConnectionScene(address)
+        ConnectionScene(address.takeUnless { local })
         val title = when {
             state.draining && state.active > 0 -> "正在等待传输完成"
             state.stopping -> "正在停止共享"
             !state.ready -> if (state.error == null) "正在准备共享" else "无法读取共享状态"
             state.starting -> "正在开启共享"
+            sharing && address == null -> "共享地址暂不可用"
             local -> "仅本机可访问"
-            sharing && address == null -> "正在获取共享地址"
-            sharing -> "同一网络下扫码连接"
+            address != null -> "同一网络下扫码连接"
             state.networkHint != null -> "局域网不可用"
             else -> "和附近的设备传文件"
         }
         Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
         if (address != null) {
-            Row(Modifier.clip(FieldShape).clickable(role = Role.Button, onClickLabel = "复制共享链接") { copy(address) }
-                .heightIn(min = 48.dp).padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(address.removePrefix("http://").removePrefix("https://").trimEnd('/'),
-                    Modifier.weight(1f, fill = false), color = colors.primary,
-                    style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center)
-                Glyph(Symbol.Copy, colors.primary, 16.dp)
+            if (local) {
+                val hint = when {
+                    state.active > 0 -> "传输完成后，可在网络设置中选择 Wi-Fi 地址。"
+                    state.interfaces.none { it != Loopback } -> "要连接其他设备，请先连接 Wi-Fi，再更改网络设置。"
+                    else -> "要连接其他设备，请在网络设置中选择 Wi-Fi 地址。"
+                }
+                Text(hint, Modifier.padding(top = 5.dp), style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
+            }
+            BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                if (local && (maxWidth < 300.dp || LocalDensity.current.fontScale > 1.15f)) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CopyAddress(address, local, copy)
+                        DeskButton("网络设置", icon = Symbol.Wifi, style = ButtonStyle.Quiet, onClick = network)
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CopyAddress(address, local, copy, Modifier.weight(1f, fill = false))
+                        if (local) DeskButton("网络设置", icon = Symbol.Wifi, style = ButtonStyle.Quiet, onClick = network)
+                    }
+                }
             }
             Spacer(Modifier.height(5.dp))
         } else {
             val hint = when {
                 state.draining && state.active > 0 -> "所有文件传完后将自动停止共享。"
-                state.stopping || !state.ready || state.starting || sharing -> null
+                state.stopping || !state.ready || state.starting -> null
                 state.networkHint != null -> state.networkHint
-                local -> "其他设备无法连接。要与附近的设备传文件，请更改网络设置。"
+                sharing -> "请刷新地址，或在网络设置中重新选择。"
+                local -> "要连接其他设备，请在网络设置中选择 Wi-Fi 地址。"
                 state.passwordRequired -> "开启共享后，同一网络中的设备需输入访问密码才能访问。"
                 else -> "开启后，同一网络中的设备无需密码即可收发文件。"
             }
             if (hint != null) Text(hint, Modifier.padding(top = 5.dp), style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
-            if (!state.stopping && !sharing && (local || state.networkHint != null)) {
+            if (!state.stopping && !state.starting && (local || sharing || state.networkHint != null)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     DeskButton("网络设置", icon = Symbol.Wifi, style = ButtonStyle.Quiet, onClick = network)
                     Tool("刷新地址和文件列表", Symbol.Refresh, !state.busy, onClick = actions::refresh)
@@ -265,6 +298,20 @@ private fun ConnectionCard(
 }
 
 @Composable
+private fun CopyAddress(address: String, local: Boolean, copy: (String) -> Unit, modifier: Modifier = Modifier) {
+    val color = MaterialTheme.colorScheme.primary
+    Row(modifier.testTag("copy-address").clip(FieldShape)
+        .clickable(role = Role.Button, onClickLabel = if (local) "复制本机地址" else "复制共享链接") { copy(address) }
+        .heightIn(min = 48.dp).padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(address.removePrefix("http://").removePrefix("https://").trimEnd('/'),
+            Modifier.weight(1f, fill = false), color = color,
+            style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center)
+        Glyph(Symbol.Copy, color, 16.dp)
+    }
+}
+
+@Composable
 private fun ImportSheet(state: DeskState, actions: DeskActions, accept: () -> Unit) {
     DeskSheet("导入其他应用分享的 ${state.pending} 个文件？", dismiss = actions::rejectShare) {
         Hint(when {
@@ -281,13 +328,24 @@ private fun ImportSheet(state: DeskState, actions: DeskActions, accept: () -> Un
 }
 
 @Composable
-private fun TemporaryLink(link: String, local: Boolean, dismiss: () -> Unit) {
+private fun TemporaryLink(link: String, state: DeskState, dismiss: () -> Unit) {
     val context = LocalContext.current
+    val address = state.currentAddress
+    val current = address != null && link.startsWith(address.trimEnd('/') + "/")
     var copied by remember { mutableStateOf<Boolean?>(null) }
     DeskSheet("临时链接", dismiss = dismiss, secure = true) {
-        QrTile(link, "临时链接二维码", Modifier.align(Alignment.CenterHorizontally)
-            .widthIn(max = 256.dp).fillMaxWidth().aspectRatio(1f))
-        Hint(if (local) "仅限本机，其他设备扫码也无法访问。" else "请只把二维码或链接发给信任的人。")
+        if (!current) {
+            Hint("共享地址已不可用。请检查网络设置后重新生成链接。", error = true)
+            DeskButton("返回", Modifier.fillMaxWidth(), onClick = dismiss)
+            return@DeskSheet
+        }
+        if (state.host == Loopback) {
+            Hint("此链接仅限本机访问。要发送给其他设备，请在网络设置中选择 Wi-Fi 地址后重新生成链接。")
+        } else {
+            QrTile(link, "临时链接二维码", Modifier.align(Alignment.CenterHorizontally)
+                .widthIn(max = 256.dp).fillMaxWidth().aspectRatio(1f))
+            Hint("请只把二维码或链接发给信任的人。")
+        }
         if (copied == false) Hint("复制失败，请重试。", error = true)
         DeskButton(if (copied == true) "已复制" else "复制链接", Modifier.fillMaxWidth()
             .semantics { liveRegion = LiveRegionMode.Polite }, Symbol.Copy) { copied = copyLink(context, link) }

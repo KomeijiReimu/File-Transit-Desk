@@ -8,18 +8,23 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.view.KeyEvent
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -37,12 +42,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 import mobile.Mobile
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class QuickTransferTest {
+    companion object {
+        // Run before the Compose activity rule can launch the application.
+        @BeforeClass @JvmStatic fun requireEmulator() {
+            check(Build.HARDWARE in setOf("ranchu", "goldfish") && "x86_64" in Build.SUPPORTED_ABIS)
+        }
+    }
+
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
 
     private val app get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as DeskApplication
@@ -67,6 +80,7 @@ class QuickTransferTest {
         EXPORT_PICK, EXPORT_BYTES, EXPORT_CLEANUP,
         VISIT, PASSWORD, OPEN_ACCESS, LIMITS, LIVE_FILES, IMMEDIATE_STOP, LEGACY_INBOX,
         NETWORK, VISITOR_SCREEN, INBOX_SCREEN, ACTIVITY, FILE_CONTROLS, SHARE_INCOMING, SAF_FOLDER, VISITOR_CHAT,
+        LOOPBACK_UI, LOCAL_LINK, DARK_MODE, RESTORE_THEME,
     }
 
     private enum class Failure {
@@ -209,6 +223,94 @@ class QuickTransferTest {
         ui.waitForIdle()
     }
 
+    private fun assertLoopbackCard() {
+        check(state.running && !state.stopping && state.host == "127.0.0.1" && state.addresses == listOf(base))
+        ui.onNodeWithText("共享中").assertIsDisplayed()
+        ui.onNodeWithText("仅本机可访问").assertIsDisplayed()
+        val copy = ui.onNodeWithTag("copy-address").assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+        copy.assert(hasText(base.removePrefix("http://"), substring = true))
+        check(copy.fetchSemanticsNode().config[SemanticsActions.OnClick].label == "复制本机地址")
+        ui.onNodeWithText("网络设置").assertIsEnabled().assertHasClickAction()
+    }
+
+    private fun assertNoQr() {
+        ui.onNodeWithContentDescription("局域网共享二维码", useUnmergedTree = true).assertDoesNotExist()
+        ui.onNodeWithContentDescription("临时链接二维码", useUnmergedTree = true).assertDoesNotExist()
+        ui.onNodeWithText("同一网络下扫码连接", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    private fun checkNoQrWhileVisible(anchor: () -> Unit) {
+        // QrTile generates the bitmap on Dispatchers.Default, outside Compose's
+        // test clock. Require the expected screen across several real frames.
+        val begin = SystemClock.elapsedRealtime()
+        var observations = 0
+        ui.waitUntil(timeoutMillis = 10_000) {
+            anchor()
+            assertNoQr()
+            observations += 1
+            observations >= 3 && SystemClock.elapsedRealtime() - begin >= 1_500
+        }
+    }
+
+    private fun copyLoopbackAddress() {
+        assertLoopbackCard()
+        assertNoQr()
+        val clipboard = checkNotNull(app.getSystemService(ClipboardManager::class.java))
+        val changed = AtomicBoolean(false)
+        val listener = ClipboardManager.OnPrimaryClipChangedListener { changed.set(true) }
+        clipboard.addPrimaryClipChangedListener(listener)
+        try {
+            ui.onNodeWithTag("copy-address").performClick()
+            ui.waitUntil(timeoutMillis = 5_000) { changed.get() }
+            val clip = checkNotNull(clipboard.primaryClip)
+            check(clip.itemCount == 1 && clip.getItemAt(0).text?.toString() == base)
+            if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip()
+        } finally {
+            clipboard.removePrimaryClipChangedListener(listener)
+        }
+    }
+
+    private val appearance get() = app.getSharedPreferences("desk.appearance", Context.MODE_PRIVATE)
+    private fun darkPreference(): Boolean? = if (appearance.contains("dark")) appearance.getBoolean("dark", false) else null
+
+    private fun setAppearance(dark: Boolean?) {
+        // Opening the inbox can scroll the settings button out of composition.
+        if (ui.onAllNodesWithTag("visitor-settings").fetchSemanticsNodes().isEmpty()) {
+            ui.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+        }
+        ui.onNodeWithTag("visitor-settings").performClick()
+        ui.onNodeWithText("外观").performScrollTo().performClick()
+        val choice = when (dark) {
+            true -> "深色"
+            false -> "浅色"
+            null -> "跟随系统"
+        }
+        ui.onNodeWithText(choice).assertIsDisplayed().performClick()
+        ui.onNodeWithText(choice).assertIsSelected()
+        check(darkPreference() == dark)
+        ui.onNodeWithContentDescription("关闭").performClick()
+        ui.onNodeWithText("减少动态效果").assertDoesNotExist()
+    }
+
+    private fun checkDarkPixels(image: Bitmap) {
+        // Sample the actual app, excluding system bars. A selected radio button
+        // alone does not prove that the captured window adopted the dark palette.
+        val pixels = checkNotNull(image.copy(Bitmap.Config.ARGB_8888, false))
+        try {
+            var dark = 0
+            var bright = 0
+            for (row in 2..17) for (col in 1..19) {
+                val color = pixels.getPixel(pixels.width * col / 20, pixels.height * row / 20)
+                val level = (Color.red(color) * 3 + Color.green(color) * 6 + Color.blue(color)) / 10
+                if (level < 115) dark++
+                if (level > 145) bright++
+            }
+            check(dark > 180 && bright > 0)
+        } finally {
+            pixels.recycle()
+        }
+    }
+
     // Include the actual settings dialog and app window, but only on an
     // emulator with our app in front, synthetic data and a loopback listener.
     private fun screenshot(name: String) {
@@ -220,8 +322,17 @@ class QuickTransferTest {
         }
         check(state.host == "127.0.0.1" && !state.autoHost && state.link == null && !state.passwordRequired)
         check(state.addresses.all { it == base } && state.interfaces.all { it == "127.0.0.1" || it.startsWith("10.0.2.") })
+        check(state.exportFolder == null && state.importFolder == null && state.error == null)
+        check(state.files.single().name == "fixture.txt" && state.sessions.isEmpty() && state.messages.isEmpty())
+        when (name) {
+            "compose", "visitor" -> check(cycle == 1 && state.running && state.incoming.isEmpty())
+            "inbox" -> check(cycle == 5 && state.canStart && darkPreference() == true &&
+                state.incoming.sorted() == List(5) { "inbound-$it.txt" })
+            else -> error("Unexpected capture")
+        }
         val image = checkNotNull(automation.takeScreenshot())
         try {
+            if (name == "inbox") checkDarkPixels(image)
             File(app.filesDir, "acceptance-$name.png").outputStream().use {
                 check(image.compress(Bitmap.CompressFormat.PNG, 100, it))
             }
@@ -492,6 +603,13 @@ class QuickTransferTest {
         desk.link(id)
         await { !state.busy && state.link != null }
         val link = checkNotNull(state.link)
+        if (cycle == 1 && currentPhase == Phase.UPLOAD_TOKEN) step(Phase.LOCAL_LINK) {
+            ui.waitUntil(timeoutMillis = 5_000) { ui.onAllNodesWithText("复制链接").fetchSemanticsNodes().isNotEmpty() }
+            checkNoQrWhileVisible {
+                check(state.link == link && state.host == "127.0.0.1")
+                ui.onNodeWithText("复制链接").assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+            }
+        }
         desk.dismissLink()
         check(link.startsWith("$base/share/"))
         val endpoint = "/t/" + link.removePrefix("$base/share/")
@@ -711,6 +829,11 @@ class QuickTransferTest {
             await { state.canStart && state.autoHost && state.port == 17879 && state.host != "127.0.0.1" }
             desk.setNetwork("127.0.0.1", 17878)
             await { state.canStart && state.host == "127.0.0.1" && !state.autoHost && state.port == 17878 }
+            checkNoQrWhileVisible {
+                ui.onNodeWithText("开启共享").assertIsDisplayed().assertIsEnabled()
+                ui.onNodeWithText("仅本机可访问").assertIsDisplayed()
+                ui.onNodeWithTag("copy-address").assertDoesNotExist()
+            }
         }
         probeStorage()
         step(Phase.IMPORT) { importFixture() }
@@ -747,7 +870,10 @@ class QuickTransferTest {
                 request("/api/config", status = 404)
             }
             if (round == 0) {
-                step(Phase.SCREENSHOT) { screenshot("compose") }
+                step(Phase.SCREENSHOT) {
+                    checkNoQrWhileVisible(::assertLoopbackCard)
+                    screenshot("compose")
+                }
                 step(Phase.VISITOR_SCREEN) {
                     val previousFiles = state.files
                     ui.onNodeWithTag("visitor-settings").performClick()
@@ -757,6 +883,8 @@ class QuickTransferTest {
                     ui.onNodeWithText("停止共享").assertIsEnabled()
                     check(state.running && state.files == previousFiles && state.host == "127.0.0.1" && !state.autoHost)
                 }
+                // Copy only after both captures, never capture the clipboard overlay.
+                step(Phase.LOOPBACK_UI) { copyLoopbackAddress() }
                 checkVisitorAccess()
             }
             previous?.let { old ->
@@ -820,7 +948,16 @@ class QuickTransferTest {
         }
         report.appendText("completed=5\n")
         checkSharedCopy()
-        checkInboxExport()
+        val original = darkPreference()
+        try {
+            step(Phase.DARK_MODE) {
+                setAppearance(false)
+                setAppearance(true)
+            }
+            checkInboxExport()
+        } finally {
+            step(Phase.RESTORE_THEME) { setAppearance(original) }
+        }
         step(Phase.SAF_FOLDER) { checkFolderAccess(app) }
     }
 }
