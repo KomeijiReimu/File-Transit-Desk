@@ -1,5 +1,6 @@
 """Native packaging helpers. Run from the repository root on a clean checkout."""
 
+from contextlib import contextmanager, nullcontext
 import gzip
 import hashlib
 import json
@@ -68,6 +69,55 @@ def build_version():
     return "dev-" + sha[:12]
 
 
+@contextmanager
+def windows_icon(stage, arch):
+    target, machine = {"amd64": ("x86_64", 0x8664), "arm64": ("aarch64", 0xAA64)}[arch]
+    prefixed = f"{target}-w64-mingw32-gcc"
+    compiler = prefixed if shutil.which(prefixed) else "gcc"
+    triple = subprocess.check_output([compiler, "-dumpmachine"], text=True).strip()
+    if not triple.startswith(target + "-") or "mingw" not in triple:
+        raise SystemExit(f"Native {target} MinGW required; found {triple}")
+    # Prefer the selected compiler's own binutils, then validate the actual COFF target.
+    bindir = str(Path(shutil.which(compiler) or compiler).parent)
+    windres = (shutil.which(f"{triple}-windres", path=bindir) or shutil.which("windres", path=bindir)
+               or shutil.which(f"{triple}-windres") or shutil.which("windres"))
+    if not windres:
+        raise SystemExit(f"Missing windres for {triple}")
+
+    icon = Path("packaging/icons/FileTransitDesk.ico").resolve(strict=True)
+    rc = stage / "app.rc"
+    resource = Path(f"backend/cmd/desktop/resource_windows_{arch}.syso").absolute()
+    # Reserve exclusively: never overwrite or clean up a user's pre-existing object.
+    resource.touch(exist_ok=False)
+    try:
+        rc.write_text(f'1 ICON "{icon.as_posix()}"\n', encoding="utf-8")
+        subprocess.run([windres, "-J", "rc", "-O", "coff", "-i", rc.name, "-o", str(resource)],
+                       cwd=stage, check=True)
+        with resource.open("rb") as obj:
+            if int.from_bytes(obj.read(2), "little") != machine:
+                raise SystemExit(f"Unexpected windres architecture; expected {arch}")
+        yield compiler
+    finally:
+        resource.unlink(missing_ok=True)
+        rc.unlink(missing_ok=True)
+
+
+def require_windows_gui(exe):
+    # Both native Windows targets use PE32+. Check the actual linker output,
+    # including the copy extracted from the final (possibly signed) ZIP.
+    with exe.open("rb") as stream:
+        dos = stream.read(64)
+        if len(dos) != 64 or dos[:2] != b"MZ":
+            raise SystemExit("Invalid Windows executable")
+        stream.seek(int.from_bytes(dos[0x3C:0x40], "little"))
+        header = stream.read(24)  # PE signature and COFF file header
+        optional = stream.read(int.from_bytes(header[20:22], "little"))
+    if header[:4] != b"PE\0\0" or optional[:2] != b"\x0b\x02" or len(optional) < 70:
+        raise SystemExit("Invalid PE32+ optional header")
+    if int.from_bytes(optional[68:70], "little") != 2:  # IMAGE_SUBSYSTEM_WINDOWS_GUI
+        raise SystemExit("Windows executable must use the GUI subsystem")
+
+
 def build():
     check_web(Path("backend/web/dist"))
     version = build_version()
@@ -80,16 +130,6 @@ def build():
         system, arch, system, arch, "1"
     ):
         raise SystemExit(f"Expected native CGO {system}/{arch}: {go}")
-    if system == "windows":
-        compiler = "gcc"
-        if arch == "arm64" and shutil.which("aarch64-w64-mingw32-gcc"):
-            compiler = "aarch64-w64-mingw32-gcc"
-        triple = subprocess.check_output([compiler, "-dumpmachine"], text=True).strip()
-        expected = "aarch64" if arch == "arm64" else "x86_64"
-        if not triple.startswith(expected + "-") or "mingw" not in triple:
-            raise SystemExit(f"Native {expected} MinGW required; found {triple}")
-        os.environ["CC"] = compiler
-
     stage = Path(tempfile.mkdtemp(prefix="desk-", dir=os.environ["RUNNER_TEMP"]))
     exe = stage / ("FileTransitDesk.exe" if system == "windows" else "FileTransitDesk")
     suffix = {"darwin": "dmg", "windows": "zip", "linux": "tar.gz"}[system]
@@ -100,20 +140,29 @@ def build():
         app = stage / "FileTransitDesk.app"
         exe = app / "Contents/MacOS/FileTransitDesk"
         exe.parent.mkdir(parents=True)
+        icon = app / "Contents/Resources/FileTransitDesk.icns"
+        icon.parent.mkdir()
+        shutil.copyfile("packaging/icons/FileTransitDesk.icns", icon)
         numeric = re.match(r"v(\d+\.\d+\.\d+)", version)
         with (app / "Contents/Info.plist").open("wb") as info:
             plistlib.dump({
                 "CFBundleIdentifier": "org.filetransitdesk.desktop",
                 "CFBundleExecutable": exe.name,
+                "CFBundleIconFile": icon.name,
                 "CFBundleName": "File Transit Desk",
                 "CFBundlePackageType": "APPL",
                 "CFBundleShortVersionString": numeric[1] if numeric else "0.0.0",
                 "CFBundleVersion": numeric[1] if numeric else "1",
             }, info)
-    # Keep the Windows console subsystem: headless startup writes to stdout.
-    subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
-                    "-tags", "embedweb", "-ldflags", f"-X main.version={version}", "-o", str(exe), "./cmd/desktop"],
-                   cwd="backend", check=True)
+    ldflags = f"-X main.version={version}"
+    if system == "windows":
+        ldflags += " -H=windowsgui"
+    with windows_icon(stage, arch) if system == "windows" else nullcontext() as compiler:
+        subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
+                        "-tags", "embedweb", "-ldflags", ldflags, "-o", str(exe), "./cmd/desktop"],
+                       cwd="backend", check=True, env={**os.environ, "CC": compiler} if compiler else None)
+    if system == "windows":
+        require_windows_gui(exe)
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
         print(f"EXE={exe}\nPACKAGE={package}", file=output)
 
@@ -127,7 +176,8 @@ def archive():
             for path in files:
                 archive.writestr(zipfile.ZipInfo(path.name), path.read_bytes(), zipfile.ZIP_DEFLATED)
     elif package.suffix == ".gz":
-        with package.open("xb") as raw, gzip.GzipFile(fileobj=raw, mtime=0) as gz, \
+        files.append(Path("frontend/public/workbench-mark.svg"))
+        with package.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz, \
                 tarfile.open(fileobj=gz, mode="w") as archive:
             for path in files:
                 info = tarfile.TarInfo(path.name)
@@ -138,6 +188,7 @@ def archive():
     else:
         app = exe.parents[2]
         allowed = {"Contents", "Contents/Info.plist", "Contents/MacOS", "Contents/MacOS/FileTransitDesk",
+                   "Contents/Resources", "Contents/Resources/FileTransitDesk.icns",
                    "Contents/_CodeSignature", "Contents/_CodeSignature/CodeResources"}
         for path in app.rglob("*"):
             if path.is_symlink() or path.relative_to(app).as_posix() not in allowed:
@@ -180,6 +231,7 @@ def archived_version(package, root):
         exe = root / "FileTransitDesk.exe"
         with zipfile.ZipFile(package) as archive:
             exe.write_bytes(archive.read(exe.name))
+        require_windows_gui(exe)
     else:
         exe = root / "FileTransitDesk"
         with tarfile.open(package, "r:gz") as archive:

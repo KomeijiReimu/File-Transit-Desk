@@ -173,6 +173,8 @@ jobs:
         run: bash -n scripts/dev.sh
       - name: Test password helper script
         run: python -m unittest discover -s scripts -p 'test*.py'
+      - name: Check desktop icon packaging and archive rules
+        run: python -B -m unittest discover -s packaging -p 'test*.py'
       - name: Validate Linux launcher and development port forwarding
         run: python scripts/check-dev-launchers.py
       - name: Check whitespace errors

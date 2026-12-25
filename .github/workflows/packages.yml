@@ -93,6 +93,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          fetch-depth: ${{ matrix.system == 'linux' && matrix.arch == 'amd64' && '0' || '1' }}
       - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -112,7 +113,12 @@ jobs:
       - name: Verify the native AppKit launch, reopen and quit callbacks
         if: matrix.system == 'darwin'
         working-directory: backend
-        run: go test -count=1 -v ./cmd/desktop -run '^TestMacOSControlReopen$'
+        run: go test -count=1 -v ./cmd/desktop -run '^TestMacOSControl'
+      - name: Verify idle shutdown, interrupted transfers and recovery on the native network stack
+        working-directory: backend
+        run: |
+          go test -count=1 -v ./internal/host -run '^Test(DrainIdleConnections|DrainSlowRange|StopNowUpgradesStalledUpload|DeskApplyRotatesVisitor|DeskPause|VisitorLiveResources|VisitorLiveDuringUpload|HostRunningResourceRebind|LocalAdminAccountService)$'
+          go test -count=1 -v ./cmd/desktop -run '^Test(ControlSetupAndInbox|RevealOnlySavedDirectories|Storage)'
       - name: Sign Windows executable and verify timestamp
         id: authenticode
         if: matrix.system == 'windows' && matrix.sign && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected
@@ -134,6 +140,48 @@ jobs:
         run: bash packaging/sign-macos.sh app
       - name: Smoke actual binary in clean state (SQLite, upload, download, restart)
         run: '"$PY" scripts/smoke-desktop.py "$EXE"'
+      - name: Verify desktop upgrade, private shares and offline rollback
+        if: matrix.system == 'linux' && matrix.arch == 'amd64'
+        timeout-minutes: 6
+        env:
+          PREVIOUS: e22af7e5030aa03a08ab0fa40637c9b908eb8018
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$PREVIOUS" HEAD
+          old=$(mktemp -d "$RUNNER_TEMP/ftd-desktop.XXXXXXXX")
+          git archive "$PREVIOUS" backend | tar -x -C "$old"
+          # The control protocol test exercises Go, not the web client. Bundle
+          # the same static assets so each binary can serve its control page.
+          cp -R backend/web/dist "$old/backend/web/"
+          go build -C "$old/backend" -mod=readonly -tags embedweb -o "$old/previous" ./cmd/desktop
+          python3 -B scripts/smoke-desktop-upgrade.py "$old/previous" "$EXE"
+      - name: Test native Windows control and storage
+        if: matrix.system == 'windows' && matrix.arch == 'amd64'
+        working-directory: backend
+        run: go test -count=1 -v ./cmd/desktop -run '^Test(Windows|Window|Control)'
+      - name: Smoke release Windows control window and tray without debugging
+        if: matrix.system == 'windows' && matrix.arch == 'amd64'
+        timeout-minutes: 6
+        run: |
+          python -m pip install --only-binary=:all: psutil==7.2.2
+          python scripts/smoke-window.py "$EXE"
+      - name: Verify WebView2 rendering and emulated scales in a separate test build
+        if: matrix.system == 'windows' && matrix.arch == 'amd64'
+        timeout-minutes: 6
+        run: |
+          go build -C backend -mod=readonly -trimpath -buildvcs=false -tags 'embedweb windows_smoke' -ldflags '-H=windowsgui' -o "$RUNNER_TEMP/window-smoke.exe" ./cmd/desktop
+          python -m pip install --only-binary=:all: playwright==1.58.0 Pillow==12.1.1
+          python scripts/smoke-window.py "$RUNNER_TEMP/window-smoke.exe" --render
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: always() && matrix.system == 'windows' && matrix.arch == 'amd64'
+        with:
+          name: windows-amd64-control-window
+          path: |
+            ${{ runner.temp }}/window-evidence/release/scales.json
+            ${{ runner.temp }}/window-evidence/instrumented/*.png
+            ${{ runner.temp }}/window-evidence/instrumented/scales.json
+          if-no-files-found: error
+          retention-days: 3
       - name: Package only verified executable and license
         run: '"$PY" packaging/desktop.py archive'
       - name: Sign, notarize and staple disk image

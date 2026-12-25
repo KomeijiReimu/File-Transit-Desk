@@ -9,6 +9,7 @@ import secrets
 import select
 import signal
 import socket
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,46 @@ def control_client(stream):
     return desk
 
 
+def measure_idle_cycles(desk, api, port):
+    """Observe the control RPC through the actual release binary, not UI animation time."""
+    samples = {'save': [], 'start': [], 'idle-stop': []}
+    for _ in range(5):
+        profile = desk.call('/control/api/state')['settings']
+        started = time.monotonic()
+        desk.call('/control/api/save', profile)
+        saved = desk.call('/control/api/state')
+        assert saved['settings']['host'] == '127.0.0.1' and not saved['settings']['autoHost']
+        assert saved['settings']['port'] == port and not saved['running'] and not saved['stopping']
+        samples['save'].append(time.monotonic() - started)
+        started = time.monotonic()
+        desk.call('/control/api/start', {})
+        state = desk.call('/control/api/state')
+        assert state['running'] and state['addresses'] == [api.origin]
+        assert api.call('/api/auth/options')['access'] == profile['access']
+        samples['start'].append(time.monotonic() - started)
+        with socket.create_connection(('127.0.0.1', port), timeout=5), \
+                socket.create_connection(('127.0.0.1', port), timeout=5) as partial:
+            partial.sendall(b'GET /api/health HTTP/1.1\r\n')
+            assert desk.call('/control/api/state')['active'] == 0
+            started = time.monotonic()
+            desk.call('/control/api/stop', {})
+            while True:
+                state = desk.call('/control/api/state')
+                elapsed = time.monotonic() - started
+                if elapsed > 2:
+                    raise RuntimeError('Idle connections blocked stop')
+                if not state['stopping']:
+                    assert not state['running'] and not state.get('error')
+                    samples['idle-stop'].append(elapsed)
+                    break
+                time.sleep(0.01)
+    for action, target in [('save', 300), ('start', 1000), ('idle-stop', 500)]:
+        ms = [round(t * 1000, 2) for t in samples[action]]
+        print(f'Visitor control {action}: ms={ms} p50={median(ms)} max={max(ms)} target={target}ms')
+        if max(ms) > target:
+            print(f'::warning::{action} exceeded {target} ms in {sum(t > target for t in ms)}/{len(ms)} samples')
+
+
 def check(executable, root, port, password, guest, restart):
     proc = subprocess.Popen([str(executable), '-no-open', '-data', str(root / 'profile')],
                             stdout=subprocess.PIPE, cwd=root, stdin=subprocess.DEVNULL)
@@ -81,34 +122,73 @@ def check(executable, root, port, password, guest, restart):
         payload = b'File Transit Desk\0\x01\xff'
         api = Client(f'http://127.0.0.1:{port}')
         if not restart:
-            assert state['settings']['mode'] == 'quick'
-            desk.call('/control/api/save', {**state['settings'], 'port': port})
+            assert state['settings']['access'] == 'open' and not state['adminConfigured']
+            assert Path(state['inbox']) == root / 'profile' / 'desk-inbox'
+            desk.call('/control/api/save', {**state['settings'], 'port': port,
+                                           'host': '127.0.0.1', 'autoHost': False})
             desk.call('/control/api/start', b'{', {'Content-Type': 'application/json'}, expected=400)
             assert not desk.call('/control/api/state')['running']
+            started = time.monotonic()
             desk.call('/control/api/start', {})
-            api.call('/api/auth/options', expected=404)
+            state = desk.call('/control/api/state')
+            assert state['running'] and state['addresses'] == [api.origin]
+            assert api.call('/api/auth/options')['access'] == 'open'
+            start_time = time.monotonic() - started
+            visitor = api.call('/api/auth/visit', {})
+            assert visitor['authMethod'] == 'visitor' and visitor['role'] == 'user'
+            assert not visitor.get('userId')
+            api.headers['X-Session-Binding'] = visitor['sessionBinding']
+            other = Client(api.origin).call('/api/auth/visit', {})
+            assert visitor['sessionBinding'] != other['sessionBinding']
+            api.call('/api/auth/admin-login', {}, expected=404)
+            api.call('/api/config', expected=404)
             api.call('/control', expected=404)
-            link = {'id': 'inbox', 'kind': 'upload'}
+            link = {'id': 'inbox', 'kind': 'upload', 'managementId': state['managementId']}
             desk.call('/control/api/link', link, expected=409)
             selected = state['settings']['resources'][0]
             desk.call('/control/api/link', {**link, 'expected': {**selected, 'path': str(folder)}}, expected=409)
             share = desk.call('/control/api/link', {**link, 'expected': selected})['path']
             info = api.call('/t/' + share.split('/')[-1] + '/info')
             assert info['type'] == 'upload'
-            desk.call('/control/api/stop', {})
-            for _ in range(100):
-                state = desk.call('/control/api/state')
-                if not state['running'] and not state['stopping']:
-                    break
-                time.sleep(0.1)
-            else:
-                raise RuntimeError('quick share did not drain')
+            lease = api.call('/api/files/upload-lease', {'dirId': 'inbox', 'path': '',
+                             'fileName': 'private.txt', 'fileSize': len(payload),
+                             'operationId': secrets.token_hex(16)})
+            api.call(lease['rawUploadUrl'], payload, {'Authorization': 'Bearer ' + lease['lease'],
+                     'Content-Type': 'application/octet-stream'})
+            assert (Path(state['inbox']) / 'private.txt').read_bytes() == payload
+            assert desk.call('/control/api/inbox')['items'][0]['name'] == 'private.txt'
+            assert api.call('/api/files/list?dirId=inbox&path=')['entries'] == []
+            # Opt in to a password later, without taking the service down manually.
+            desk.call('/control/api/save', {**state['settings'], 'access': 'password', 'accessPassword': '1234'})
+            assert api.call('/api/auth/options')['access'] == 'password'
+            api.call('/api/auth/me', expected=401)
+            api.headers.pop('X-Session-Binding')
+            api.call('/api/auth/visit', {'password': 'incorrect'}, expected=401)
+            assert api.call('/api/auth/visit', {'password': '1234'})['access'] == 'password'
+            assert not api.call('/t/' + share.split('/')[-1] + '/info')['valid']
+            desk.call('/control/api/link', {**link, 'expected': selected}, expected=409)
+            # Chrome preconnect and a partially written request must not hold up an idle stop.
+            with socket.create_connection(('127.0.0.1', port), timeout=5), \
+                    socket.create_connection(('127.0.0.1', port), timeout=5) as partial:
+                partial.sendall(b'GET /api/health HTTP/1.1\r\n')
+                assert desk.call('/control/api/state')['active'] == 0
+                stopped = time.monotonic()
+                desk.call('/control/api/stop', {})
+                while desk.call('/control/api/state')['stopping']:
+                    if time.monotonic() - stopped > 2:
+                        raise RuntimeError('Idle connections blocked stop')
+                    time.sleep(0.02)
+                stop_time = time.monotonic() - stopped
+                assert not desk.call('/control/api/state')['running']
+            print(f'Open, visit, write-only inbox and password rotation passed. Start {start_time:.3f}s, idle stop {stop_time:.3f}s.')
+            measure_idle_cycles(desk, api, port)
             folder.mkdir()
             profile = desk.call('/control/api/profile?mode=server')
+            assert profile['remoteAdmin'] is False
             resource = dict(id='docs', name='文档', type='directory', path=str(folder),
                             allowDownload=True, allowUpload=True)
-            desk.call('/control/api/save', {**profile, 'host': '127.0.0.1', 'port': port,
-                      'username': 'admin', 'password': password, 'guestPassword': guest,
+            desk.call('/control/api/save', {**profile, 'host': '127.0.0.1', 'autoHost': False, 'port': port,
+                      'username': 'admin', 'password': password, 'guestPassword': guest, 'remoteAdmin': True,
                       'resources': [resource]})
         state = desk.call('/control/api/state')
         assert state['settings']['mode'] == 'server' and state['adminConfigured']
@@ -134,7 +214,7 @@ def check(executable, root, port, password, guest, restart):
         assert api.call(download['url'], headers={'Range': 'bytes=2-7'}, expected=206, binary=True) == payload[2:8]
         desk.call('/control/api/quit', {})
         assert proc.wait(timeout=20) == 0
-        print('Restart and Range passed.' if restart else 'Local control, quick link, SQLite and file round trip passed.')
+        print('Restart and Range passed.' if restart else 'Local control, temporary link, SQLite and file round trip passed.')
     except (ConnectionError, TimeoutError, urllib.error.URLError):
         # Never replay a mutation after losing its response. Capture only
         # lifecycle flags, not the control URL, credentials or profile.
@@ -182,7 +262,7 @@ def check_headless(executable, root):
             # The CLI mixes buffered line input and terminal password input.
             # Wait for each complete prompt before sending exactly one line.
             for label, value in [('监听 IP', '127.0.0.1'), ('管理员账号', username),
-                                 ('新管理员密码', password), ('保存长期服务设置', 'yes')]:
+                                 ('新管理员密码', password), ('保存设置', 'yes')]:
                 deadline = time.monotonic() + 20
                 prompt = b''
                 while not prompt.endswith('：'.encode()):
@@ -203,11 +283,11 @@ def check_headless(executable, root):
     with launch('-no-open', stdout=subprocess.PIPE) as proc:
         desk = control_client(proc.stdout)
         profile = desk.call('/control/api/profile?mode=server')
-        assert profile['username'] == username and profile['host'] == '127.0.0.1'
+        assert profile['username'] == username and profile['host'] == '127.0.0.1' and profile['remoteAdmin']
         port = free_port()
-        desk.call('/control/api/save', {**profile, 'port': port})
+        desk.call('/control/api/save', {**profile, 'port': port, 'autoHost': False, 'host': '127.0.0.1'})
         quick = desk.call('/control/api/profile?mode=quick')
-        desk.call('/control/api/save', {**quick, 'port': port})
+        desk.call('/control/api/save', {**quick, 'port': port, 'autoHost': False, 'host': '127.0.0.1'})
         desk.call('/control/api/quit', {})
 
     for _ in range(2):
