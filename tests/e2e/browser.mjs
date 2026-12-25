@@ -1,0 +1,433 @@
+import assert from 'node:assert/strict'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { request } from 'node:http'
+import { join, resolve } from 'node:path'
+import { chromium } from 'playwright'
+import { freePort, password, startService, withDesktop } from './desktop.mjs'
+
+const output = 'artifacts'
+const report = []
+const phone = { width: 390, height: 844 }
+const desktop = { width: 1440, height: 900 }
+const button = (page, name) => page.getByRole('button', { name, exact: true })
+const link = (page, name) => page.getByRole('link', { name, exact: true })
+const text = (page, value) => page.getByText(value, { exact: true })
+const file = (name, contents) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(contents) })
+const batch = [file('note.txt', 'Hello, 文件传输台!\n'), file('empty.txt', '')]
+
+// Playwright errors, traces and page URLs may contain passwords, keys or leases.
+// Export only fixed checkpoint names, source positions and numeric diagnostics.
+async function step(name, run) {
+  const record = { name, status: 'running', pageErrors: 0, httpErrors: [] }
+  report.push(record)
+  console.log(name)
+  try {
+    const result = await run()
+    assert.equal(record.pageErrors, 0)
+    record.status = 'passed'
+    return result
+  } catch (error) {
+    record.status = 'failed'
+    record.location = error.stack?.match(/(?:browser|desktop)\.mjs:\d+:\d+/g)
+    record.timeout = error.name === 'TimeoutError'
+    throw error
+  } finally {
+    await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2))
+  }
+}
+
+async function newPage(browser, viewport = desktop, colorScheme = 'light') {
+  // A fresh profile per role; public shares must work without an account cookie.
+  const page = await browser.newPage({
+    viewport, isMobile: viewport === phone, hasTouch: viewport === phone,
+    locale: 'zh-CN', reducedMotion: 'reduce', colorScheme,
+  })
+  page.setDefaultTimeout(12_000)
+  page.on('pageerror', () => { report.at(-1).pageErrors++ })
+  page.on('response', response => {
+    if (response.status() >= 400) report.at(-1).httpErrors.push(response.status())
+  })
+  return page
+}
+
+async function shot(page, name) {
+  await page.evaluate(() => document.fonts.ready)
+  const { width, height } = page.viewportSize()
+  const scheme = await page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+  await page.locator(`html[data-theme=${scheme}]`).waitFor({ state: 'attached' })
+  const mask = [page.locator('input[type=password], [autocomplete*=password], input[readonly], .qr, [id*=qr i], [class*=qr i], canvas')]
+  if (name !== 'control-qr-fixture') mask.push(page.locator('.hd-code img'))
+  await page.screenshot({
+    path: join(output, `${name}-${width}x${height}-${scheme}.png`), fullPage: true,
+    animations: 'disabled', caret: 'hide', mask,
+  })
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
+}
+
+async function quickInbox(browser, control) {
+  const page = await newPage(browser)
+  const [state] = await Promise.all([
+    page.waitForResponse(`${control.origin}/control/api/state`),
+    page.goto(control.href),
+  ])
+  assert(state.ok())
+  const initial = await state.json()
+  assert(initial.settings.mode === 'quick' && !initial.running)
+  await button(page, '开始共享').waitFor()
+  assert.equal(new URL(page.url()).hash, '')
+  await shot(page, 'control')
+  await page.setViewportSize({ width: 768, height: 1024 })
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await shot(page, 'control')
+
+  const port = await freePort()
+  const origin = `http://127.0.0.1:${port}`
+  await button(page, '服务设置').click()
+  const settings = page.getByRole('dialog', { name: '快速共享设置' })
+  await settings.getByLabel('监听 IP').fill('127.0.0.1')
+  await settings.getByRole('spinbutton').fill(String(port))
+  await button(settings, '保存设置').click()
+  await settings.waitFor({ state: 'hidden' })
+  await button(page, '开始共享').click()
+  await text(page, origin).waitFor()
+  await page.getByRole('heading', { name: '仅本机可访问' }).waitFor()
+  const [response] = await Promise.all([
+    page.waitForResponse(`${control.origin}/control/api/link`),
+    button(page, '生成收件链接').click(),
+  ])
+  assert(response.ok())
+  const { path } = await response.json()
+  assert(/^\/share\/[\w.~-]+$/.test(path))
+  await button(page, '复制链接').waitFor()
+  assert.equal(await page.locator('.hd-code').count(), 0)
+  await shot(page, 'quick-local')
+  const visitor = await newPage(browser, phone)
+  await visitor.goto(origin + path)
+  await sendPublicFile(visitor, initial.inbox, file('inbox.txt', 'Quick inbox\n'))
+  await visitor.close()
+  await cancelInboxTransfer(page, origin, path, initial.inbox)
+  await page.close()
+}
+
+async function cancelInboxTransfer(page, origin, path, inbox) {
+  const before = await readdir(inbox)
+  const fileName = 'cancel-me.txt'
+  const fileSize = 1024 * 1024
+  const ticket = await fetch(`${origin}/t/${path.split('/').at(-1)}/upload-lease`, {
+    method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileName, fileSize }), redirect: 'error', signal: AbortSignal.timeout(10_000),
+  })
+  assert(ticket.ok)
+  const { lease, operationToken, rawUploadUrl } = await ticket.json()
+  assert(lease && operationToken && rawUploadUrl === '/t/upload-raw-by-lease')
+
+  // Send only half the declared body. The server has real bytes in its staging
+  // file, but cannot finish before the operator clicks both cancel buttons.
+  const upload = request(origin + rawUploadUrl, {
+    method: 'POST', signal: AbortSignal.timeout(30_000),
+    headers: { Origin: origin, Authorization: `Bearer ${lease}`, 'Content-Length': fileSize },
+  })
+  // Host cancellation closes the socket. The durable receipt, not a transport
+  // error or a disappearing row, determines whether cancellation succeeded.
+  upload.on('error', () => {})
+  const closed = new Promise(resolve => upload.once('close', resolve))
+  try {
+    upload.write(Buffer.alloc(fileSize / 2, 65))
+    await page.getByRole('button', { name: /正在传输/ }).click()
+    const panel = page.getByRole('dialog', { name: '正在传输' })
+    await text(panel, fileName).waitFor()
+    await panel.locator('progress[value]:not([value="0"])').waitFor()
+    await shot(page, 'control-transfer-active')
+    await button(panel, '取消传输').click()
+    const [response] = await Promise.all([
+      page.waitForResponse(new URL('/control/api/cancel', page.url()).href),
+      button(panel, '确认取消').click(),
+    ])
+    assert(response.ok())
+    await text(panel, '当前没有传输任务').waitFor()
+    await closed
+    const receipt = await fetch(`${origin}/t/upload-operation`, {
+      headers: { Origin: origin, Authorization: `Bearer ${operationToken}` },
+      redirect: 'error', signal: AbortSignal.timeout(10_000),
+    })
+    assert(receipt.ok)
+    const operation = await receipt.json()
+    assert.equal(operation.state, 'cancelled')
+    assert(!operation.fileName)
+    assert.deepEqual(await readdir(inbox), before)
+  } finally {
+    upload.destroy()
+  }
+}
+
+// Loopback intentionally has no QR. Exercise LAN presentation in a separate
+// browser profile using only TEST-NET-1 and a non-redeemable demonstration path.
+// Never bind a LAN socket, load a real control session, or screenshot a live QR.
+async function qrPreview(browser, origin) {
+  const page = await newPage(browser)
+  const ip = '192.0.2.10'
+  const settings = {
+    mode: 'quick', host: '127.0.0.1', port: 17878,
+    resources: [{ id: 'inbox', name: '收件箱', path: '/demo/inbox', type: 'directory', allowUpload: true }],
+  }
+  let running = false
+  let links = 0
+  await page.route(`${origin}/control/api/**`, async route => {
+    const request = route.request()
+    const action = new URL(request.url()).pathname.split('/').at(-1)
+    let json = { ok: true }
+    switch (action) {
+      case 'exchange': json = { session: 'preview-only' }; break
+      case 'system': json = { platform: 'linux', autostartSupported: false }; break
+      case 'state':
+        json = { settings, running, active: 0, interfaces: ['127.0.0.1', ip], addresses: running ? [`http://${ip}:17878`] : [] }
+        break
+      case 'save': settings.host = request.postDataJSON().host; break
+      case 'start': running = settings.host === ip; break
+      case 'link':
+        if (!running || request.postDataJSON().kind !== 'upload') return route.abort()
+        links++
+        json = { path: '/share/preview-only' }
+        break
+      default: return route.abort()
+    }
+    await route.fulfill({ json })
+  })
+  await page.goto(`${origin}/control#key=preview-only`)
+  await page.getByLabel('监听 IP').selectOption(ip)
+  await button(page, '保存并启动').click()
+  const code = page.getByRole('img', { name: '临时收件二维码' })
+  await code.evaluate(image => image.decode())
+  assert.equal(links, 1)
+  await shot(page, 'control-qr-fixture')
+  await page.close()
+}
+
+async function login(page, username, secret, target) {
+  if (username === 'admin') await page.getByRole('tab', { name: '管理员' }).click()
+  await page.locator('[autocomplete=username]').fill(username)
+  await page.locator('[autocomplete=current-password]').fill(secret)
+  await button(page, '登录').click()
+  await page.waitForURL(url => url.pathname + url.search === target)
+}
+
+async function loginAfterRefresh(page, service) {
+  const target = '/upload?dirId=desk'
+  await page.goto(service.origin + target)
+  // Vue Router encodes the nested query; read redirect once via URLSearchParams.
+  for (const refresh of [false, true]) {
+    if (refresh) await page.reload()
+    await page.locator('[autocomplete=username]').waitFor()
+    const url = new URL(page.url())
+    assert.equal(url.pathname, '/login')
+    assert.equal(url.searchParams.get('redirect'), target)
+  }
+  await shot(page, 'login')
+  await login(page, 'guest', service.guest, target)
+  await button(page, '选择文件').waitFor()
+  await page.reload()
+  await button(page, '选择文件').waitFor()
+  assert.equal(page.url(), service.origin + target)
+}
+
+async function pickEmpty(page, service) {
+  await page.goto(`${service.origin}/config`)
+  await login(page, 'admin', service.admin, '/config')
+  await button(page, '添加共享位置').click()
+  await button(page, '浏览').click()
+  const dialog = page.getByRole('dialog', { name: '选择服务器上的文件夹' })
+  await dialog.locator('#picker-address-input').fill(service.empty)
+  const [listing] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/config/file-picker/list'),
+    dialog.locator('form button[type=submit]').click(),
+  ])
+  assert(listing.ok())
+  assert.deepEqual((await listing.json()).items, [])
+  await dialog.getByText(/当前目录没有可显示/).waitFor()
+  await shot(page, 'picker-empty')
+  await button(dialog, '选择此文件夹').click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.equal(await page.locator('.path-picker-line input').inputValue(), service.empty)
+  await button(page.locator('.resource-form'), '取消').click()
+  const discard = page.getByRole('dialog', { name: '放弃未保存的修改？' })
+  await button(discard, '放弃修改').click()
+  await button(page, '添加共享位置').waitFor()
+}
+
+async function uploadAcrossNavigation(page, service) {
+  await page.locator('input[type=file]').setInputFiles(batch)
+  await text(page, 'empty.txt').waitFor()
+  await shot(page, 'upload-batch')
+
+  // Hold the real requests until navigation. No canned responses or large files:
+  // the first upload must survive unmount, and the second must still start.
+  const endpoint = `${service.origin}/api/files/upload-raw-by-lease`
+  const gate = Promise.withResolvers()
+  await page.route(endpoint, async route => {
+    await gate.promise
+    await route.continue().catch(() => {}) // An aborted request fails the response count below.
+  }, { times: batch.length })
+  let count = 0
+  try {
+    await Promise.all([page.waitForRequest(endpoint), button(page, '开始上传').click()])
+    await link(page, '查看文件').click()
+    await page.getByRole('heading', { name: '文件', exact: true }).waitFor()
+    const destination = new URL(page.url())
+    assert.equal(destination.pathname, '/files')
+    assert.equal(destination.searchParams.get('dirId'), 'desk')
+    const dock = page.getByRole('complementary', { name: '上传任务' })
+    await button(dock, '取消当前上传').waitFor()
+    await text(dock, '已上传 0 / 2').waitFor()
+    await shot(page, 'tasks-active')
+    const complete = page.waitForResponse(res => res.url() === endpoint && res.ok() && ++count === batch.length)
+    gate.resolve()
+    assert.equal(await (await complete).finished(), null)
+    await text(dock, '已上传 2 / 2').waitFor()
+    await button(dock, '关闭上传浮窗').click()
+  } finally {
+    gate.resolve()
+  }
+  for (const item of batch) assert.deepEqual(await readFile(join(service.shared, item.name)), item.buffer)
+  await page.reload()
+  for (const item of batch) await text(page.locator('#files-list-table'), item.name).waitFor()
+  await shot(page, 'files')
+}
+
+async function accountSession(page, origin) {
+  const response = await page.request.get(`${origin}/api/auth/me`)
+  assert(response.ok())
+  const user = await response.json()
+  assert(user.authenticated && user.sessionBinding)
+  const headers = { Origin: origin, 'Content-Type': 'application/json', 'X-Session-Binding': user.sessionBinding }
+  return { user, headers }
+}
+
+async function checkManagedGuest(page, service) {
+  await page.goto(`${service.origin}/account`)
+  const message = '访客密码由管理员设置。'
+  await text(page, message).waitFor()
+  assert.equal(await page.locator('input[type=password]').count(), 0)
+  const { user, headers } = await accountSession(page, service.origin)
+  assert(user.hostGuest === true && user.username === 'guest' && user.userId > 0)
+  const denied = await page.request.post(`${service.origin}/api/auth/change-password`, {
+    headers, data: { currentPassword: service.guest, newPassword: password() },
+  })
+  assert.equal(denied.status(), 403)
+  assert.equal((await denied.json()).error, message)
+  await page.close()
+  return user.userId
+}
+
+async function changePassword(browser, admin, service, guestId) {
+  const { headers } = await accountSession(admin, service.origin)
+  const users = `${service.origin}/api/admin/users`
+  const list = await admin.request.get(users, { headers })
+  assert(list.ok())
+  assert.equal((await list.json()).hostGuestId, guestId)
+  const username = 'personal-e2e'
+  const current = password()
+  const created = await admin.request.post(users, {
+    headers, data: { username, password: current, status: 'active' },
+  })
+  assert.equal(created.status(), 201)
+  const page = await newPage(browser, phone, 'dark')
+  await page.goto(`${service.origin}/account`)
+  await login(page, username, current, '/account')
+  const replacement = password()
+  await page.locator('[autocomplete=current-password]').fill(current)
+  const inputs = page.locator('[autocomplete=new-password]')
+  await inputs.first().fill(replacement)
+  await inputs.last().fill(replacement)
+  await button(page, '修改密码并退出').click()
+  await page.waitForURL(url => url.pathname === '/login' && url.searchParams.get('passwordChanged') === '1')
+  await page.getByText(/密码已修改|密码修改成功/).waitFor()
+  await shot(page, 'password-changed')
+  await login(page, username, replacement, '/files')
+  await page.close()
+}
+
+async function sendPublicFile(page, directory, item) {
+  await page.locator('.share-card input[type=file]').setInputFiles(item)
+  await button(page, '开始上传').click()
+  await page.locator('[data-status=success]').waitFor()
+  await page.getByRole('heading', { name: '上传完成' }).waitFor()
+  assert.deepEqual(await readFile(join(directory, item.name)), item.buffer)
+}
+
+async function oneTimeShare(browser, admin, service, kind) {
+  await admin.goto(`${service.origin}/files?dirId=desk`)
+  const note = admin.locator('tr').filter({ hasText: 'note.txt' })
+  await note.waitFor()
+  if (kind === 'download') {
+    await shot(admin, 'files')
+    await button(note, '分享').click()
+  } else {
+    await button(admin.locator('.files-toolbar'), '收件链接').click()
+  }
+  const panel = admin.locator('.file-share-panel')
+  await panel.locator('select').selectOption(service.origin)
+  await panel.getByLabel(/可用次数/).fill('1')
+  if (kind === 'download') await shot(admin, 'share-settings')
+  await panel.locator('button[type=submit]').click()
+  const share = new URL(await panel.locator('input[readonly]').inputValue())
+  assert(share.origin === service.origin && /^\/share\/[^/]+$/.test(share.pathname))
+  await button(panel, '关闭').click()
+  await panel.waitFor({ state: 'hidden' })
+  const page = await newPage(browser, phone, 'dark')
+  await page.goto(share.href)
+  if (kind === 'download') {
+    await button(page, '下载文件').waitFor()
+    await shot(page, 'public-download')
+    const [download] = await Promise.all([page.waitForEvent('download'), button(page, '下载文件').click()])
+    assert.deepEqual(await readFile(await download.path()), batch[0].buffer)
+    await page.getByRole('status').filter({ hasText: '已发起下载' }).waitFor()
+  } else {
+    await sendPublicFile(page, service.shared, file('drop.txt', 'Public upload\n'))
+    await shot(page, 'public-upload-complete')
+  }
+  const info = await page.request.get(`${service.origin}/t/${share.pathname.split('/').at(-1)}/info`)
+  assert(info.ok())
+  const state = await info.json()
+  assert(state.valid === false && state.reason === 'exhausted')
+  await page.reload()
+  await page.getByRole('heading', { name: /失效|已用尽|次数上限/ }).waitFor()
+  assert.equal(await page.locator('input[type=file]').count(), 0)
+  assert.equal(await button(page, '下载文件').count(), 0)
+  await page.close()
+}
+
+async function run() {
+  process.env.TMPDIR = resolve('../../.slim/temp')
+  await mkdir(process.env.TMPDIR, { recursive: true })
+  await mkdir(output, { recursive: true })
+  const browser = await step('Launch Chromium', () => chromium.launch())
+  try {
+    await withDesktop(async control => {
+      await step('Quick mode: loopback inbox, upload and cancel from desktop', () => quickInbox(browser, control))
+      await step('Visual fixture: auto-generated QR for a simulated LAN address', () => qrPreview(browser, control.origin))
+    })
+    await withDesktop(async (control, root) => {
+      const service = await step('Save settings and start the embedded service', () => startService(control, root))
+      const admin = await newPage(browser)
+      await step('Administrator: browse and select an empty directory', () => pickEmpty(admin, service))
+      const guest = await newPage(browser, phone, 'dark')
+      await step('Guest: refresh login, return to upload and refresh again', () => loginAfterRefresh(guest, service))
+      await step('Guest: navigate during small and zero-byte uploads', () => uploadAcrossNavigation(guest, service))
+      const guestId = await step('Managed guest: no password form and API rejects changes', () => checkManagedGuest(guest, service))
+      await step('Personal account: password change notice and new login', () => changePassword(browser, admin, service, guestId))
+      await step('Anonymous: use a single-use download', () => oneTimeShare(browser, admin, service, 'download'))
+      await step('Anonymous: use a single-use upload', () => oneTimeShare(browser, admin, service, 'upload'))
+    })
+  } finally {
+    await browser.close()
+  }
+}
+
+run().catch(async error => {
+  if (report.at(-1)?.status !== 'failed') {
+    report.push({ name: 'Fixture setup or teardown', status: 'failed', location: error.stack?.match(/(?:browser|desktop)\.mjs:\d+:\d+/g) })
+    await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2)).catch(() => {})
+  }
+  console.error('Browser regression failed. See the sanitized report and screenshots.')
+  process.exitCode = 1
+})

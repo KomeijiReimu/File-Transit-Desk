@@ -1,0 +1,102 @@
+name: Backend benchmarks
+
+on:
+  push:
+    branches: ['candidate/**']
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Workload size (stress runs for several minutes per revision)
+        type: choice
+        options: [quick, stress]
+        default: quick
+        required: true
+      baseline_sha:
+        description: Optional reviewed ancestor of this branch (full 40-character commit SHA)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-benchmarks-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PROFILE: ${{ inputs.profile || 'quick' }}
+      BASELINE: ${{ inputs.baseline_sha }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate revisions and prepare identical benchmark sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .slim/temp results
+          export TMPDIR="$GITHUB_WORKSPACE/.slim/temp"
+          echo "TMPDIR=$TMPDIR" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base=$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" "$GITHUB_SHA")
+            if [[ "$base" != "$GITHUB_SHA" ]]; then
+              BASELINE="$base"
+              echo "BASELINE=$BASELINE" >> "$GITHUB_ENV"
+            fi
+          fi
+          if [[ -n "$BASELINE" ]]; then
+            [[ "$BASELINE" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected full lowercase SHA'; exit 1; }
+            [[ "$(git cat-file -t "$BASELINE")" == commit && "$BASELINE" != "$GITHUB_SHA" ]]
+            git merge-base --is-ancestor "$BASELINE" "$GITHUB_SHA" || { echo 'Not an ancestor'; exit 1; }
+            mkdir "$RUNNER_TEMP/base"
+            git archive "$BASELINE" backend | tar -x -C "$RUNNER_TEMP/base"
+            for pkg in fsutil server store; do
+              file="backend/internal/$pkg/transit_benchmark_test.go"
+              cp --remove-destination "$file" "$RUNNER_TEMP/base/$file"
+            done
+          fi
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+      - name: Record runner and workload
+        run: |
+          {
+            printf 'head=%s\nbase=%s\nprofile=%s\nimage=%s\n' "$GITHUB_SHA" "$BASELINE" "$PROFILE" "$ImageVersion"
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -sr
+            lscpu
+            df -h "$TMPDIR"
+            sha256sum backend/internal/{fsutil,server,store}/transit_benchmark_test.go
+          } > results/environment.txt
+      - name: Benchmark selected commit
+        timeout-minutes: 17
+        shell: bash
+        run: bash tests/performance/run.sh "$PROFILE" backend | tee results/head.txt
+      - name: Benchmark ancestor
+        if: env.BASELINE != ''
+        timeout-minutes: 17
+        shell: bash
+        run: bash tests/performance/run.sh "$PROFILE" "$RUNNER_TEMP/base/backend" | tee results/base.txt
+      - name: Summarize complete samples
+        shell: bash
+        run: |
+          python3 tests/performance/report.py results "$PROFILE" "$GITHUB_SHA" "$BASELINE" > results/report.md
+          cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14

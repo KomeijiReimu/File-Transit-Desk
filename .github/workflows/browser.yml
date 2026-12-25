@@ -1,0 +1,65 @@
+name: Browser regression and visual review
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  chromium:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create local scratch directory
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.slim/temp"
+          echo "TMPDIR=$GITHUB_WORKSPACE/.slim/temp" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - name: Build Web assets
+        working-directory: frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          mkdir -p ../backend/web/dist
+          cp -R dist/. ../backend/web/dist/
+      - name: Build desktop with embedded Web assets
+        working-directory: backend
+        run: go build -tags embedweb -o "$TMPDIR/desktop" ./cmd/desktop
+      - name: Install isolated browser dependencies
+        working-directory: tests/e2e
+        run: |
+          bun install --frozen-lockfile
+          bun run playwright install --with-deps --only-shell chromium
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - name: Run browser regression and capture screenshots
+        working-directory: tests/e2e
+        run: DESKTOP_BIN="$TMPDIR/desktop" bun run test
+      - name: Retain screenshots and sanitized report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-review-${{ github.run_attempt }}
+          path: |
+            tests/e2e/artifacts/*.png
+            tests/e2e/artifacts/report.json
+          retention-days: 7
+          if-no-files-found: warn
