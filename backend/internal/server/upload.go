@@ -252,8 +252,12 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 		}
 		return uploadResponse{}, err
 	}
-	var savedName string
-	defer func() { s.finishUploadLease(lease.ID, savedName) }()
+	published := false
+	defer func() {
+		if !published {
+			s.finishUploadLease(lease.ID, "")
+		}
+	}()
 	if permitErr != nil {
 		s.criticalAudit("upload_lease_failed", s.clientIP(c), fmt.Sprint(lease.ID))
 		return uploadResponse{}, permitErr
@@ -286,8 +290,7 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 	}
 	// Raw validates both Content-Length and written bytes against the lease.
 	// The reservation is exact; never delete a published file to adjust quota.
-	savedName = resp.FileName
-	_ = s.store.Audit("upload_lease_use", s.clientIP(c), fmt.Sprintf("票据 #%d", lease.ID))
+	published = true
 	return resp, nil
 }
 

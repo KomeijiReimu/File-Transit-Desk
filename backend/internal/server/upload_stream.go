@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"filetrans-backend/internal/config"
@@ -20,6 +21,17 @@ import (
 
 	"github.com/gofiber/fiber/v2"
 )
+
+// Each admitted stream has exclusive use of one fixed-size buffer. Keep the
+// existing read size, but avoid allocating 256 KiB for every file or part.
+type uploadBuffer [256 * 1024]byte
+
+var uploadBuffers = sync.Pool{New: func() any { return new(uploadBuffer) }}
+
+func (b *uploadBuffer) release() {
+	clear(b[:])
+	uploadBuffers.Put(b)
+}
 
 func (s *Server) saveRawUpload(c *fiber.Ctx, dir config.Dir, lease store.UploadLease, permitID string) (uploadResponse, error) {
 	if err := os.MkdirAll(dir.Path, 0755); err != nil {
@@ -51,7 +63,7 @@ func (s *Server) saveRawUpload(c *fiber.Ctx, dir config.Dir, lease store.UploadL
 	}
 	name := filepath.Base(dst)
 	resp := uploadResponse{OK: true, FileName: name, Uploaded: 1, Files: []uploadedFile{{Name: name, Path: filepath.ToSlash(filepath.Join(safeRel, name)), Size: size}}}
-	_ = s.store.Audit("upload", s.clientIP(c), fmt.Sprintf("目录 %s，路径 %s，上传 1 个文件", dir.ID, displayPath(safeRel)))
+	s.completeRawUpload(c, lease.ID, name, dir.ID, safeRel)
 	return resp, nil
 }
 
@@ -293,7 +305,9 @@ func (s *Server) savePartUniqueAtomic(c *fiber.Ctx, dir, rel, name string, part 
 		s.transfers.remove(id)
 	}()
 
-	buf := make([]byte, 256*1024)
+	buffer := uploadBuffers.Get().(*uploadBuffer)
+	defer buffer.release()
+	buf := buffer[:]
 	var written int64
 	for {
 		select {
@@ -398,7 +412,9 @@ func (s *Server) saveRawUniqueAtomic(c *fiber.Ctx, dir, rel, name string, reader
 		s.transfers.remove(id)
 	}()
 
-	buf := make([]byte, 256*1024)
+	buffer := uploadBuffers.Get().(*uploadBuffer)
+	defer buffer.release()
+	buf := buffer[:]
 	var written int64
 	for {
 		select {

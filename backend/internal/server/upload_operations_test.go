@@ -103,6 +103,76 @@ func TestUploadOperationRetryAndLostResponse(t *testing.T) {
 	}
 }
 
+func TestRawUploadAtomicReceiptAndAudits(t *testing.T) {
+	for _, mode := range []string{"success", "prune-failure", "audit-failure", "commit-failure", "disk-failure"} {
+		t.Run(mode, func(t *testing.T) {
+			s, app, st, root, _ := newTransferGateTestServer(t)
+			if err := st.CreateSession("operation-session", time.Now().Add(time.Hour), "user", ""); err != nil {
+				t.Fatal(err)
+			}
+			const leaseBody = `{"dirId":"default","fileName":"receipt.txt","fileSize":5,"operationId":"receipt-id"}`
+			var lease uploadLeaseResponse
+			operationRequest(t, app, "POST", "/api/files/upload-lease", "", leaseBody, 200, &lease)
+			var fault string
+			wantStatus, wantState, wantName, wantCount := 200, "completed", "receipt.txt", 1
+			switch mode {
+			case "prune-failure":
+				st.SetAuditPolicy(1, 2)
+				fault = `CREATE TRIGGER fail_prune BEFORE DELETE ON audit_logs BEGIN SELECT RAISE(ABORT,'cannot prune'); END;`
+			case "audit-failure":
+				wantState, wantName, wantCount = "unknown", "", 0
+				fault = `CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs WHEN NEW.action='upload_lease_use'
+					BEGIN SELECT RAISE(ABORT,'cannot insert lease event'); END;`
+			case "commit-failure":
+				wantState, wantName, wantCount = "unknown", "", 0
+				// Both inserts succeed. Only COMMIT sees the deferred constraint.
+				fault = `CREATE TABLE invalid_receipt(id INTEGER REFERENCES audit_logs(id) DEFERRABLE INITIALLY DEFERRED);
+					CREATE TRIGGER fail_commit AFTER INSERT ON audit_logs WHEN NEW.action='upload_lease_use'
+					BEGIN INSERT INTO invalid_receipt VALUES(-1); END;`
+			case "disk-failure":
+				wantStatus, wantState, wantName, wantCount = 503, "failed", "", 0
+				s.availableDiskSpace = func(string) (uint64, uint64, error) { return 0, 100, nil }
+			}
+			if fault != "" {
+				if _, err := st.DB.Exec(fault); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var result uploadResponse
+			operationRequest(t, app, "POST", lease.RawUploadURL, lease.Lease, "hello", wantStatus, &result)
+			op, err := st.UploadOperation(security.HashToken(lease.OperationToken))
+			if err != nil || op.State != wantState || op.FileName != wantName {
+				t.Fatalf("receipt=%+v err=%v", op, err)
+			}
+			if mode == "success" {
+				// Model a missing COMMIT acknowledgement after it actually persisted.
+				if err := st.MarkUploadCommitUnknown(op.LeaseID); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.CompleteRawUpload(op.LeaseID, "other.txt", "", "", ""); !errors.Is(err, sql.ErrNoRows) {
+					t.Fatalf("repeat completion not rejected: %v", err)
+				}
+			}
+			checkOperation(t, app, lease.OperationToken, wantState, wantName, false)
+			data, err := os.ReadFile(filepath.Join(root, "receipt.txt"))
+			if wantStatus == 200 {
+				if err != nil || string(data) != "hello" || !result.OK || result.FileName != "receipt.txt" {
+					t.Fatalf("published result=%+v bytes=%q err=%v", result, data, err)
+				}
+				operationRequest(t, app, "POST", "/api/files/upload-lease", "", leaseBody, 409, nil)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("disk failure published a file: %v", err)
+			}
+			for _, action := range []string{"upload", "upload_lease_use"} {
+				var count int
+				if err := st.DB.QueryRow(`SELECT count(*) FROM audit_logs WHERE action=?`, action).Scan(&count); err != nil || count != wantCount {
+					t.Fatalf("%s events=%d, want %d, err=%v", action, count, wantCount, err)
+				}
+			}
+		})
+	}
+}
+
 func TestUploadOperationStartupPreservesReadyLegacyLease(t *testing.T) {
 	root := t.TempDir()
 	cfg := testConfig(root)

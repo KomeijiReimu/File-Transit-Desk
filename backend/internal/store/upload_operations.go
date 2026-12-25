@@ -156,11 +156,53 @@ func (s *Store) UploadNotPublished(leaseID int64) error {
 	return uploadChanged(s.DB.Exec(`UPDATE upload_operations SET state='uploading' WHERE lease_id=? AND state='committing'`, leaseID))
 }
 
+const completeUploadSQL = `UPDATE upload_operations SET state='completed', file_name=?, reserved_bytes=NULL, retain_until=?
+	WHERE lease_id=? AND state='committing'`
+
+// CompleteRawUpload acknowledges publication and records both events in one
+// durable transaction. The state CAS precedes the inserts: even a second call
+// following an ambiguous COMMIT cannot append duplicate audit events.
+func (s *Store) CompleteRawUpload(leaseID int64, name, ip, uploadDetail, useDetail string) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now()
+	if err := uploadChanged(tx.Exec(completeUploadSQL, name, now.Add(uploadStatusRetention).Unix(), leaseID)); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`INSERT INTO audit_logs(action, ip, detail, created_at) VALUES
+		('upload', ?, ?, ?), ('upload_lease_use', ?, ?, ?)`,
+		ip, sanitizeAuditDetail(uploadDetail), now, ip, sanitizeAuditDetail(useDetail), now)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 2 {
+		return errors.New("incomplete raw upload audit")
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// Retention runs outside the transaction and cannot undo the receipt.
+	_ = s.auditMaintenanceAfterWrites(2)
+	return nil
+}
+
+// An uncertain COMMIT may have persisted the receipt. Only fence an unresolved
+// publication; do not replay audit inserts, refund quota or undo completion.
+func (s *Store) MarkUploadCommitUnknown(leaseID int64) error {
+	_, err := s.DB.Exec(`UPDATE upload_operations SET state='unknown', reserved_bytes=NULL, retain_until=?
+		WHERE lease_id=? AND state='committing'`, time.Now().Add(uploadStatusRetention).Unix(), leaseID)
+	return err
+}
+
 func (s *Store) FinishUploadOperation(leaseID int64, name string) error {
 	until := time.Now().Add(uploadStatusRetention).Unix()
 	if name != "" {
-		return uploadChanged(s.DB.Exec(`UPDATE upload_operations SET state='completed', file_name=?, reserved_bytes=NULL, retain_until=?
-			WHERE lease_id=? AND state='committing'`, name, until, leaseID))
+		return uploadChanged(s.DB.Exec(completeUploadSQL, name, until, leaseID))
 	}
 	// An error after promotion (e.g. malformed multipart trailer) does not
 	// establish non-publication. Never enable a retry or refund in that case.

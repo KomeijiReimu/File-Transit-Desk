@@ -714,8 +714,14 @@ func (s *Store) Audit(action, ip, detail string) error {
 }
 
 func (s *Store) auditMaintenanceAfterCommit() error {
+	return s.auditMaintenanceAfterWrites(1)
+}
+
+// Multiple audit rows committed together advance the same counter. A single
+// prune sees the whole batch, even if it crossed more than one boundary.
+func (s *Store) auditMaintenanceAfterWrites(n uint64) error {
 	every := s.auditPruneEvery.Load()
-	if every == 0 || s.auditWriteCount.Add(1)%every != 0 {
+	if every == 0 || s.auditWriteCount.Add(n)%every >= n {
 		return nil
 	}
 	return s.PruneAudit()
