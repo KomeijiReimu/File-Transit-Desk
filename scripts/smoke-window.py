@@ -78,7 +78,15 @@ def owned(proc, hwnd):
     return pid.value == proc.pid and proc.poll() is None
 
 
-def windows(proc):
+def window_thread(proc, hwnd, label):
+    pid = W.DWORD()
+    thread = user.GetWindowThreadProcessId(hwnd, C.byref(pid))
+    require(thread and pid.value == proc.pid and proc.poll() is None,
+            f'Original {label} HWND destroyed or no longer owned by the app.')
+    return thread
+
+
+def windows(proc, expected=None):
     # Never traverse the desktop: restrict enumeration even of HWNDs to our threads.
     handles = set()
 
@@ -102,6 +110,15 @@ def windows(proc):
         elif name.value == 'FileTransitDeskWindow' and not user.IsWindowVisible(hwnd):
             tray.append(hwnd)
     require(len(main) <= 1 and len(tray) <= 1, 'Duplicate control or tray windows.')
+    if expected:
+        # A thread-list snapshot is not atomic. Never rebind to a replacement
+        # or accept a partial snapshot as proof of the original pair.
+        for label, found, (hwnd, thread, cls) in zip(('control', 'tray'), (main, tray), expected):
+            require(not found or found[0] == hwnd, f'Original {label} HWND replaced.')
+            require(window_thread(proc, hwnd, label) == thread, f'Original {label} window thread changed.')
+            name = C.create_unicode_buffer(64)
+            require(user.GetClassNameW(hwnd, name, len(name)) and name.value == cls,
+                    f'Original {label} window class changed.')
     if main and tray:
         return main[0], tray[0]
 
@@ -132,50 +149,87 @@ class Variant(C.Structure):
 
 
 def invoke_open_item(hwnd, still_current, result):
-    # oleacc.h: the popup's OBJID_CLIENT is ROLE_SYSTEM_MENUPOPUP; its real
-    # IAccessible children are numbered from 1, unlike zero-based HMENU positions.
+    # Windows SDK oleacc.h, IAccessibleVtbl (zero-based, including IDispatch):
+    # 8=get_accChildCount, 9=get_accChild, 10=name, 13=role, 14=state, 25=default action.
     ole, acc, automation = (C.WinDLL(name) for name in ('ole32', 'oleacc', 'oleaut32'))
     ptr = C.c_void_p
     iid = C.create_string_buffer(UUID('618736e0-3c3d-11cf-810c-00aa00389b71').bytes_le)
     acc.AccessibleObjectFromWindow.argtypes = [W.HWND, W.DWORD, ptr, C.POINTER(ptr)]
     acc.WindowFromAccessibleObject.argtypes = [ptr, C.POINTER(W.HWND)]
-    require(C.sizeof(Variant) == 24 and ole.CoInitializeEx(None, 2) in (0, 1), 'MSAA initialization failed.')
+    statuses = result['msaaHresults'] = {}
+
+    def status(stage, hr):
+        statuses[stage] = f'0x{hr & 0xffffffff:08X}'
+        return hr
+
+    require(C.sizeof(Variant) == 24 and Variant.value.offset == 8, 'Unexpected x64 VARIANT layout.')
+    require(status('CoInitializeEx', ole.CoInitializeEx(None, 2)) in (0, 1), 'MSAA initialization failed.')
     popup, dispatch, item = ptr(), ptr(), ptr()
     self_id = Variant(vt=3, value=0)  # VT_I4, CHILDID_SELF
+    first = Variant(vt=3, value=1)  # The first popup item is MSAA child 1, HMENU position 0.
 
     def method(obj, slot, *types):
         table = C.cast(obj, C.POINTER(C.POINTER(ptr)))[0]
         return C.WINFUNCTYPE(W.LONG, ptr, *types)(table[slot])
 
-    def integer(obj, slot):
+    def integer(obj, child, slot, stage):
         value = Variant()
         try:
-            require(method(obj, slot, Variant, ptr)(obj, self_id, C.byref(value)) == 0 and value.vt == 3,
-                    'Cannot read MSAA role or state.')
+            hr = status(stage, method(obj, slot, Variant, ptr)(obj, child, C.byref(value)))
+            if hr != 0:
+                return None
+            require(value.vt == 3, f'Invalid MSAA {stage} result type.')
             return value.value
         finally:
             automation.VariantClear(C.byref(value))
 
-    name = ptr()
+    def verify_item(obj, child, source):
+        role = integer(obj, child, 13, source + '.get_accRole')
+        if role is None:
+            return False
+        require(role == 0x0C, 'Unexpected MSAA menu item role.')
+        state = integer(obj, child, 14, source + '.get_accState')
+        if state is None:
+            return False
+        require(not state & 0x18001, 'MSAA Open item unavailable, invisible or offscreen.')
+        name = ptr()
+        try:
+            hr = status(source + '.get_accName', method(obj, 10, Variant, ptr)(obj, child, C.byref(name)))
+            if hr != 0:
+                return False
+            require(name and C.wstring_at(name) == '打开控制中心', 'MSAA Open item name mismatch.')
+            return True
+        finally:
+            if name:
+                automation.SysFreeString(name)
+
     try:
         owner = W.HWND()
-        require(acc.AccessibleObjectFromWindow(hwnd, -4, iid, C.byref(popup)) == 0 and popup
-                and acc.WindowFromAccessibleObject(popup, C.byref(owner)) == 0 and owner.value == hwnd
-                and integer(popup, 13) == 0x0B, 'Cannot verify MSAA popup identity.')  # get_accRole
-        require(method(popup, 9, Variant, ptr)(popup, Variant(vt=3, value=1), C.byref(dispatch)) == 0
-                and dispatch and method(dispatch, 0, ptr, ptr)(dispatch, iid, C.byref(item)) == 0 and item,
-                'Cannot resolve first MSAA menu item.')  # get_accChild, QueryInterface
-        require(integer(item, 13) == 0x0C and not integer(item, 14) & 0x18001  # unavailable/invisible/offscreen
-                and method(item, 10, Variant, ptr)(item, self_id, C.byref(name)) == 0 and name
-                and C.wstring_at(name) == '打开控制中心', 'MSAA Open item mismatch or unavailable.')
+        hr = acc.AccessibleObjectFromWindow(hwnd, -4, iid, C.byref(popup))  # OBJID_CLIENT
+        require(status('AccessibleObjectFromWindow', hr) == 0 and popup, 'Cannot resolve MSAA popup.')
+        hr = acc.WindowFromAccessibleObject(popup, C.byref(owner))
+        require(status('WindowFromAccessibleObject', hr) == 0 and owner.value == hwnd, 'MSAA popup owner mismatch.')
+        require(integer(popup, self_id, 13, 'popup.get_accRole') == 0x0B, 'Cannot verify MSAA popup role.')
+
+        # Simple elements have no IDispatch (get_accChild can return S_FALSE).
+        # Try the numeric ID first. Only unsupported reads can lead to the full
+        # object path; never retry an action or bypass an identity/state mismatch.
+        target, child = popup, first
+        result['msaaTarget'] = 'popup.child1'
+        if not verify_item(target, child, 'child1'):
+            hr = method(popup, 9, Variant, ptr)(popup, first, C.byref(dispatch))
+            require(status('get_accChild', hr) == 0 and dispatch, 'Cannot resolve MSAA child dispatch.')
+            hr = method(dispatch, 0, ptr, ptr)(dispatch, iid, C.byref(item))
+            require(status('QueryInterface', hr) == 0 and item, 'Cannot resolve child IAccessible.')
+            target, child = item, self_id
+            result['msaaTarget'] = 'item.self'
+            require(verify_item(target, child, 'item'), 'Cannot verify MSAA child properties.')
         result['msaaItemVerified'] = True
         require(still_current(), 'Popup changed before MSAA activation.')
-        hr = method(item, 25, Variant)(item, self_id)  # IAccessible::accDoDefaultAction
+        hr = method(target, 25, Variant)(target, child)  # IAccessible::accDoDefaultAction
         result['defaultActionHresult'] = hr
-        require(hr == 0, 'MSAA Open default action failed.')
+        require(status('accDoDefaultAction', hr) == 0, 'MSAA Open default action failed.')
     finally:
-        if name:
-            automation.SysFreeString(name)
         for obj in (item, dispatch, popup):
             if obj:
                 method(obj, 2)(obj)  # IUnknown::Release
@@ -556,21 +610,43 @@ def exercise_first_run(exe, root, output, playwright, evidence):
 
 
 def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
+    started = time.monotonic()
     pair = wait_for(proc, lambda: windows(proc), 'native control and tray HWNDs', 45)
     main, tray = pair
+    expected_pair = ((main, window_thread(proc, main, 'control'), 'FileTransitDeskControl'),
+                     (tray, window_thread(proc, tray, 'tray'), 'FileTransitDeskWindow'))
+    startup = {'pairMs': round((time.monotonic() - started) * 1000), 'incompleteSamples': 0}
 
     def state(expected):
-        require(windows(proc) == pair, 'Control or tray HWND was lost or replaced.')
+        if windows(proc, expected_pair) is None:
+            if 'visibleMs' not in startup:
+                startup['incompleteSamples'] += 1
+            return False
         if not user.IsWindowVisible(main):
             return expected == 'hidden'
         return expected == ('minimized' if user.IsIconic(main) else 'visible')
 
-    wait_for(proc, lambda: state('visible'), 'visible native control')
+    try:
+        wait_for(proc, lambda: state('visible'), 'visible native control')
+        startup['visibleMs'] = round((time.monotonic() - started) * 1000)
+    except SystemExit:
+        # Keep startup diagnostics even before the first capture, without
+        # exporting window titles, user paths, process arguments or launch keys.
+        startup.update(failedMs=round((time.monotonic() - started) * 1000),
+                       controlOwned=owned(proc, main), trayOwned=owned(proc, tray),
+                       controlVisible=bool(user.IsWindowVisible(main)), profileCreated=profile.is_dir())
+        print('Native startup failed:', json.dumps(startup), flush=True)
+        failed = menu_evidence if menu_evidence is not None else {}
+        failed['failedStartup'] = startup
+        (output / 'scales.json').write_text(json.dumps(failed, indent=2), encoding='utf-8')
+        raise
     origin = control_origin(proc)
     dpi = user.GetDpiForWindow(main)
     require(dpi, 'Missing native window DPI.')
     evidence = menu_evidence if menu_evidence is not None else {
         'windowDpi': dpi, 'windowDpiSource': 'Windows GetDpiForWindow', 'webview2': {}}
+    evidence['menuStartup' if menu_evidence is not None else 'startup'] = startup
+    print('Native startup:', json.dumps(startup), flush=True)
     page = render = None
     if playwright:
         page, render = connect_renderer(proc, profile, playwright, origin, evidence)
