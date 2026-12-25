@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import traceback
+from uuid import UUID
 
 if not (sys.platform == 'win32' and os.getenv('GITHUB_ACTIONS') == 'true'
         and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and os.getenv('RUNNER_ARCH') == 'X64'):
@@ -42,6 +43,7 @@ user.SendMessageTimeoutW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT,
 user.GetMenuItemID.argtypes = [W.HMENU, C.c_int]
 user.GetMenuStringW.argtypes = [W.HMENU, W.UINT, W.LPWSTR, C.c_int, W.UINT]
 user.GetMenuState.argtypes = [W.HMENU, W.UINT, W.UINT]
+user.GetMenuState.restype = W.UINT
 user.SetThreadDpiAwarenessContext.argtypes = [C.c_void_p]
 user.SetThreadDpiAwarenessContext.restype = C.c_void_p
 for fn in (user.GetDpiForWindow, user.IsIconic, user.IsZoomed, user.IsWindowVisible, user.IsWindow):
@@ -108,7 +110,79 @@ def post(proc, hwnd, message, w=0, l=0):
     require(owned(proc, hwnd) and user.PostMessageW(hwnd, message, w, l), 'Window message failed.')
 
 
-def open_from_tray_menu(proc, tray):
+class GuiThreadInfo(C.Structure):
+    _fields_ = [('size', W.DWORD), ('flags', W.DWORD), ('active', W.HWND),
+                ('otherWindows', W.HWND * 5), ('caret', W.RECT)]
+
+
+def active_on_own_thread(proc, hwnd):
+    pid = W.DWORD()
+    thread = user.GetWindowThreadProcessId(hwnd, C.byref(pid))
+    info = GuiThreadInfo(C.sizeof(GuiThreadInfo))
+    # Never pass zero: that would inspect the foreground thread instead.
+    require(thread and pid.value == proc.pid and user.GetGUIThreadInfo(thread, C.byref(info)),
+            'Cannot verify control thread activation.')
+    return info.active == hwnd
+
+
+class Variant(C.Structure):
+    # VARIANT on the x64 runner. Only VT_I4 values are used for child IDs and roles.
+    _fields_ = [('vt', W.WORD), ('reserved', W.WORD * 3), ('value', W.LONG),
+                ('padding', C.c_byte * 4), ('extra', C.c_uint64)]
+
+
+def invoke_open_item(hwnd, still_current, result):
+    # oleacc.h: the popup's OBJID_CLIENT is ROLE_SYSTEM_MENUPOPUP; its real
+    # IAccessible children are numbered from 1, unlike zero-based HMENU positions.
+    ole, acc, automation = (C.WinDLL(name) for name in ('ole32', 'oleacc', 'oleaut32'))
+    ptr = C.c_void_p
+    iid = C.create_string_buffer(UUID('618736e0-3c3d-11cf-810c-00aa00389b71').bytes_le)
+    acc.AccessibleObjectFromWindow.argtypes = [W.HWND, W.DWORD, ptr, C.POINTER(ptr)]
+    acc.WindowFromAccessibleObject.argtypes = [ptr, C.POINTER(W.HWND)]
+    require(C.sizeof(Variant) == 24 and ole.CoInitializeEx(None, 2) in (0, 1), 'MSAA initialization failed.')
+    popup, dispatch, item = ptr(), ptr(), ptr()
+    self_id = Variant(vt=3, value=0)  # VT_I4, CHILDID_SELF
+
+    def method(obj, slot, *types):
+        table = C.cast(obj, C.POINTER(C.POINTER(ptr)))[0]
+        return C.WINFUNCTYPE(W.LONG, ptr, *types)(table[slot])
+
+    def integer(obj, slot):
+        value = Variant()
+        try:
+            require(method(obj, slot, Variant, ptr)(obj, self_id, C.byref(value)) == 0 and value.vt == 3,
+                    'Cannot read MSAA role or state.')
+            return value.value
+        finally:
+            automation.VariantClear(C.byref(value))
+
+    name = ptr()
+    try:
+        owner = W.HWND()
+        require(acc.AccessibleObjectFromWindow(hwnd, -4, iid, C.byref(popup)) == 0 and popup
+                and acc.WindowFromAccessibleObject(popup, C.byref(owner)) == 0 and owner.value == hwnd
+                and integer(popup, 13) == 0x0B, 'Cannot verify MSAA popup identity.')  # get_accRole
+        require(method(popup, 9, Variant, ptr)(popup, Variant(vt=3, value=1), C.byref(dispatch)) == 0
+                and dispatch and method(dispatch, 0, ptr, ptr)(dispatch, iid, C.byref(item)) == 0 and item,
+                'Cannot resolve first MSAA menu item.')  # get_accChild, QueryInterface
+        require(integer(item, 13) == 0x0C and not integer(item, 14) & 0x18001  # unavailable/invisible/offscreen
+                and method(item, 10, Variant, ptr)(item, self_id, C.byref(name)) == 0 and name
+                and C.wstring_at(name) == '打开控制中心', 'MSAA Open item mismatch or unavailable.')
+        result['msaaItemVerified'] = True
+        require(still_current(), 'Popup changed before MSAA activation.')
+        hr = method(item, 25, Variant)(item, self_id)  # IAccessible::accDoDefaultAction
+        result['defaultActionHresult'] = hr
+        require(hr == 0, 'MSAA Open default action failed.')
+    finally:
+        if name:
+            automation.SysFreeString(name)
+        for obj in (item, dispatch, popup):
+            if obj:
+                method(obj, 2)(obj)  # IUnknown::Release
+        ole.CoUninitialize()
+
+
+def open_from_tray_menu(proc, tray, result):
     # TrackPopupMenu(TPM_RETURNCMD) returns the selected ID to trayPopup. Drive
     # that loop, not WM_COMMAND, and never send input to the desktop or Explorer.
     pid = W.DWORD()
@@ -148,17 +222,19 @@ def open_from_tray_menu(proc, tray):
                 and user.GetMenuStringW(menu.value, 0, text, len(text), by_position)
                 and text.value == '打开控制中心', 'Unexpected first tray item; refusing selection.')
 
-        def open_highlighted():
-            require(popup() == hwnd, 'Tray menu disappeared before selection.')
-            flags = user.GetMenuState(menu.value, 0, by_position)
-            require(flags != -1 and not flags & 3, 'Open menu item unavailable or disabled.')
-            return flags & 0x80  # MF_HILITE
+        # MF_HILITE is transient, not evidence of execution. Check enabled state
+        # and bind the accessible default action to this exact popup instead.
+        def still_current():
+            current = C.c_size_t()
+            return (popup() == hwnd and user.SendMessageTimeoutW(hwnd, 0x01E1, 0, 0, 2, 1000, C.byref(current))
+                    and current.value == menu.value and user.GetMenuItemID(menu.value, 0) == 1
+                    and not user.GetMenuState(menu.value, 0, by_position) & 3)
 
-        # HOME always targets the first row, regardless of pointer position or DPI.
-        post(proc, hwnd, 0x100, 0x24, 0x01470001)  # WM_KEYDOWN, VK_HOME
-        wait_for(proc, open_highlighted, 'highlighted Open menu item', timeout=3, interval=0.02)
-        post(proc, hwnd, 0x100, 0x0D, 0x001C0001)  # WM_KEYDOWN, VK_RETURN
+        result['nativeItemVerified'] = True
+        require(still_current(), 'Tray menu changed or Open item disabled.')
+        invoke_open_item(hwnd, still_current, result)
         wait_for(proc, lambda: not popup(), 'native menu dismissal', timeout=5, interval=0.02)
+        result['dismissed'] = True
     except BaseException:
         if owned(proc, tray):
             user.SendMessageTimeoutW(tray, 0x1F, 0, 0, 2, 500, None)  # WM_CANCELMODE; outer finally reaps owner
@@ -182,7 +258,7 @@ def release_surface(proc, main, profile):
     require(not any(listeners(host) for host in hosts), 'Unexpected release WebView2 listener.')
     if not hosts or not profile.is_dir():
         return False
-    allowed = {proc.pid, *(host.pid for host in hosts)}
+    webview_pids = {host.pid for host in hosts}
     children = []
 
     @callback
@@ -199,13 +275,21 @@ def release_surface(proc, main, profile):
     for hwnd in children:
         pid = W.DWORD()
         user.GetWindowThreadProcessId(hwnd, C.byref(pid))
-        if pid.value not in allowed or not user.IsWindowVisible(hwnd):
+        if not user.IsWindowVisible(hwnd):
+            continue
+        # A full-size native host child alone is not a WebView2 surface.
+        if pid.value == proc.pid:
+            name = C.create_unicode_buffer(128)
+            user.GetClassNameW(hwnd, name, len(name))
+            if not name.value.startswith(('Chrome_WidgetWin_', 'Chrome_RenderWidgetHostHWND')):
+                continue
+        elif pid.value not in webview_pids:
             continue
         if (user.GetWindowRect(hwnd, C.byref(surface))
                 and abs(surface.right - surface.left - client.right) <= 3
                 and abs(surface.bottom - surface.top - client.bottom) <= 3
                 and user.SendMessageTimeoutW(hwnd, 0, 0, 0, 2, 2000, None)):
-            return True
+            return 'host Chromium child' if pid.value == proc.pid else 'WebView2 process child'
     return False
 
 
@@ -471,7 +555,7 @@ def exercise_first_run(exe, root, output, playwright, evidence):
     print('Portable default, stopped home without account setup and remembered cold restart passed.')
 
 
-def exercise(proc, launch, profile, output, playwright):
+def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
     pair = wait_for(proc, lambda: windows(proc), 'native control and tray HWNDs', 45)
     main, tray = pair
 
@@ -485,8 +569,9 @@ def exercise(proc, launch, profile, output, playwright):
     origin = control_origin(proc)
     dpi = user.GetDpiForWindow(main)
     require(dpi, 'Missing native window DPI.')
-    evidence = {'windowDpi': dpi, 'windowDpiSource': 'Windows GetDpiForWindow', 'webview2': {}}
-    render = None
+    evidence = menu_evidence if menu_evidence is not None else {
+        'windowDpi': dpi, 'windowDpiSource': 'Windows GetDpiForWindow', 'webview2': {}}
+    page = render = None
     if playwright:
         page, render = connect_renderer(proc, profile, playwright, origin, evidence)
 
@@ -499,8 +584,8 @@ def exercise(proc, launch, profile, output, playwright):
         if render:
             dimensions = render(output, label)
         else:
-            wait_for(proc, lambda: release_surface(proc, main, profile), 'responsive native WebView2 child')
-            dimensions = {}
+            surface = wait_for(proc, lambda: release_surface(proc, main, profile), 'responsive native WebView2 child')
+            dimensions = {'responsiveSurface': surface}
         rect = W.RECT()
         require(user.GetClientRect(main, C.byref(rect)), 'Missing native client area.')
         dimensions['clientPixels'] = [rect.right, rect.bottom]
@@ -511,6 +596,12 @@ def exercise(proc, launch, profile, output, playwright):
         require(user.GetWindowRect(main, C.byref(rect)), 'Missing native outer frame.')
         dimensions['framePixels'] = [rect.right - rect.left, rect.bottom - rect.top]
         record(output, evidence, label, dimensions)
+
+    if menu_evidence is not None:
+        check('tray-menu-baseline')
+        exercise_menu(proc, pair, output, evidence, page, origin, check, state)
+        quit_from_tray(proc, pair)
+        return evidence
 
     check('launch')
     original = evidence['webview2']['launch']['framePixels']
@@ -594,48 +685,6 @@ def exercise(proc, launch, profile, output, playwright):
             second.wait()
     check('second-launch')
 
-    menu_checks = evidence['trayContextMenu'] = []
-    if render:
-        document = page.evaluate_handle('document')
-        original_url = page.url
-        requests = {'navigation': 0, 'exchange': 0}
-
-        def observe(request):
-            if request.is_navigation_request():
-                requests['navigation'] += 1
-            if request.url == origin + '/control/api/exchange':
-                requests['exchange'] += 1
-
-        page.on('request', observe)
-    try:
-        # Three independent hidden-to-visible transitions plus an already-open selection.
-        for index, initial in enumerate(('hidden', 'visible', 'hidden', 'hidden'), 1):
-            label = f'tray-menu-{index}'
-            print(f'Checking native tray menu: {index} from {initial}', flush=True)
-            result = {'from': initial, 'verified': False}
-            menu_checks.append(result)
-            (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
-            if initial == 'hidden':
-                post(proc, main, WM_CLOSE)
-            wait_for(proc, lambda: state(initial), label + ' initial state')
-            open_from_tray_menu(proc, tray)
-            result.update(openHighlighted=True, dismissed=True)
-            check(label)
-            require(state('visible'), 'Tray selection changed the control or tray HWND.')
-            if render:
-                require(document.evaluate('previous => previous === document') and page.url == original_url
-                        and not any(requests.values()), 'Tray menu reloaded or reauthorized the control page.')
-                result.update(documentCheck='same document', **requests)
-            else:
-                result.update(documentCheck='not available without CDP')
-            result.update(verified=True, sameOwnerAndWindows=True)
-            (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
-            print('Native tray menu Open:', json.dumps(result), flush=True)
-    finally:
-        if render:
-            page.remove_listener('request', observe)
-            document.dispose()
-
     def resize(width, height, label):
         require(state('visible') and user.SetWindowPos(main, None, 0, 0, width, height, 0x16),
                 'Cannot resize the native control.')  # NOMOVE | NOZORDER | NOACTIVATE
@@ -670,6 +719,55 @@ def exercise(proc, launch, profile, output, playwright):
         check('restored')
     quit_from_tray(proc, pair)
     return evidence
+
+
+def exercise_menu(proc, pair, output, evidence, page, origin, check, state):
+    main, tray = pair
+    menu_checks = evidence['trayContextMenu'] = []
+    if page:
+        document = page.evaluate_handle('document')
+        original_url = page.url
+        requests = {'navigation': 0, 'exchange': 0}
+
+        def observe(request):
+            if request.is_navigation_request():
+                requests['navigation'] += 1
+            if request.url == origin + '/control/api/exchange':
+                requests['exchange'] += 1
+
+        page.on('request', observe)
+    try:
+        for index, initial in enumerate(('hidden', 'visible', 'hidden', 'hidden'), 1):
+            label = f'tray-menu-{index}'
+            print(f'Checking native tray menu: {index} from {initial}', flush=True)
+            result = {'from': initial, 'action': 'MSAA accDoDefaultAction', 'verified': False}
+            menu_checks.append(result)
+            try:
+                if initial == 'hidden':
+                    post(proc, main, WM_CLOSE)
+                wait_for(proc, lambda: state(initial), label + ' initial state')
+                result['activeBeforeMenu'] = active_on_own_thread(proc, main)
+                result['check'] = 'restore hidden window' if initial == 'hidden' else 'reuse visible window'
+                open_from_tray_menu(proc, tray, result)
+                wait_for(proc, lambda: state('visible') and active_on_own_thread(proc, main),
+                         label + ' original control activation', timeout=5)
+                result['activeOnControlThread'] = True
+                check(label)
+                require(state('visible'), 'Tray selection changed the control or tray HWND.')
+                if page:
+                    require(document.evaluate('previous => previous === document') and page.url == original_url
+                            and not any(requests.values()), 'Tray menu reloaded or reauthorized the control page.')
+                    result.update(documentCheck='same document', **requests)
+                else:
+                    result.update(documentCheck='not available without CDP')
+                result.update(verified=True, sameOwnerAndWindows=True)
+            finally:
+                (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+                print('Native tray menu Open:', json.dumps(result), flush=True)
+    finally:
+        if page:
+            page.remove_listener('request', observe)
+            document.dispose()
 
 
 # Observe the application's own trusted input and rendered status. The first rAF with a
@@ -831,22 +929,25 @@ def main():
         from playwright.sync_api import sync_playwright
         driver = sync_playwright()
     with tempfile.TemporaryDirectory(dir=runner, ignore_cleanup_errors=True) as root, driver as pw:
-        profile = Path(root) / 'data' / 'private' / 'WebView2'
+        def run_window(data, menu_evidence=None):
+            def launch():
+                return subprocess.Popen([exe, '-data', data], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        def launch():
-            return subprocess.Popen([exe, '-data', Path(root) / 'data'], stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = launch()
+            try:
+                return exercise(proc, launch, data / 'private' / 'WebView2', output, pw, menu_evidence=menu_evidence)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
-        proc = launch()
-        try:
-            evidence = exercise(proc, launch, profile, output, pw)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+        evidence = run_window(Path(root) / 'data')
         if args.render:
             exercise_first_run(exe, Path(root).resolve() / 'portable', output, pw, evidence)
             measure_loopback(exe, Path(root) / 'interaction', output, pw, evidence)
+        # Keep all independent evidence even if the runner's menu provider is unavailable.
+        run_window(Path(root) / 'menu', menu_evidence=evidence)
     print(f'{variant}: native HWND reuse and tray quit passed.')
 
 
