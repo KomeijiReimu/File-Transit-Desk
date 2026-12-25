@@ -29,8 +29,8 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: |
-          go test -c -o /tmp/file-trans-server.test.exe ./internal/server
-          go build -o /tmp/file-trans-server.exe ./cmd/server
+          go test -c -o "$RUNNER_TEMP/file-trans-server.test.exe" ./internal/server
+          go build -o "$RUNNER_TEMP/file-trans-server.exe" ./cmd/server
 
   backend-windows-config:
     runs-on: windows-latest
@@ -44,7 +44,7 @@ jobs:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
       # fsutil/config 不依赖 SQLite/CGO，单独作为 Windows 路径与原子保存语义门禁。
-      - run: go test ./internal/fsutil ./internal/config
+      - run: go test ./internal/fsutil ./internal/config ./internal/instance ./cmd/desktop
       - name: Verify administrator system paths on Windows
         env:
           CGO_ENABLED: "1"
@@ -124,11 +124,12 @@ jobs:
             exit 1
           fi
           curl -sS -o /dev/null "http://127.0.0.1:18080/t/known-secret-token/download?lease=known-secret-lease"
+          curl -sS -o /dev/null "http://127.0.0.1:18080/share/known-share-token"
           curl -sS -o /dev/null "http://127.0.0.1:18080/t/known-secret-nosuffix?lease=known-nosuffix-lease"
           curl -sS -o /dev/null "http://127.0.0.1:18080/api/files/download-by-lease?lease=known-api-lease"
           sleep 1
           logs="$(docker logs "$frontend" 2>&1)"
-          if [[ "$logs" == *"known-secret-token"* || "$logs" == *"known-secret-lease"* || "$logs" == *"known-secret-nosuffix"* || "$logs" == *"known-nosuffix-lease"* || "$logs" == *"known-api-lease"* ]]; then
+          if [[ "$logs" == *"known-share-token"* || "$logs" == *"known-secret-token"* || "$logs" == *"known-secret-lease"* || "$logs" == *"known-secret-nosuffix"* || "$logs" == *"known-nosuffix-lease"* || "$logs" == *"known-api-lease"* ]]; then
             printf '%s\n' "$logs"
             exit 1
           fi
@@ -155,6 +156,8 @@ jobs:
         run: bash -n scripts/dev.sh
       - name: Test password helper script
         run: python -m unittest discover -s scripts -p 'test*.py'
+      - name: Validate Linux launcher and development port forwarding
+        run: python scripts/check-dev-launchers.py
       - name: Check whitespace errors
         env:
           EVENT_NAME: ${{ github.event_name }}
