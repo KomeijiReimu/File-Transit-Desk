@@ -62,12 +62,14 @@ function publicLocation(value?: string) {
   const text = value?.trim() || ''
   return /^(?:[\\/]|[a-z]:)|(?:^|[\\/])\.\.(?:[\\/]|$)/i.test(text) ? '' : text
 }
-const locationName = computed(() => publicLocation(info.value?.dirName))
-const locationPath = computed(() => publicLocation(info.value?.path))
+// 最后一次使用后，刷新可能只返回失效原因。回执只保留本次上传已公开的位置。
+const receiptLocation = ref({ name: '', path: '' })
+const locationName = computed(() => publicLocation(info.value?.dirName) || (allUploaded.value ? receiptLocation.value.name : ''))
+const locationPath = computed(() => publicLocation(info.value?.path) || (allUploaded.value ? receiptLocation.value.path : ''))
 
 const headline = computed(() => {
   if (!info.value) return '正在准备分享…'
-  if (isUpload.value && finishedCount.value) return finishedCount.value === queue.value.length ? '上传完成' : `已上传 ${finishedCount.value} 个文件`
+  if (isUpload.value && finishedCount.value) return allUploaded.value ? '上传完成' : `已上传 ${finishedCount.value} 个文件`
   if (isUpload.value && unknownCount.value) return '上传结果待确认'
   if (!validFlag.value && !downloadStarted.value) return '分享不可用'
   return isUpload.value ? '发送文件' : (locationPath.value.split(/[\\/]/).filter(Boolean).pop() || locationName.value || '下载文件')
@@ -174,6 +176,7 @@ const {
     const previousServerBytes = info.value?.uploadedBytes || 0
     uploadedBytesSinceInfo.value += item.file.size
     const previous = info.value
+    receiptLocation.value = { name: publicLocation(previous?.dirName), path: publicLocation(previous?.path) }
     const uses = (previous?.uses ?? previous?.used ?? 0) + 1
     if (previous?.maxUses && uses >= previous.maxUses) {
       info.value = { ...previous, uses, valid: false, reason: 'exhausted' }
@@ -189,6 +192,8 @@ const {
   },
   shouldStopBatch: (_item, queue) => !validFlag.value && queue.some((item) => item.status === 'queued' || item.status === 'error'),
 })
+
+const allUploaded = computed(() => finishedCount.value > 0 && finishedCount.value === queue.value.length)
 
 function pickFiles() {
   if (!validFlag.value || uploadBusy.value) return
@@ -369,7 +374,7 @@ onUnmounted(() => {
           </template>
           <div v-else-if="!finishedCount || finishedCount < queue.length" class="alert" :class="finishedCount || unknownCount ? 'info' : 'error'" role="status">{{ reasonLabel }}</div>
 
-            <div v-if="queue.length && (uploadBusy || finishedCount < queue.length)" class="share-actions share-upload-actions">
+            <div v-if="queue.length && !allUploaded" class="share-actions share-upload-actions">
               <div class="upload-summary share-upload-summary">
                 <div>
                   <strong role="status">{{ summary }}</strong>
@@ -386,12 +391,14 @@ onUnmounted(() => {
                 <AppIcon class="q-icon" :name="item.status === 'success' ? 'check' : item.status === 'error' ? 'alert-triangle' : 'file'" />
                 <div class="q-file">
                   <strong>{{ item.savedName || item.file.name }}</strong>
-                  <small>{{ formatBytes(item.file.size) }} · <span class="q-status">{{
-                    item.status === 'queued' ? '待上传'
-                    : item.status === 'uploading' ? item.progress >= 100 ? '处理中…' : `上传中 ${item.progress}%`
-                    : item.status === 'success' ? '已完成'
-                    : item.error || '失败'
-                  }}</span></small>
+                  <small>
+                    {{ formatBytes(item.file.size) }}<template v-if="!allUploaded"> · <span class="q-status">{{
+                      item.status === 'queued' ? '待上传'
+                      : item.status === 'uploading' ? item.progress >= 100 ? '处理中…' : `上传中 ${item.progress}%`
+                      : item.status === 'success' ? '已完成'
+                      : item.error || '失败'
+                    }}</span></template>
+                  </small>
                   <div v-if="item.status !== 'success'" class="upload-progress" role="progressbar" :aria-valuenow="item.progress" aria-valuemin="0" aria-valuemax="100" :aria-label="`${item.file.name} 上传进度 ${item.progress}%`">
                     <span :style="{ width: `${item.progress}%` }" />
                   </div>
@@ -403,7 +410,9 @@ onUnmounted(() => {
                   <button v-if="validFlag && item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryItem(item)">重试</button>
                   <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
                   <button v-if="item.status === 'uploading'" class="mini-btn danger" type="button" :aria-description="item.file.name" @click="cancelUpload(item)">取消上传</button>
-                  <button v-if="item.status !== 'uploading'" class="mini-btn danger" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeItem(item.id)">移除</button>
+                  <button v-if="item.status !== 'uploading'" class="mini-btn" :class="{ danger: item.status !== 'success' }" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeItem(item.id)">
+                    {{ item.status === 'success' ? '移除记录' : '移除' }}
+                  </button>
                 </div>
               </li>
             </ul>

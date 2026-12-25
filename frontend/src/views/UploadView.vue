@@ -34,6 +34,7 @@ const {
   currentUpload,
   busy: uploadBusy,
   hasPendingUploads,
+  finishedCount,
   totalBytes,
   finishedBytes,
   overallProgress,
@@ -55,6 +56,7 @@ const dirOptions = computed(() => dirs.value.map((dir) => ({
 const canUpload = computed(() => Boolean(selectedDir.value?.canUpload ?? selectedDir.value?.allowUpload))
 const hasBlockedTarget = computed(() => uploadQueue.value.some(item => item.status === 'blocked'))
 const readyToSend = computed(() => uploadQueue.value.every(item => item.status === 'queued'))
+const allUploaded = computed(() => finishedCount.value > 0 && finishedCount.value === uploadQueue.value.length)
 // 只收位置没有列表可看，返回首页才能看到共享方新添加的文件。
 const canViewTarget = computed(() => !!selectedDir.value && selectedDir.value.canDownload !== false
   && selectedDir.value.allowDownload !== false && !pathError.value)
@@ -201,7 +203,10 @@ watch(() => route.query, () => {
     <div v-else-if="selectedDir || uploadQueue.length" class="upload-workbench">
       <div v-if="uploadQueue.length" class="upload-panel">
         <div class="section-heading">
-          <h2>{{ uploading ? '正在上传' : '上传队列' }}<span class="count-badge">{{ uploadQueue.length }}</span></h2>
+          <h2 aria-live="polite" aria-atomic="true">
+            <template v-if="allUploaded">{{ summary }}</template>
+            <template v-else>{{ uploading ? '正在上传' : '上传队列' }}<span class="count-badge">{{ uploadQueue.length }}</span></template>
+          </h2>
           <small v-if="readyToSend">共 {{ formatBytes(totalBytes) }}</small>
         </div>
 
@@ -211,9 +216,16 @@ watch(() => route.query, () => {
             <div class="q-file">
               <strong>{{ item.savedName || item.file.name }}</strong>
               <small>保存到 {{ item.dirName }}/{{ item.path }}</small>
-              <small>{{ formatBytes(item.file.size) }} · <span class="q-status">{{ item.status === 'queued' ? '待上传' : item.status === 'uploading' ? item.progress >= 100 ? '处理中…' : `上传中 ${item.progress}%` : item.status === 'success' ? '已完成' : item.error }}</span></small>
-              <div class="upload-progress" role="progressbar" :aria-valuenow="item.status === 'success' ? 100 : item.progress" aria-valuemin="0" aria-valuemax="100" :aria-label="`${item.file.name} 上传进度 ${item.status === 'success' ? 100 : item.progress}%`">
-                <span :style="{ width: `${item.status === 'success' ? 100 : item.progress}%` }" />
+              <small>
+                {{ formatBytes(item.file.size) }}<template v-if="!allUploaded"> · <span class="q-status">{{
+                  item.status === 'queued' ? '待上传'
+                  : item.status === 'uploading' ? item.progress >= 100 ? '处理中…' : `上传中 ${item.progress}%`
+                  : item.status === 'success' ? '已完成'
+                  : item.error
+                }}</span></template>
+              </small>
+              <div v-if="item.status !== 'success'" class="upload-progress" role="progressbar" :aria-valuenow="item.progress" aria-valuemin="0" aria-valuemax="100" :aria-label="`${item.file.name} 上传进度 ${item.progress}%`">
+                <span :style="{ width: `${item.progress}%` }" />
               </div>
               <small v-if="item.status === 'uploading'" class="upload-progress-text">
                 {{ formatBytes(item.loaded) }} / {{ formatBytes(item.total || item.file.size) }} · {{ formatSpeed(item.speedBps) }} · 剩余 {{ formatDuration(item.etaSeconds) }}
@@ -223,12 +235,14 @@ watch(() => route.query, () => {
               <button v-if="item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryUpload(item)">重试</button>
               <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
               <button v-if="item.status === 'uploading'" class="mini-btn danger" type="button" :aria-description="item.file.name" @click="cancelUpload(item)">取消上传</button>
-              <button v-if="item.status !== 'uploading'" class="mini-btn danger" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeUpload(item.id)">移除</button>
+              <button v-if="item.status !== 'uploading'" class="mini-btn" :class="{ danger: item.status !== 'success' }" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeUpload(item.id)">
+                {{ item.status === 'success' ? '移除记录' : '移除' }}
+              </button>
             </div>
           </li>
         </ul>
 
-        <div class="upload-summary" :class="{ 'is-ready': readyToSend }">
+        <div v-if="!allUploaded" class="upload-summary" :class="{ 'is-ready': readyToSend }">
           <div :class="{ 'visually-hidden': readyToSend }">
             <strong role="status">{{ readyToSend ? `待上传 ${uploadQueue.length} 个文件` : summary }}</strong>
             <small>{{ formatBytes(finishedBytes) }} / {{ formatBytes(totalBytes) }}<template v-if="uploading"> · {{ formatSpeed(currentSpeed) }}</template></small>

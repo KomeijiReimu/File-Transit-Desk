@@ -97,11 +97,10 @@
 .upload-queue li:is([data-status='error'], [data-status='blocked']) :is(.q-icon, .q-status) { color: var(--danger); }
 .upload-queue li[data-status='unknown'] small { color: var(--notice); }
 .upload-queue li[data-status='success'] .q-status { color: var(--success); }
-.upload-queue li[data-status='success'] .mini-btn.danger { color: var(--muted); border-color: transparent; background: transparent; }
+.upload-queue li[data-status='success'] .mini-btn:not(:hover, :focus-visible) { color: var(--muted); border-color: transparent; background: transparent; }
 .upload-progress { height: 5px; overflow: hidden; border-radius: 5px; background: var(--border); }
 .upload-progress span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--primary-a), var(--glow)); transition: width .16s linear; }
 .q-file .upload-progress { margin-top: 5px; height: 4px; }
-.upload-queue li[data-status='success'] .upload-progress span { background: var(--success); }
 .upload-queue li[data-status='error'] .upload-progress span { background: var(--danger); }
 .upload-progress-text { margin-top: 4px; }
 
@@ -178,6 +177,8 @@
   .upload-summary .primary-btn { width: 100%; min-height: 54px; border-radius: 17px; font-size: 1rem; order: 4; }
   .upload-summary .ghost-btn { order: 5; width: 100%; }
   .q-icon { width: 36px; height: 36px; padding: 8px; }
+  .upload-queue li[data-status='success'] { gap: 8px; }
+  .upload-queue li[data-status='success'] .mini-btn { padding-inline: 5px; }
   .transfer-card-head { flex-wrap: wrap; }
 }
 @container upload-area (max-width: 500px) {

@@ -187,18 +187,30 @@ describe('UploadView upload identity lifecycle', () => {
   })
 
   it('replaces Start with the completion receipt and restores it for another selection', async () => {
-    apiMocks.uploadByLease.mockResolvedValueOnce({ ok: true, fileName: 'photo (1).jpg' })
+    const savedName = `${'photo'.repeat(20)} (1).jpg`
+    apiMocks.uploadByLease.mockResolvedValueOnce({ ok: true, fileName: savedName })
+    route.query = { dir: 'uploads', path: '旅行' }
     const wrapper = await mountView()
     try {
       await addFiles(wrapper, ['photo.jpg'])
       await button(wrapper, '开始上传').trigger('click')
       await flushPromises()
-      expect(wrapper.get('.upload-summary [role="status"]').text()).toContain('上传完成')
-      expect(wrapper.find('.upload-summary button').exists()).toBe(false)
-      expect(wrapper.get('.upload-queue [data-status="success"]').text()).toContain('photo (1).jpg')
+      expect(wrapper.get('.upload-panel h2[aria-live="polite"]').text()).toBe('上传完成，共 1 个文件。')
+      expect(wrapper.find('.upload-summary, [role="progressbar"], .q-status').exists()).toBe(false)
+      const receipt = wrapper.get('.upload-queue [data-status="success"]')
+      expect(receipt.get('strong').text()).toBe(savedName)
+      expect(receipt.text()).toContain('保存到 上传目录/旅行')
+      expect(receipt.text()).toContain('4 B')
+      expect(receipt.get('button').text()).toBe('移除记录')
+      expect(receipt.get('button').classes()).not.toContain('danger')
+      expect(receipt.get('button').attributes('aria-description')).toBe(savedName)
       expect(button(wrapper, '选择文件').attributes('disabled')).toBeUndefined()
       await addFiles(wrapper, ['second.txt'])
       expect(button(wrapper, '开始上传').attributes('disabled')).toBeUndefined()
+      expect(receipt.get('.q-status').text()).toBe('已完成')
+      expect(wrapper.get('[data-status="queued"] .q-actions button').text()).toBe('移除')
+      await button(wrapper, '移除记录').trigger('click')
+      expect(wrapper.find('[data-status="success"]').exists()).toBe(false)
       expect(wrapper.get('[data-status="queued"]').text()).toContain('second.txt')
       expect(apiMocks.createUploadLease).toHaveBeenCalledTimes(1)
     } finally {
