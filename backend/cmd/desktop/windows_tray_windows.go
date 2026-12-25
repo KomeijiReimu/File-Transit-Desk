@@ -6,7 +6,6 @@ import (
 	"log"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -137,34 +136,40 @@ const (
 
 var winTrayWindow atomic.Uintptr
 
-// Pass only an event index through the message queue. Neither the caller's
-// strings nor externally supplied window messages can put secrets on screen.
-var winServiceMessages = [...]string{
-	"共享状态已更新，请打开控制中心查看。",
-	"服务已启动。",
-	"服务已停止。",
-	"服务启动失败。",
-	"服务异常停止。",
-}
+// Only a result code crosses the window queue, never an error or path.
+const (
+	winShareStarted = iota + 1
+	winShareStartFailed
+)
 
-func notify(title, body string) {
+func notifyShareStart(started bool) {
 	hwnd := winTrayWindow.Load()
 	if hwnd == 0 {
 		return
 	}
-	var event uintptr
-	for _, s := range []string{body, title} {
-		for i, text := range winServiceMessages[1:] {
-			if s == text || s == strings.TrimSuffix(text, "。") {
-				event = uintptr(i + 1)
-				break
-			}
-		}
-		if event != 0 {
-			break
-		}
+	event := uintptr(winShareStartFailed)
+	if started {
+		event = winShareStarted
 	}
 	winUser.NewProc("PostMessageW").Call(hwnd, winTrayNotify, event, 0)
+}
+
+func shareStartBalloon(hwnd uintptr, id uint32, event uintptr) *winNotifyIcon {
+	const nifInfo, niifInfo, niifWarning = 0x10, 1, 2
+	balloon := &winNotifyIcon{hwnd: hwnd, id: id, flags: nifInfo}
+	balloon.size = uint32(unsafe.Sizeof(*balloon))
+	copy(balloon.title[:], windows.StringToUTF16("文件传输台"))
+	switch event {
+	case winShareStarted:
+		balloon.infoFlags = niifInfo
+		copy(balloon.info[:], windows.StringToUTF16("已开启共享。"))
+	case winShareStartFailed:
+		balloon.infoFlags = niifWarning
+		copy(balloon.info[:], windows.StringToUTF16("无法开启共享，请在主窗口查看原因。"))
+	default:
+		return nil
+	}
+	return balloon
 }
 
 func trayPopup(hwnd uintptr) uintptr {
@@ -207,12 +212,10 @@ func startTray(reopen func(), quit func()) func() {
 			case msg == winTrayStop:
 				winUser.NewProc("EndMenu").Call()
 				winUser.NewProc("PostQuitMessage").Call(0)
-			case msg == winTrayNotify && w < uintptr(len(winServiceMessages)):
-				const nifInfo, niifInfo = 0x10, 1
-				balloon := winNotifyIcon{size: data.size, hwnd: hwnd, id: data.id, flags: nifInfo, infoFlags: niifInfo}
-				copy(balloon.title[:], windows.StringToUTF16("文件传输台"))
-				copy(balloon.info[:], windows.StringToUTF16(winServiceMessages[w]))
-				shellNotify.Call(nimModify, uintptr(unsafe.Pointer(&balloon)))
+			case msg == winTrayNotify:
+				if balloon := shareStartBalloon(hwnd, data.id, w); balloon != nil {
+					shellNotify.Call(nimModify, uintptr(unsafe.Pointer(balloon)))
+				}
 			case msg == 0x10: // WM_CLOSE
 				go quit()
 			case taskbarCreated != 0 && msg == uint32(taskbarCreated):

@@ -247,11 +247,7 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 		err = c.engine.Apply(settings)
 	case "start":
 		err = c.engine.Start()
-		if err == nil {
-			notify("文件传输台", "已开启共享。")
-		} else {
-			notify("文件传输台", "无法开启共享，请在主窗口查看原因。")
-		}
+		notifyShareStart(err == nil)
 	case "stop":
 		err = c.engine.Stop()
 	case "stop-now":

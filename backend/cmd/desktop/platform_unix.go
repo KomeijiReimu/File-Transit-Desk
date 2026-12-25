@@ -60,4 +60,4 @@ func autostartEnabled() bool                      { return false }
 func autostart(bool) error                        { return errors.New("请使用系统的登录项设置。") }
 func contextMenuEnabled() bool                    { return false }
 func contextMenu(bool) error                      { return errors.New("此系统不支持右键分享。") }
-func notify(string, string)                       {}
+func notifyShareStart(bool)                       {}
