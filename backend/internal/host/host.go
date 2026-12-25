@@ -221,7 +221,9 @@ func (c *Controller) startLocked(mode string) (err error) {
 	if err := server.ValidateHostResources(cfg, c.bootstrap()); err != nil {
 		return err
 	}
-	options := server.Options{DevFrontendPort: 5173, HostPrivateDir: c.private}
+	// Listener prints synchronously before its first Accept. An unread stdout
+	// pipe must not block readiness (and all other control requests) on restart.
+	options := server.Options{DevFrontendPort: 5173, HostPrivateDir: c.private, DisableStartupMessage: true}
 	db := cfg.Database.Path
 	if mode == quick {
 		if c.desk {

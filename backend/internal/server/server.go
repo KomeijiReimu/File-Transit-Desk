@@ -87,6 +87,8 @@ type Options struct {
 	Visitor *VisitorPolicy
 	// DisableRemoteAdmin affects the account HTTP API, not local desk controls.
 	DisableRemoteAdmin bool
+	// Embedded hosts reserve stdout for the control handshake, not listener banners.
+	DisableStartupMessage bool
 	// Optional host policy runs before credentials are resolved or any API is dispatched.
 	FrontGuard       fiber.Handler
 	HostPrivateDir   string
@@ -201,8 +203,9 @@ func NewWithOptions(cfg *config.Config, st *store.Store, configPath string, opti
 	}
 	s.warnLegacyResourcesOutsideAllowlist()
 	app := fiber.New(fiber.Config{
-		BodyLimit:         bodyLimit,
-		StreamRequestBody: true,
+		BodyLimit:             bodyLimit,
+		StreamRequestBody:     true,
+		DisableStartupMessage: options.DisableStartupMessage,
 		// Keep fixed-length multipart bodies available to the authorized streaming handler.
 		DisablePreParseMultipartForm: true,
 		ErrorHandler:                 jsonErrorHandler,

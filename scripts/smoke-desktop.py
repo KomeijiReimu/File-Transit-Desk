@@ -13,6 +13,7 @@ from statistics import median
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -72,7 +73,8 @@ def control_client(stream):
 def measure_idle_cycles(desk, api, port):
     """Observe the control RPC through the actual release binary, not UI animation time."""
     samples = {'save': [], 'start': [], 'idle-stop': []}
-    for _ in range(5):
+    for cycle in range(1, 6):
+        print(f'Visitor control cycle {cycle}/5', flush=True)
         profile = desk.call('/control/api/state')['settings']
         started = time.monotonic()
         desk.call('/control/api/save', profile)
@@ -114,8 +116,19 @@ def check(executable, root, port, password, guest, restart):
                             stdout=subprocess.PIPE, cwd=root, stdin=subprocess.DEVNULL)
     assert proc.stdout is not None
     desk = None
+    # Only the initial control URL belongs on stdout. Consume any unexpected
+    # output without logging it or blocking the child on a small Windows pipe.
+    extra_output = threading.Event()
+
+    def drain_stdout():
+        assert proc.stdout is not None
+        while proc.stdout.read(4096):
+            extra_output.set()
+
+    reader = threading.Thread(target=drain_stdout, daemon=True)
     try:
         desk = control_client(proc.stdout)
+        reader.start()
         state = desk.call('/control/api/state')
         assert not state['running'] and not state['stopping']
         folder = root / 'files'
@@ -214,6 +227,9 @@ def check(executable, root, port, password, guest, restart):
         assert api.call(download['url'], headers={'Range': 'bytes=2-7'}, expected=206, binary=True) == payload[2:8]
         desk.call('/control/api/quit', {})
         assert proc.wait(timeout=20) == 0
+        reader.join(timeout=5)
+        if reader.is_alive() or extra_output.is_set():
+            raise RuntimeError('Expected only the initial control URL on stdout')
         print('Restart and Range passed.' if restart else 'Local control, temporary link, SQLite and file round trip passed.')
     except (ConnectionError, TimeoutError, urllib.error.URLError):
         # Never replay a mutation after losing its response. Capture only
@@ -231,6 +247,8 @@ def check(executable, root, port, password, guest, restart):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=10)
+        if reader.is_alive():
+            reader.join(timeout=5)
         proc.stdout.close()
 
 
