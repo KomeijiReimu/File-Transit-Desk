@@ -7,6 +7,7 @@ import { password, scratch, withDesktop } from './desktop.mjs'
 import { adminUsername, button, configure, confirmDelivery, connectDesk, dialog, importCopy, inboxLink, resource, setResource, startSharing, stopSharing } from './control.mjs'
 import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
 import { mobileWorkspace } from './mobile.mjs'
+import { observeDirectory, observeUpload } from './timings.mjs'
 
 const output = 'artifacts'
 const report = []
@@ -21,7 +22,7 @@ const batch = [file('note.txt', 'Hello, 文件传输台!\n'), file('empty.txt', 
 // Only allowlisted flags and source positions leave this function.
 function failureInfo(error) {
   return {
-    location: error.stack?.match(/(?:browser|desktop|visitor|control|mobile)\.mjs:\d+:\d+/g),
+    location: error.stack?.match(/(?:browser|desktop|visitor|control|mobile|timings)\.mjs:\d+:\d+/g),
     timeout: error.name === 'TimeoutError',
     assertion: error.code === 'ERR_ASSERTION',
     detached: /element (?:is not attached to|(?:is|was) detached from) the DOM/i.test(error.message),
@@ -169,6 +170,7 @@ async function visitorMessages(browser, control, root) {
     await button(panel, '发送').click()
     await text(panel, answer).waitFor()
     await text(room, answer).waitFor()
+    assert.equal(await room.locator('.chat-history-control').count(), 0)
     for (const view of [room, panel]) {
       assert.equal(await view.locator('.chat-source-ip, .message-details').count(), 0)
       assert(!/(?:\d{1,3}\.){3}\d{1,3}|::1/.test(await view.textContent()))
@@ -774,6 +776,51 @@ async function sendPublicFile(page, directory, item) {
   assert.deepEqual(await readFile(join(directory, item.name)), item.buffer)
 }
 
+// Let the real server commit a link but withhold its reply. The panel must
+// not repeat the POST, lose the original page or invent a usable URL.
+async function missingShareReply(admin, service) {
+  const name = 'receipt-check.txt'
+  await writeFile(join(service.shared, name), 'Isolated share fixture')
+  await admin.goto(`${service.origin}/files?dirId=${encodeURIComponent(service.dirId)}`)
+  await button(admin.locator('tr').filter({ hasText: name }), '分享').click()
+  const panel = admin.locator('.file-share-panel')
+  await panel.locator('select').selectOption(service.origin)
+  const endpoint = `${service.origin}/api/tokens`
+  let posts = 0, committed = false
+  const loseReply = async route => {
+    if (route.request().method() !== 'POST') return route.continue()
+    if (++posts === 1) {
+      const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 }).catch(() => null)
+      committed = response?.ok() && !!(await response.json().catch(() => null))?.id
+      await response?.dispose()
+    }
+    await route.abort('failed')
+  }
+  await admin.route(endpoint, loseReply)
+  try {
+    await panel.locator('button[type=submit]').click()
+    await panel.getByRole('alert').filter({ hasText: /无法确认.*receipt-check\.txt/ }).waitFor()
+    assert(committed)
+    assert.equal(await panel.locator('input[readonly]').count(), 0)
+    const [records] = await Promise.all([
+      admin.context().waitForEvent('page'), link(panel, '查看分享记录').click(),
+    ])
+    try {
+      await records.waitForURL(`${service.origin}/tokens`)
+      const matches = records.locator('.tokens-table tbody tr').filter({ hasText: name })
+      await text(matches, '可用').waitFor({ timeout: 12_000 })
+      assert.equal(await matches.count(), 1)
+      assert.equal(await records.evaluate(() => window.opener === null), true)
+      assert(await panel.isVisible())
+      assert.equal(posts, 1)
+    } finally {
+      await records.close()
+    }
+  } finally {
+    await admin.unroute(endpoint, loseReply)
+  }
+}
+
 async function oneTimeShare(browser, admin, service, kind) {
   await admin.goto(`${service.origin}/files?dirId=${encodeURIComponent(service.dirId)}`)
   const note = admin.locator('tr').filter({ hasText: 'note.txt' })
@@ -873,10 +920,17 @@ async function run() {
       const guest = await newPage(browser, phone, 'dark')
       await step('Guest: refresh login, return to upload and refresh again', () => loginAfterRefresh(guest, service))
       await step('Guest: navigate during small and zero-byte uploads', () => uploadAcrossNavigation(guest, service))
+      await step('Guest: retry a lost lease in forced colors and observe upload progress', async () => {
+        report.at(-1).upload = await observeUpload(guest, service, shot)
+      })
       const guestId = await step('Managed guest: no password form and API rejects changes', () => checkManagedGuest(guest, service))
       await step('Personal account: password change notice and new login', () => changePassword(browser, admin, service, guestId))
       await step('Anonymous: use a single-use download', () => oneTimeShare(browser, admin, service, 'download'))
       await step('Anonymous: use a single-use upload', () => oneTimeShare(browser, admin, service, 'upload'))
+      await step('Administrator: check records after losing a committed share response', () => missingShareReply(admin, service))
+      await step('Administrator: render and page a thousand-file directory', async () => {
+        report.at(-1).directory = await observeDirectory(admin, service, shot)
+      })
       await admin.close()
     })
     await step('Visitor: opt-in chat, two-way messages without IPs and restart cleanup', () =>

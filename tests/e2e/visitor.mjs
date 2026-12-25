@@ -20,6 +20,21 @@ export async function tap(target) {
   await target.tap()
 }
 
+// Inspect the original viewport before tap() can scroll a clipped action into view.
+export async function checkUploadViewport(page, ...targets) {
+  assert.deepEqual(page.viewportSize(), { width: 320, height: 568 })
+  assert(await page.evaluate(() => scrollX === 0 && scrollY === 0 && document.documentElement.scrollWidth <= innerWidth + 1))
+  assert(await page.locator('.upload-queue').evaluate(queue =>
+    [queue, ...queue.children].every(el => el.scrollWidth <= el.clientWidth + 1)))
+  for (const target of targets) {
+    assert(await target.evaluate(element => {
+      const box = element.getBoundingClientRect()
+      return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth
+        && element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+    }))
+  }
+}
+
 async function zoomAndContrast(page, shot) {
   const cdp = await page.context().newCDPSession(page)
   try {
@@ -75,22 +90,19 @@ export async function openInbox(page, { origin, inbox }, shot) {
   const file = page.locator('.upload-queue').getByText(item.name, { exact: true })
   const start = page.getByRole('button', { name: '开始上传', exact: true })
   const home = page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '首页', exact: true })
+  const back = page.getByRole('link', { name: '返回首页', exact: true })
   await home.waitFor()
   await file.waitFor()
   await start.waitFor()
   await shot(page, 'visitor-upload-ready', { fullPage: false })
-  // A Playwright tap would otherwise scroll the submit button into view.
-  for (const target of [file, start]) {
-    assert(await target.evaluate(element => {
-      const box = element.getBoundingClientRect()
-      return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth
-        && element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
-    }))
-  }
+  await checkUploadViewport(page, file, start)
   await tap(start)
   await page.locator('.upload-queue [data-status=success]').waitFor()
   await page.getByText('上传完成，共 1 个文件。', { exact: true }).waitFor()
   await shot(page, 'visitor-upload-complete', { fullPage: false })
+  await checkUploadViewport(page, file, back)
+  assert.equal(await back.getAttribute('href'), '/files')
+  assert(await page.locator('.upload-page [role=progressbar][aria-valuenow="100"]:visible').count() <= 1)
   await page.setViewportSize(viewport)
   assert.deepEqual(await readFile(join(inbox, item.name)), item.buffer)
   assert.equal(await readFile(join(inbox, hidden), 'utf8'), previous)

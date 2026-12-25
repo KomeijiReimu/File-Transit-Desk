@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { button, configure, dialog, pauseVisitorResource, setResource, startSharing, stopSharing } from './control.mjs'
-import { tap } from './visitor.mjs'
+import { checkUploadViewport, tap } from './visitor.mjs'
 
 // One second of silent mono PCM. Exercise real range playback without external
 // audio, media emulation or playing any files belonging to the desktop user.
@@ -162,11 +162,39 @@ export async function mobileWorkspace(page, desk, root, shot) {
   assert.equal(await recipients.inputValue(), target.id)
   assert.equal(await page.getByText('hidden.txt').count(), 0)
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), tap(send)])
-  const items = ['first.txt', 'second.txt'].map(name => ({ name, mimeType: 'text/plain', buffer: Buffer.from(name) }))
+  // Keep the wrapping filename above the fold in both review screenshots.
+  const items = ['跨设备传输与收件位置核对-超长文件名自动换行-東京-Δοκιμή-café-📎-2026.txt', 'first.txt', 'second.txt']
+    .map(name => ({ name, mimeType: 'text/plain', buffer: Buffer.from(name) }))
   await chooser.setFiles(items)
   await page.waitForURL(url => url.pathname === '/upload' && (url.searchParams.get('dir') || url.searchParams.get('dirId')) === target.id)
-  await tap(button(page, '开始上传'))
-  await page.locator('.upload-queue [data-status=success]').nth(1).waitFor()
+  const start = button(page, '开始上传')
+  const rows = page.locator('.upload-queue [data-status]')
+  const record = item => rows.filter({ has: page.getByText(item.name, { exact: true }) })
+  async function checkQueue(status) {
+    assert.equal(await rows.count(), items.length)
+    for (const item of items) {
+      const row = record(item)
+      assert.equal(await row.getAttribute('data-status'), status)
+      await row.getByText(target.name).waitFor()
+    }
+  }
+  await start.waitFor()
+  await checkQueue('queued')
+  await shot(page, 'mobile-upload-batch-ready', { fullPage: false })
+  await checkUploadViewport(page, start)
+  await tap(start)
+  await page.getByText('上传完成，共 3 个文件。', { exact: true }).waitFor()
+  await shot(page, 'mobile-upload-batch-complete', { fullPage: false })
+  await checkUploadViewport(page)
+  await checkQueue('success')
+  // Removing a receipt is a local action, not deletion of the delivered file.
+  for (const [index, item] of items.entries()) {
+    assert.deepEqual(await readFile(join(drop, item.name)), item.buffer)
+    const row = record(item)
+    await tap(button(row, '移除记录'))
+    await row.waitFor({ state: 'detached' })
+    assert.equal(await rows.count(), items.length - index - 1)
+  }
   for (const item of items) assert.deepEqual(await readFile(join(drop, item.name)), item.buffer)
   assert.equal(await readFile(join(drop, 'hidden.txt'), 'utf8'), 'Not listed')
   assert.deepEqual(await readdir(desk.inbox), [])
