@@ -81,14 +81,6 @@ feed = useChatFeed({
 
 useGsapEntrance(pageRef)
 
-const connectionLabel = computed(() => {
-  if (feed.connectionState.value === 'loading') return '正在连接'
-  if (feed.connectionState.value === 'interrupted') return '更新暂时中断'
-  return feed.syncing.value ? '正在获取新消息' : '消息更新正常'
-})
-const connectionIcon = computed(() => feed.connectionState.value === 'interrupted'
-  ? 'wifi-off'
-  : feed.connectionState.value === 'loading' || feed.syncing.value ? 'refresh' : 'message-circle')
 const dialogTitle = computed(() => pendingAction.value?.kind === 'delete' ? '删除这条消息？' : '撤回这条消息？')
 const dialogMessage = computed(() => pendingAction.value?.kind === 'delete'
   ? '删除后，所有人只会看到管理员删除提示，正文将不再显示。'
@@ -340,13 +332,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section ref="pageRef" class="page-stack chat-page" :style="availableHeight ? { height: `${availableHeight}px` } : undefined">
-    <header class="page-header chat-page-header" data-motion>
-      <h1 id="chat-page-title">交流</h1>
-      <div class="chat-header-status" :data-state="feed.connectionState.value" role="status" aria-live="polite">
-        <span class="chat-status-icon" aria-hidden="true"><AppIcon :name="connectionIcon" :size="21" /></span>
-        <strong>{{ connectionLabel }}</strong>
-      </div>
-    </header>
+    <h1 id="chat-page-title" class="visually-hidden">交流</h1>
 
     <section
       class="panel chat-stage"

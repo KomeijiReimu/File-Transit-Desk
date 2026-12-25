@@ -217,6 +217,9 @@ describe('ChatView interaction', () => {
     chatViewMocks.useChatFeed.mockReturnValue(feed)
     const wrapper = mount(ChatView, { attachTo: document.body })
     await flushPromises()
+    const title = wrapper.get('h1.visually-hidden')
+    expect(title.text()).toBe('交流')
+    expect(wrapper.get('[role="region"]').attributes('aria-labelledby')).toBe(title.attributes('id'))
     expect(wrapper.text()).toContain('参与本次共享的其他人都能看到消息')
     expect(wrapper.text()).toContain('停止共享后，聊天记录会清空')
     expect(wrapper.findAll('.chat-author').map(author => author.text())).toEqual(['共享方', '访客', '你'])
@@ -229,6 +232,59 @@ describe('ChatView interaction', () => {
     dialog?.querySelector<HTMLButtonElement>('.confirm-actions .primary-btn')?.click()
     await flushPromises()
     expect(feed.withdraw).toHaveBeenCalledWith(3)
+    wrapper.unmount()
+  })
+
+  it('keeps initial loading and errors visible but does not announce routine polling', async () => {
+    const feed = createFeed()
+    feed.initialLoading.value = true
+    feed.initialized.value = false
+    feed.connectionState.value = 'loading'
+    chatViewMocks.useChatFeed.mockReturnValue(feed)
+    const wrapper = mount(ChatView)
+    expect(wrapper.get('.chat-feed-area [role="status"]').text()).toBe('正在读取聊天记录')
+
+    feed.initialLoading.value = false
+    feed.initialError.value = '无法读取聊天记录。'
+    await nextTick()
+    expect(wrapper.get('.chat-feed-area [role="alert"]').text()).toContain('无法读取聊天记录。')
+    await wrapper.get('.chat-feed-area button').trigger('click')
+    expect(feed.retryInitial).toHaveBeenCalledOnce()
+
+    feed.initialError.value = ''
+    feed.initialized.value = true
+    feed.connectionState.value = 'online'
+    await nextTick()
+    expect(wrapper.text()).not.toContain('消息更新正常')
+    feed.syncing.value = true
+    await nextTick()
+    expect(wrapper.text()).not.toContain('正在获取新消息')
+    expect(wrapper.find('.chat-header-status').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps connection retries, permission errors and refresh notices independent', async () => {
+    const feed = createFeed()
+    const retry = deferred<void>()
+    feed.syncNow.mockReturnValueOnce(retry.promise)
+    feed.connectionState.value = 'interrupted'
+    feed.syncWarning.value = '消息更新中断。'
+    feed.capabilitiesError.value = '无法读取发送权限。'
+    chatViewMocks.useChatFeed.mockReturnValue(feed)
+    const wrapper = mount(ChatView)
+    expect(wrapper.get('.chat-sync-warning[role="alert"]').text()).toContain('消息更新中断。')
+    const reconnect = wrapper.get('.chat-sync-warning button')
+    await reconnect.trigger('click')
+    expect(feed.syncNow).toHaveBeenCalledOnce()
+    expect(reconnect.text()).toBe('正在重试…')
+    retry.resolve()
+    feed.syncWarning.value = ''
+    feed.refreshNotice.value = '聊天记录已刷新'
+    await flushPromises()
+    expect(wrapper.get('.chat-refresh-notice[role="status"]').text()).toBe('聊天记录已刷新')
+    expect(wrapper.get('.chat-capability-error[role="alert"]').text()).toContain('无法读取发送权限。')
+    await wrapper.get('.chat-capability-error button').trigger('click')
+    expect(feed.retryCapabilities).toHaveBeenCalledOnce()
     wrapper.unmount()
   })
 

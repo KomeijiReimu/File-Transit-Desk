@@ -1,15 +1,10 @@
 /* ChatView measures the space below the tabs, including keyboard occlusion. */
 .content .chat-page.page-stack {
   min-height: 328px;
-  grid-template-rows: auto minmax(0, 1fr);
-  gap: 12px;
-  padding-top: 10px;
+  grid-template-rows: minmax(0, 1fr);
+  padding-top: 20px;
   animation: none;
 }
-.chat-header-status { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: .9rem; }
-.chat-header-status strong { font-weight: 500; }
-.chat-status-icon { color: var(--success); }
-.chat-header-status[data-state='interrupted'] .chat-status-icon { color: var(--danger); }
 .chat-stage { display: flex; flex-direction: column; min-height: 0; overflow: auto; background: color-mix(in srgb, var(--brand) 3%, transparent); }
 .chat-stage-bar { flex: none; padding: 10px var(--pad); border-bottom: 1px solid var(--line); background: var(--textured); color: var(--quiet); font-size: .87rem; }
 .chat-bulk-toolbar { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
@@ -72,7 +67,7 @@
 }
 
 @media (max-width: 860px) {
-  .content .chat-page.page-stack { gap: 8px; padding-top: 5px; }
+  .content .chat-page.page-stack { padding-top: 14px; }
   .chat-composer { padding: 11px; }
   .chat-message-log { padding: 16px 11px 54px; }
   .chat-message { max-width: 100%; gap: 6px; }
@@ -80,12 +75,11 @@
   .chat-bubble { padding: 11px 12px; }
   .chat-stage-bar { padding: 6px 10px; }
   .chat-bulk-toolbar .ghost-btn { padding-inline: 8px; }
-  .chat-header-status { font-size: .83rem; }
   .chat-compose-footer { gap: 7px; }
   .chat-send-button { min-width: auto; }
 }
 @media (max-width: 860px) and (max-height: 550px) {
-  .content .chat-page.page-stack { padding-top: 4px; gap: 4px; }
+  .content .chat-page.page-stack { padding-top: 8px; }
   .web-frame .chat-textarea { max-height: 78px; }
 }
 @media (max-width: 420px) {
