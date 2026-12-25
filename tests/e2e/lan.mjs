@@ -1,0 +1,276 @@
+// Two independent Chromium processes. lan.sh supplies an isolated veth pair,
+// clean profiles and a private rendezvous directory. Never print browser errors.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { lstat, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { networkInterfaces } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { chromium } from 'playwright'
+import { button, confirmDelivery, dialog, resource } from './control.mjs'
+import { tap } from './visitor.mjs'
+
+const role = process.argv[2]
+const { LAN_ROOT: root, DESKTOP_BIN: binary } = process.env
+const server = '192.168.97.1'
+const file = (name, text) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(text) })
+const incoming = file('from-phone.txt', 'Phone → desktop\n虚拟局域网收件\n')
+const outgoing = file('from-desk.txt', 'Desktop → phone\n虚拟局域网下载\n')
+let stage = 'environment'
+
+async function checkEnvironment() {
+  const env = process.env
+  assert(process.platform === 'linux' && process.getuid() !== 0 && process.geteuid() !== 0)
+  assert(env.GITHUB_ACTIONS === 'true' && env.RUNNER_ENVIRONMENT === 'github-hosted')
+  assert(process.argv.length === 3 && ['desk', 'visitor'].includes(role))
+  assert(root && isAbsolute(root) && await realpath(root) === root)
+  const dir = await lstat(root)
+  assert(dir.isDirectory() && dir.uid === process.getuid() && !(dir.mode & 0o077))
+  assert(env.HOME === join(root, role) && env.TMPDIR === env.HOME && env.XDG_CONFIG_HOME === join(env.HOME, 'config'))
+  assert(binary === join(root, 'install/desktop') && await realpath(binary) === binary)
+  assert(env.PATH.split(':')[0] === join(root, 'bin'))
+  const interfaces = networkInterfaces()
+  assert(Object.keys(interfaces).every(name => name === 'lo' || name === 'eth0'))
+  assert(interfaces.lo.some(ip => ip.internal && ip.address === '127.0.0.1'))
+  const cidr = `${role === 'desk' ? server : '192.168.97.2'}/30`
+  assert(interfaces.eth0.some(ip => ip.cidr === cidr))
+  assert(interfaces.eth0.every(ip => ip.cidr === cidr || ip.family === 'IPv6' && ip.address.startsWith('fe80:')))
+  assert(!/^\S+\s+00000000\s/m.test(await readFile('/proc/net/route', 'utf8')))
+}
+
+// Atomic, single-writer milestones. The peer gets only the validated public
+// origin and completion signals, never the control URL, cookies or file bytes.
+async function publish(name, value = 'ok') {
+  const path = join(root, name)
+  await writeFile(`${path}.part`, `${value}\n`, { flag: 'wx', mode: 0o600 })
+  await rename(`${path}.part`, path)
+}
+
+async function receive(name) {
+  const path = join(root, name)
+  const deadline = Date.now() + 40_000
+  while (Date.now() < deadline) {
+    try {
+      const meta = await lstat(path)
+      assert(meta.isFile() && meta.uid === process.getuid() && !(meta.mode & 0o077) && meta.size <= 1024)
+      const line = await readFile(path, 'utf8')
+      assert(/^[^\r\n]+\n$/.test(line))
+      return line.slice(0, -1)
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+    const peerFailed = await lstat(join(root, 'failed')).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    assert(!peerFailed)
+    await delay(100)
+  }
+  throw new Error('timeout')
+}
+
+function publicOrigin(value) {
+  assert(/^http:\/\/192\.168\.97\.1:[1-9]\d{0,4}\/?$/.test(value))
+  const url = new URL(value)
+  assert(url.hostname === server && url.port && (value === url.origin || value === `${url.origin}/`))
+  return url.origin
+}
+
+// Mirror the control UI's empty-list fallback. While running, every advertised
+// address must still be the single allowed LAN origin, with or without '/'.
+function advertised(state) {
+  return (state.addresses ?? []).map(publicOrigin)
+}
+
+// Observe the UI's own POST and the corresponding state read. Do not submit
+// settings or lifecycle commands from the test, even on the first launch.
+async function change(page, api, action, trigger, matches) {
+  let acknowledged = false
+  const [write, read] = await Promise.all([
+    page.waitForResponse(response => {
+      if (response.url() !== `${api}/${action}` || response.request().method() !== 'POST') return false
+      acknowledged = response.ok()
+      return true
+    }),
+    page.waitForResponse(async response => {
+      if (!acknowledged || response.url() !== `${api}/state` || !response.ok()) return false
+      const state = await response.json().catch(() => null)
+      return state && !state.stopping && matches(state)
+    }),
+    trigger.click(),
+  ])
+  assert(write.ok())
+  return read.json()
+}
+
+async function desk(page) {
+  stage = 'launch'
+  const child = spawn(binary, [], { stdio: 'ignore' })
+  await once(child, 'spawn')
+  const exited = once(child, 'exit')
+  try {
+    const launch = await receive('control.url')
+    await unlink(join(root, 'control.url'))
+    assert(/^http:\/\/127\.0\.0\.1:\d+\/control#key=[\w-]+$/.test(launch))
+    const { origin } = new URL(launch)
+    const api = `${origin}/control/api`
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin })
+    const commands = []
+    page.on('request', request => {
+      const url = new URL(request.url())
+      if (url.origin === origin && request.method() === 'POST') commands.push(url.pathname)
+    })
+    stage = 'storage'
+    const [response] = await Promise.all([page.waitForResponse(`${api}/storage`), page.goto(launch)])
+    const storage = await response.json()
+    const data = join(root, 'install/data')
+    assert(response.ok() && !storage.root && !storage.fixed && !storage.existing && storage.portable === data)
+    const panel = dialog(page, '选择数据位置')
+    const portable = panel.getByRole('radio', { name: '程序所在目录', exact: true })
+    if (!await portable.isChecked()) await portable.locator('..').click()
+    assert(await portable.isChecked())
+    const initial = await change(page, api, 'storage', button(panel, '继续'), state => !state.running)
+    const inbox = join(data, 'desk-inbox')
+    assert(initial.inbox === inbox && initial.settings.access === 'open' && initial.settings.autoHost)
+    assert(!initial.adminConfigured && !initial.guestEnabled && initial.settings.host === server)
+    assert.deepEqual(advertised(initial), [])
+    await panel.waitFor({ state: 'hidden' })
+    assert.equal(await dialog(page, '设置').count(), 0)
+    assert(!new URL(page.url()).hash)
+
+    stage = 'start'
+    const live = await change(page, api, 'start', button(page, '开启共享'), state => state.running)
+    await button(page, '停止共享').waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    assert(live.settings.access === 'open' && live.settings.host === server && live.managementId)
+    assert.deepEqual(commands, ['/control/api/exchange', '/control/api/storage', '/control/api/start'])
+    stage = 'copy'
+    const qr = page.getByRole('img', { name: '局域网共享二维码', exact: true })
+    await qr.waitFor()
+    assert(await qr.evaluate(async image => {
+      await image.decode()
+      return image.src.startsWith('data:image/png;') && image.naturalWidth > 0 && image.naturalWidth === image.naturalHeight
+    }))
+    await button(page, '复制链接').click()
+    await page.getByText('已复制', { exact: true }).waitFor()
+    const address = publicOrigin(await page.evaluate(() => navigator.clipboard.readText()))
+    assert(address === `http://${server}:${live.settings.port}`)
+    assert.deepEqual(advertised(live), [address])
+    assert(publicOrigin(await page.getByTestId('host-address').innerText()) === address)
+    await publish('address', address)
+
+    stage = 'inbox'
+    assert(await receive('uploaded') === 'ok')
+    await confirmDelivery({ page, inbox }, incoming.name)
+    assert((await readFile(join(inbox, incoming.name))).equals(incoming.buffer))
+    stage = 'import'
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser'), button(page, '拖入文件，或点此导入副本').click(),
+    ])
+    await chooser.setFiles(outgoing)
+    const form = dialog(page, '导入文件')
+    await form.getByRole('listitem').filter({ hasText: outgoing.name }).waitFor()
+    const saved = await change(page, api, 'save', button(form, '导入'), state => state.running &&
+      state.settings.resources.some(item => item.name === outgoing.name && item.type === 'file' && item.allowDownload && !item.allowUpload))
+    assert(saved.managementId === live.managementId && saved.settings.access === 'open')
+    assert.deepEqual(advertised(saved), [address])
+    await resource(page, outgoing.name).waitFor()
+    await publish('imported')
+
+    stage = 'stop'
+    assert(await receive('downloaded') === 'ok')
+    const stopped = await change(page, api, 'stop', button(page, '停止共享'), state => !state.running)
+    await button(page, '开启共享').waitFor()
+    await qr.waitFor({ state: 'hidden' })
+    assert.deepEqual(advertised(stopped), [])
+    assert.deepEqual(commands, ['exchange', 'storage', 'start', 'import', 'save', 'stop'].map(name => `/control/api/${name}`))
+    await publish('stopped')
+    assert(await receive('verified') === 'ok')
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM')
+    const force = setTimeout(() => child.kill('SIGKILL'), 6000)
+    const [code] = await exited
+    clearTimeout(force)
+    assert.equal(code, 0)
+  }
+}
+
+async function visitor(page) {
+  stage = 'address'
+  const address = publicOrigin(await receive('address'))
+  let visits = 0
+  page.on('request', request => { if (request.url() === `${address}/api/auth/visit`) visits++ })
+  stage = 'visit'
+  const [visit] = await Promise.all([page.waitForResponse(`${address}/api/auth/visit`), page.goto(address)])
+  const identity = await visit.json()
+  assert(visit.ok() && visit.request().method() === 'POST' && identity.authenticated && identity.authMethod === 'visitor' && identity.access === 'open')
+  const send = button(page, '发送文件')
+  await send.waitFor()
+  assert(new URL(page.url()).pathname === '/files')
+  assert.equal(await page.locator('input[type=password], [autocomplete=username]').count(), 0)
+  await page.getByRole('heading', { name: '收件箱', exact: true }).waitFor()
+  stage = 'upload'
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), tap(send)])
+  await chooser.setFiles(incoming)
+  await page.waitForURL(url => url.pathname === '/upload')
+  await tap(button(page, '开始上传'))
+  await page.locator('.upload-queue [data-status=success]').filter({ hasText: incoming.name }).waitFor()
+  await publish('uploaded')
+
+  stage = 'download'
+  assert(await receive('imported') === 'ok')
+  // Reopen the shared root, not the upload view's return link (which carries
+  // the previous inbox dirId). Both locations are now available to this visitor.
+  await page.goto(address)
+  await page.waitForURL(`${address}/files`)
+  const open = button(page, `打开 ${outgoing.name}`)
+  await open.waitFor()
+  assert.equal(await button(page, '返回上级').count(), 0)
+  assert(await send.isVisible() && !await button(page, '打开 收件箱').count())
+  assert(!await page.getByText(incoming.name, { exact: true }).count())
+  await tap(open)
+  const action = button(page, `下载 ${outgoing.name}`)
+  await action.waitFor()
+  assert.equal(await send.count(), 0)
+  const [lease, download] = await Promise.all([
+    page.waitForResponse(`${address}/api/files/download-lease`), page.waitForEvent('download'), tap(action),
+  ])
+  assert(lease.ok() && lease.request().method() === 'POST' && new URL(download.url()).origin === address)
+  assert((await readFile(await download.path())).equals(outgoing.buffer))
+  assert.equal(visits, 1)
+  await page.goto('about:blank')
+  await publish('downloaded')
+  stage = 'verify-stop'
+  assert(await receive('stopped') === 'ok')
+  await assert.rejects(page.request.get(address, { timeout: 3000, maxRedirects: 0 }), /ECONNREFUSED/)
+  await publish('verified')
+}
+
+async function run() {
+  await checkEnvironment()
+  stage = 'chromium'
+  const browser = await chromium.launch()
+  try {
+    const mobile = role === 'visitor'
+    const page = await browser.newPage({
+      locale: 'zh-CN', reducedMotion: 'reduce', serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile,
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 850 },
+    })
+    page.setDefaultTimeout(12_000)
+    let errors = 0
+    page.on('pageerror', () => { errors++ })
+    await (mobile ? visitor(page) : desk(page))
+    assert.equal(errors, 0)
+  } finally {
+    await browser.close()
+  }
+  console.log(role === 'desk' ? 'desk: storage=1 start=1 inbox=1 import=1 stop=1' : 'visitor: visit=1 upload=1 download=1 stop-verified=1')
+}
+
+run().catch(async error => {
+  process.exitCode = 1
+  if (stage !== 'environment') await publish('failed').catch(() => {})
+  const line = error.stack?.match(/lan\.mjs:(\d+):\d+/)?.[1] ?? 0
+  const node = ['desk', 'visitor'].includes(role) ? role : 'guard'
+  console.error(`${node}: ${stage} failed line=${line}`)
+})

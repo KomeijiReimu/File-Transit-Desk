@@ -53,6 +53,11 @@ jobs:
       - name: Run browser regression and capture screenshots
         working-directory: tests/e2e
         run: DESKTOP_BIN="$TMPDIR/desktop" bun run test
+      - name: First launch and two-way transfer on an isolated virtual LAN
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'branch' && (startsWith(github.ref, 'refs/heads/candidate/') || github.ref_name == github.event.repository.default_branch) }}
+        working-directory: tests/e2e
+        timeout-minutes: 3
+        run: bash lan.sh
       - name: Retain screenshots, simulated QR clip and sanitized report
         if: always()
         uses: actions/upload-artifact@v4
