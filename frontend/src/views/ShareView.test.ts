@@ -41,6 +41,8 @@ describe('ShareView upload lifecycle', () => {
     await wrapper.get('.primary-btn').trigger('click')
     await flushPromises()
     expect(wrapper.get('h1').text()).toBe('上传完成')
+    expect(wrapper.find('[role="progressbar"]').exists()).toBe(false)
+    expect(wrapper.get('.upload-queue').text()).toContain('已完成')
     expect(wrapper.find('.alert.error').exists()).toBe(false)
     expect(wrapper.find('input[type=file]').exists()).toBe(false)
     expect(wrapper.get('.upload-queue li').attributes('data-status')).toBe('success')
@@ -81,6 +83,15 @@ describe('ShareView upload lifecycle', () => {
 })
 
 describe('ShareView downloads', () => {
+  it('distinguishes unavailable content from a permanently invalid link', async () => {
+    api.publicTokenInfo.mockResolvedValueOnce({ type: 'download', valid: false, reason: 'resource_unavailable' })
+    const { wrapper } = await mountShare()
+    expect(wrapper.text()).toContain('分享不可用')
+    expect(wrapper.text()).toContain('请联系分享者')
+    expect(wrapper.text()).not.toContain('已失效')
+    wrapper.unmount()
+  })
+
   it.each([[0, '0 B'], [2048, '2.0 KB']] as const)('shows the public size %i without leaking internal location fields', async (fileSize, label) => {
     api.publicTokenInfo.mockResolvedValueOnce({ type: 'download', valid: true, fileSize, dirName: '公共资料', path: '  ', dir: '/internal', dirId: 'secret-id' })
     const { wrapper } = await mountShare()
@@ -106,7 +117,7 @@ describe('ShareView downloads', () => {
     expect(wrapper.text()).toContain('已发起下载，请在浏览器中查看进度')
     refresh({ valid: false })
     await flushPromises()
-    expect(wrapper.text()).not.toMatch(/分享已失效|下载完成/)
+    expect(wrapper.text()).not.toMatch(/分享不可用|分享已失效|下载完成/)
     expect(wrapper.text()).toContain('已发起下载，请在浏览器中查看进度')
     wrapper.unmount()
   })

@@ -69,7 +69,7 @@ const headline = computed(() => {
   if (!info.value) return '正在准备分享…'
   if (isUpload.value && finishedCount.value) return finishedCount.value === queue.value.length ? '上传完成' : `已上传 ${finishedCount.value} 个文件`
   if (isUpload.value && unknownCount.value) return '上传结果待确认'
-  if (!validFlag.value && !downloadStarted.value) return '分享已失效'
+  if (!validFlag.value && !downloadStarted.value) return '分享不可用'
   return isUpload.value ? '发送文件' : (locationPath.value.split(/[\\/]/).filter(Boolean).pop() || locationName.value || '下载文件')
 })
 
@@ -327,7 +327,7 @@ onUnmounted(() => {
       <article v-if="info" class="share-card" :data-kind="tokenType">
         <div class="share-file-heading">
           <span class="share-file-icon" :class="{ unavailable: !validFlag && !finishedCount && !downloadStarted }"><AppIcon :name="!validFlag && !finishedCount && !downloadStarted ? 'alert-triangle' : isUpload ? 'inbox' : 'file'" :size="28" /></span>
-          <h1>{{ headline }}</h1>
+          <h1 aria-live="polite">{{ headline }}</h1>
         </div>
 
         <!-- Download mode -->
@@ -369,7 +369,7 @@ onUnmounted(() => {
           </template>
           <div v-else-if="!finishedCount || finishedCount < queue.length" class="alert" :class="finishedCount || unknownCount ? 'info' : 'error'" role="status">{{ reasonLabel }}</div>
 
-            <div v-if="queue.length" class="share-actions share-upload-actions">
+            <div v-if="queue.length && (uploadBusy || finishedCount < queue.length)" class="share-actions share-upload-actions">
               <div class="upload-summary share-upload-summary">
                 <div>
                   <strong role="status">{{ summary }}</strong>
@@ -392,8 +392,8 @@ onUnmounted(() => {
                     : item.status === 'success' ? '已完成'
                     : item.error || '失败'
                   }}</span></small>
-                  <div class="upload-progress" role="progressbar" :aria-valuenow="item.status === 'success' ? 100 : item.progress" aria-valuemin="0" aria-valuemax="100" :aria-label="`${item.file.name} 上传进度 ${item.status === 'success' ? 100 : item.progress}%`">
-                    <span :style="{ width: `${item.status === 'success' ? 100 : item.progress}%` }" />
+                  <div v-if="item.status !== 'success'" class="upload-progress" role="progressbar" :aria-valuenow="item.progress" aria-valuemin="0" aria-valuemax="100" :aria-label="`${item.file.name} 上传进度 ${item.progress}%`">
+                    <span :style="{ width: `${item.progress}%` }" />
                   </div>
                   <small v-if="item.status === 'uploading'" class="upload-progress-text">
                     {{ formatBytes(item.loaded) }} / {{ formatBytes(item.total || item.file.size) }} · {{ formatSpeed(item.speedBps) }} · 剩余 {{ formatDuration(item.etaSeconds) }}
