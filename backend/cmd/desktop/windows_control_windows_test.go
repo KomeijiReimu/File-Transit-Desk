@@ -7,7 +7,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/wailsapp/go-webview2/pkg/combridge"
 )
@@ -128,11 +130,42 @@ func TestWindowsControlNavigationBoundary(t *testing.T) {
 func TestWindowsWebViewHandlerRegistration(t *testing.T) {
 	registerWebViewEvents()
 	registerWebViewEvents()
-	var view nativeControl
-	handler := combridge.New[controllerCreated](view.created)
+	// Exercise the real Win32 callback trampoline without a browser or HWND.
+	var called bool
+	handler := combridge.New[controllerCreated](func(hr int32, result *webController) {
+		called = uint32(hr) == 0x80004005 && result == nil
+	})
 	defer handler.Close()
-	if combridge.Resolve[controllerCreated](handler.Ref()) == nil {
-		t.Fatal("missing WebView2 callback")
+	obj := combridge.IUnknownFromUintptr(handler.Ref())
+	vtbl := *(**[4]uintptr)(unsafe.Pointer(obj))
+	hr, _, _ := syscall.SyscallN(vtbl[3], handler.Ref(), 0x80004005, 0)
+	if hr != 0 || !called {
+		t.Fatal("controller completion did not round-trip through the handler's Invoke slot")
+	}
+}
+
+func TestWindowsWebViewABISlots(t *testing.T) {
+	// SDK 1.0.2739.15 base-interface ordinals, including IUnknown.
+	var c webControllerVtbl
+	var w webViewVtbl
+	var s webSettingsVtbl
+	for _, slot := range []struct{ offset, index uintptr }{
+		{unsafe.Offsetof(webEnvironmentVtbl{}.createController), 3},
+		{unsafe.Offsetof(c.putVisible), 4}, {unsafe.Offsetof(c.putBounds), 6}, {unsafe.Offsetof(c.moveFocus), 12},
+		{unsafe.Offsetof(c.positionChanged), 23}, {unsafe.Offsetof(c.close), 24}, {unsafe.Offsetof(c.getView), 25},
+		{unsafe.Offsetof(w.getSettings), 3}, {unsafe.Offsetof(w.navigate), 5}, {unsafe.Offsetof(w.addNavigationStarting), 7},
+		{unsafe.Offsetof(w.addNavigationCompleted), 15}, {unsafe.Offsetof(w.addFrameNavigationStarting), 17},
+		{unsafe.Offsetof(w.addProcessFailed), 25}, {unsafe.Offsetof(w.addNewWindowRequested), 44},
+		{unsafe.Offsetof(s.putWebMessage), 6}, {unsafe.Offsetof(s.putStatusBar), 10}, {unsafe.Offsetof(s.putDevTools), 12},
+		{unsafe.Offsetof(s.putContextMenus), 14}, {unsafe.Offsetof(s.putHostObjects), 16},
+		{unsafe.Offsetof(webStartingVtbl{}.getURI), 3}, {unsafe.Offsetof(webStartingVtbl{}.putCancel), 8},
+		{unsafe.Offsetof(webPopupVtbl{}.getURI), 3}, {unsafe.Offsetof(webPopupVtbl{}.putHandled), 7},
+		{unsafe.Offsetof(webPopupVtbl{}.getUserInitiated), 8}, {unsafe.Offsetof(webFailedVtbl{}.getFailedKind), 3},
+		{unsafe.Offsetof(webCompletedVtbl{}.getSuccess), 3}, {unsafe.Offsetof(webCompletedVtbl{}.getErrorStatus), 4},
+	} {
+		if slot.offset != slot.index*unsafe.Sizeof(uintptr(0)) {
+			t.Fatalf("wrong WebView2 slot %d at byte %d", slot.index, slot.offset)
+		}
 	}
 }
 

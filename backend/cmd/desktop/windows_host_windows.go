@@ -10,7 +10,6 @@ import (
 	"syscall"
 	"unsafe"
 
-	wv "github.com/wailsapp/go-webview2/pkg/webview2"
 	"github.com/wailsapp/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
 )
@@ -47,8 +46,8 @@ type nativeControl struct {
 	hwnd        uintptr // immutable after ready
 	// Below this line access is confined to the window's STA.
 	exiting, destroyed bool
-	controller         *wv.ICoreWebView2Controller
-	view               *wv.ICoreWebView2
+	controller         *webController
+	view               *webView
 	document           string // never retain the fragment
 	dpi                int32
 }
@@ -194,10 +193,10 @@ func (v *nativeControl) failed() {
 
 func (v *nativeControl) scale(dip int32) int32 { return (dip*v.dpi + 48) / 96 }
 
-func workArea(hwnd uintptr) wv.RECT {
+func workArea(hwnd uintptr) windows.Rect {
 	var info struct {
 		size          uint32
-		monitor, work wv.RECT
+		monitor, work windows.Rect
 		flags         uint32
 	}
 	info.size = uint32(unsafe.Sizeof(info))
@@ -205,22 +204,18 @@ func workArea(hwnd uintptr) wv.RECT {
 	if ok, _, _ := winUser.NewProc("GetMonitorInfoW").Call(monitor, uintptr(unsafe.Pointer(&info))); ok != 0 {
 		return info.work
 	}
-	return wv.RECT{Right: 1080, Bottom: 760}
+	return windows.Rect{Right: 1080, Bottom: 760}
 }
 
 func (v *nativeControl) resize() {
-	var rect wv.RECT
+	var rect windows.Rect
 	winUser.NewProc("GetClientRect").Call(v.hwnd, uintptr(unsafe.Pointer(&rect)))
-	if runtime.GOARCH == "386" {
-		v.controller.Vtbl.PutBounds.Call(uintptr(unsafe.Pointer(v.controller)), 0, 0, uintptr(rect.Right), uintptr(rect.Bottom))
-	} else {
-		_ = v.controller.PutBounds(rect)
-	}
+	v.controller.setBounds(rect)
 }
 
 func (v *nativeControl) visible(show uintptr) {
 	if v.controller != nil {
-		v.controller.Vtbl.PutIsVisible.Call(uintptr(unsafe.Pointer(v.controller)), show)
+		syscall.SyscallN(v.controller.vtbl.putVisible, uintptr(unsafe.Pointer(v.controller)), show)
 	}
 }
 
@@ -231,7 +226,7 @@ func (v *nativeControl) show(target string) error {
 	if target != "" {
 		document, _, _ := strings.Cut(target, "#")
 		v.document = strings.Clone(document)
-		if err := v.view.Navigate(target); err != nil {
+		if err := v.view.navigate(target); err != nil {
 			return err
 		}
 	}
@@ -272,7 +267,7 @@ func (v *nativeControl) handle(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	case 0x2e0: // WM_DPICHANGED
 		if l != 0 && w&0xffff != 0 {
 			v.dpi = int32(w & 0xffff)
-			r := (*wv.RECT)(unsafe.Pointer(l))
+			r := (*windows.Rect)(unsafe.Pointer(l))
 			winUser.NewProc("MoveWindow").Call(hwnd, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 1)
 		}
 	case 0x05: // WM_SIZE
@@ -284,11 +279,11 @@ func (v *nativeControl) handle(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 		}
 	case 0x03: // WM_MOVE
 		if v.controller != nil {
-			_ = v.controller.NotifyParentWindowPositionChanged()
+			syscall.SyscallN(v.controller.vtbl.positionChanged, uintptr(unsafe.Pointer(v.controller)))
 		}
 	case 0x07: // WM_SETFOCUS
 		if v.controller != nil {
-			v.controller.Vtbl.MoveFocus.Call(uintptr(unsafe.Pointer(v.controller)), 0)
+			syscall.SyscallN(v.controller.vtbl.moveFocus, uintptr(unsafe.Pointer(v.controller)), 0)
 		}
 	default:
 		r, _, _ := winDefaultProc.Call(hwnd, uintptr(msg), w, l)
