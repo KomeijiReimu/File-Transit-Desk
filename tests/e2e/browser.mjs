@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { join } from 'node:path'
 import { chromium } from 'playwright'
@@ -101,6 +101,67 @@ async function startOpen(browser, control, root) {
   return desk
 }
 
+// Check actual hit areas, not the size of the artwork inside each control.
+// Native labels activate the switches, radio buttons and checkboxes they wrap.
+async function touchDesk(browser, control, root) {
+  const page = await newPage(browser, phone)
+  const record = report.at(-1)
+  record.touchTargets = []
+  async function measure(scope, selector) {
+    const targets = await scope.locator(selector).evaluateAll(nodes => nodes.filter(node => node.getClientRects().length).map(node => {
+      const { width, height } = node.getBoundingClientRect()
+      return { kind: node.classList[0] || node.localName, width, height }
+    }))
+    record.touchTargets.push({ ...page.viewportSize(), selector, targets })
+    assert(targets.length > 0 && targets.every(t => t.width >= 44 && t.height >= 44))
+  }
+  const edge = { position: { x: 3, y: 22 } }
+  try {
+    await connectDesk(page, control, root)
+    await page.evaluate(() => document.fonts.ready)
+    assert(await page.evaluate(() => matchMedia('(any-pointer: coarse) and (prefers-reduced-motion: reduce)').matches))
+    const desk = page.locator('.hd-shell')
+    for (const viewport of [{ width: 760, height: 540 }, { width: 640, height: 440 }, { width: 320, height: 568 }]) {
+      await page.setViewportSize(viewport)
+      await page.evaluate(() => window.scrollTo(0, 0))
+      await shot(page, 'control-touch', { fullPage: false })
+      await measure(desk, '.hd-top button, .hd-main-action, .hd-tabs button, .hd-toolbar button, .hd-search input, .hd-item button, .hd-switch, .hd-bottom button')
+      assert(await button(page, '开启共享').evaluate(node => {
+        const r = node.getBoundingClientRect()
+        return r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth
+          && node.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+      }))
+    }
+    await desk.locator('.hd-switch').tap(edge)
+    await button(dialog(page, '暂停共享这项内容？'), '取消').tap()
+    assert(await desk.locator('.hd-switch input').isChecked())
+    await button(page, '设置').tap()
+    const settings = dialog(page, '设置')
+    await button(settings, '访问方式').tap()
+    const chat = settings.locator('.hd-toggle').filter({ hasText: '允许访客发送消息' })
+    await chat.waitFor()
+    await measure(settings, 'button, .hd-segments label, .hd-toggle')
+    const before = await chat.locator('input').isChecked()
+    await chat.tap(edge)
+    assert.equal(await chat.locator('input').isChecked(), !before)
+    await shot(page, 'control-touch-settings', { fullPage: false })
+    await button(settings, '取消').tap()
+    await button(page, '添加共享内容').tap()
+    const add = dialog(page, '添加共享内容')
+    await add.locator('.hd-segments label').filter({ hasText: '文件夹' }).tap(edge)
+    const upload = add.locator('.hd-permissions label').filter({ hasText: '允许上传' })
+    await upload.waitFor()
+    await measure(add, 'button, .hd-segments label, .hd-permissions label')
+    const enabled = await upload.locator('input').isChecked()
+    await upload.tap(edge)
+    assert.equal(await upload.locator('input').isChecked(), !enabled)
+    await button(add, '取消').tap()
+    assert.equal(await desk.locator('.hd-item').count(), 1)
+  } finally {
+    await page.close()
+  }
+}
+
 async function quickInbox(browser, { page, origin, inbox }) {
   const path = await inboxLink(page, origin, '收件箱')
   assert.equal(await page.getByRole('img', { name: /二维码/ }).count(), 0)
@@ -185,6 +246,7 @@ async function visitorMessages(browser, control, root) {
     await button(panel, '发送').click()
     await text(panel, answer).waitFor()
     await text(room, answer).waitFor()
+    assert.equal(await text(room, '消息更新正常').count(), 0)
     assert.equal(await room.locator('.chat-history-control').count(), 0)
     for (const view of [room, panel]) {
       assert.equal(await view.locator('.chat-source-ip, .message-details').count(), 0)
@@ -546,6 +608,39 @@ async function exerciseQr(page, recording) {
   await start.waitFor()
   await code.waitFor({ state: 'hidden' })
   await page.waitForTimeout(1400)
+  await previewDrop(page)
+}
+
+// Supply real files to Chromium's drag pipeline. The offline fixture never
+// imports them and the recording contains only these synthetic names.
+async function previewDrop(page) {
+  const folder = await mkdtemp(join(scratch, 'drag-'))
+  const session = await page.context().newCDPSession(page)
+  try {
+    const names = ['行程安排.txt', 'packing-list.txt']
+    const files = names.map(name => join(folder, name))
+    for (const file of files) await writeFile(file, 'demo', { flag: 'wx' })
+    const box = await page.locator('.hd-dropzone').boundingBox()
+    const drag = type => session.send('Input.dispatchDragEvent', {
+      type, x: box.x + box.width / 2, y: box.y + box.height / 2,
+      data: { items: [], files, dragOperationsMask: 1 },
+    })
+    await drag('dragEnter')
+    await drag('dragOver')
+    await page.locator('.hd-library.is-dragging').waitFor()
+    await page.waitForTimeout(700)
+    await drag('drop')
+    const modal = dialog(page, '导入文件')
+    await modal.waitFor()
+    for (const name of names) await modal.getByText(name, { exact: false }).waitFor()
+    await page.waitForTimeout(900)
+    await button(modal, '取消').click()
+    await modal.waitFor({ state: 'hidden' })
+    assert.equal(await page.locator('.hd-item').count(), 1)
+  } finally {
+    await session.detach()
+    await rm(folder, { recursive: true, force: true })
+  }
 }
 
 async function importedDownload(browser, desk) {
@@ -957,6 +1052,8 @@ async function run() {
     })
     await step('Visitor: opt-in chat, two-way messages without IPs and restart cleanup', () =>
       withDesktop((control, root) => visitorMessages(browser, control, root)))
+    await step('Desktop: touch target sizes, label edges and reduced motion', () =>
+      withDesktop((control, root) => touchDesk(browser, control, root)))
   } finally {
     await browser.close()
   }
