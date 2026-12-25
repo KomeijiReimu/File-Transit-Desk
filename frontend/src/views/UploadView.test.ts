@@ -162,6 +162,50 @@ describe('UploadView upload identity lifecycle', () => {
     }
   })
 
+  it('shows staged names and their pinned destination before confirmation, keeping limits and new-file settings available', async () => {
+    route.query = { dir: 'uploads', path: '旅行' }
+    apiMocks.dirs.mockResolvedValueOnce([{ id: 'uploads', name: '收件箱', canDownload: false, canUpload: true }])
+    stageFiles([new File(['a'], '海边.jpg'), new File(['b'], '行程.txt')], 'uploads', '旅行')
+    const wrapper = await mountView()
+    try {
+      const start = button(wrapper, '开始上传')
+      const rows = wrapper.findAll('.upload-queue li')
+      expect(rows.map(row => row.get('strong').text())).toEqual(['海边.jpg', '行程.txt'])
+      expect(start.attributes('disabled')).toBeUndefined()
+      expect(apiMocks.createUploadLease).not.toHaveBeenCalled()
+      expect(wrapper.get('.upload-limits').text()).toMatch(/单文件上限.*单次上传上限/)
+      expect(wrapper.get('.upload-target-card').text()).toContain('更改位置只影响新添加的文件')
+      await wrapper.get('#upload-target-path').setValue('下次上传')
+      for (const row of rows) {
+        expect(row.text()).toContain('保存到 收件箱/旅行')
+        expect(row.element.compareDocumentPosition(start.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      }
+      expect(start.element.compareDocumentPosition(wrapper.get('.upload-target-card').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('replaces Start with the completion receipt and restores it for another selection', async () => {
+    apiMocks.uploadByLease.mockResolvedValueOnce({ ok: true, fileName: 'photo (1).jpg' })
+    const wrapper = await mountView()
+    try {
+      await addFiles(wrapper, ['photo.jpg'])
+      await button(wrapper, '开始上传').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.upload-summary [role="status"]').text()).toContain('上传完成')
+      expect(wrapper.find('.upload-summary button').exists()).toBe(false)
+      expect(wrapper.get('.upload-queue [data-status="success"]').text()).toContain('photo (1).jpg')
+      expect(button(wrapper, '选择文件').attributes('disabled')).toBeUndefined()
+      await addFiles(wrapper, ['second.txt'])
+      expect(button(wrapper, '开始上传').attributes('disabled')).toBeUndefined()
+      expect(wrapper.get('[data-status="queued"]').text()).toContain('second.txt')
+      expect(apiMocks.createUploadLease).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('rejects a multiline paste without adding files to the previous target', async () => {
     const wrapper = await mountView()
     const input = wrapper.get('#upload-target-path')

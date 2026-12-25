@@ -54,6 +54,7 @@ const dirOptions = computed(() => dirs.value.map((dir) => ({
 })))
 const canUpload = computed(() => Boolean(selectedDir.value?.canUpload ?? selectedDir.value?.allowUpload))
 const hasBlockedTarget = computed(() => uploadQueue.value.some(item => item.status === 'blocked'))
+const readyToSend = computed(() => uploadQueue.value.every(item => item.status === 'queued'))
 // 只收位置没有列表可看，返回首页才能看到共享方新添加的文件。
 const canViewTarget = computed(() => !!selectedDir.value && selectedDir.value.canDownload !== false
   && selectedDir.value.allowDownload !== false && !pathError.value)
@@ -197,56 +198,14 @@ watch(() => route.query, () => {
 
     <EmptyState v-if="!loading && !error && !dirs.length && !uploadQueue.length" title="没有可上传的共享位置" />
 
-    <template v-else-if="selectedDir || uploadQueue.length">
-      <div class="upload-workbench">
-      <aside v-if="selectedDir" class="upload-target-card">
-        <h2><AppIcon name="monitor" />保存位置</h2>
-        <label>共享位置
-          <GlassSelect :model-value="selectedDirId" :options="dirOptions" aria-label="选择保存位置" placeholder="选择共享位置" :disabled="uploadBusy" @update:model-value="requestDirectoryChange" />
-          <small v-if="selectedDir.description">{{ selectedDir.description }}</small>
-        </label>
-        <div class="upload-path-field">
-          <label for="upload-target-path"><span>子文件夹（选填）</span></label>
-          <input id="upload-target-path" v-model="targetPath" placeholder="留空则保存到当前共享位置" :disabled="uploadBusy"
-            :aria-invalid="!!pathError" :aria-describedby="pathError ? 'upload-path-error' : undefined" @paste="onPathPaste" @input="pathPasteRejected = false" />
-          <small v-if="pathError" id="upload-path-error" role="alert" class="field-error">{{ pathError }}</small>
-          <small v-if="uploadQueue.length">更改位置只影响新添加的文件。</small>
-        </div>
-        <dl v-if="limits" class="upload-limits">
-          <div><dt>单文件上限</dt><dd>{{ formatBytes(limits.uploadMaxFileBytes) }}</dd></div>
-          <div><dt>单次上传上限</dt><dd>{{ formatBytes(limits.uploadMaxBytes) }}</dd></div>
-        </dl>
-        <p v-if="uploading" class="upload-limit-note" role="status">上传期间请勿关闭页面。</p>
-      </aside>
-
-      <div class="upload-panel">
-        <div v-if="uploadQueue.length" class="section-heading"><h2>{{ uploading ? '正在上传' : '上传队列' }}<span class="count-badge">{{ uploadQueue.length }}</span></h2></div>
-        <section
-          v-if="selectedDir"
-          class="dropzone compact"
-          :class="{ over: dragOver, 'has-files': uploadQueue.length > 0 }"
-          aria-label="文件拖放区域"
-          @dragover.prevent="dragOver = !uploadBusy && !pathError"
-          @dragleave="dragOver = false"
-          @drop="onDrop"
-        >
-          <div class="dropzone-symbol"><AppIcon name="upload" :size="24" /></div>
-          <strong>将文件拖到这里</strong>
-          <button class="upload-btn" type="button" :disabled="uploadBusy || !canUpload || !!pathError" @click="chooseFiles"><AppIcon name="plus" />选择文件</button>
-          <input ref="fileInput" hidden type="file" multiple :disabled="uploadBusy || !canUpload || !!pathError" @change="onFileChange" />
-        </section>
-
-        <div v-if="uploadQueue.length" class="upload-summary">
-          <div>
-            <strong role="status">{{ summary }}</strong>
-            <small>{{ formatBytes(finishedBytes) }} / {{ formatBytes(totalBytes) }}<template v-if="uploading"> · {{ formatSpeed(currentSpeed) }}</template></small>
-          </div>
-          <div class="upload-progress wide" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
-          <button class="primary-btn" type="button" :disabled="!hasPendingUploads || uploadBusy || !canUpload" @click="uploadAll">{{ uploading ? '上传中…' : '开始上传' }}</button>
-          <button v-if="uploading" class="ghost-btn danger" type="button" :aria-description="currentUpload?.file.name" @click="cancelCurrentUpload">取消当前上传</button>
+    <div v-else-if="selectedDir || uploadQueue.length" class="upload-workbench">
+      <div v-if="uploadQueue.length" class="upload-panel">
+        <div class="section-heading">
+          <h2>{{ uploading ? '正在上传' : '上传队列' }}<span class="count-badge">{{ uploadQueue.length }}</span></h2>
+          <small v-if="readyToSend">共 {{ formatBytes(totalBytes) }}</small>
         </div>
 
-        <ul v-if="uploadQueue.length" class="upload-queue">
+        <ul class="upload-queue">
           <li v-for="item in uploadQueue" :key="item.id" :data-status="item.status">
             <AppIcon class="q-icon" :name="item.status === 'success' ? 'check' : item.status === 'error' ? 'alert-triangle' : 'file'" />
             <div class="q-file">
@@ -268,9 +227,52 @@ watch(() => route.query, () => {
             </div>
           </li>
         </ul>
-      </div>
-      </div>
-    </template>
 
+        <div class="upload-summary" :class="{ 'is-ready': readyToSend }">
+          <div :class="{ 'visually-hidden': readyToSend }">
+            <strong role="status">{{ readyToSend ? `待上传 ${uploadQueue.length} 个文件` : summary }}</strong>
+            <small>{{ formatBytes(finishedBytes) }} / {{ formatBytes(totalBytes) }}<template v-if="uploading"> · {{ formatSpeed(currentSpeed) }}</template></small>
+            <p v-if="uploading" class="upload-limit-note" role="status">上传期间请勿关闭页面。</p>
+          </div>
+          <div class="upload-progress wide" :class="{ 'visually-hidden': readyToSend }" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
+          <button v-if="hasPendingUploads || uploading" class="primary-btn" type="button" :disabled="uploadBusy || !canUpload" @click="uploadAll">{{ uploading ? '上传中…' : '开始上传' }}</button>
+          <button v-if="uploading" class="ghost-btn danger" type="button" :aria-description="currentUpload?.file.name" @click="cancelCurrentUpload">取消当前上传</button>
+        </div>
+      </div>
+
+      <aside v-if="selectedDir" class="upload-target-card">
+        <h2><AppIcon name="monitor" />保存位置</h2>
+        <small v-if="uploadQueue.length">更改位置只影响新添加的文件。</small>
+        <label>共享位置
+          <GlassSelect :model-value="selectedDirId" :options="dirOptions" aria-label="选择保存位置" placeholder="选择共享位置" :disabled="uploadBusy" @update:model-value="requestDirectoryChange" />
+          <small v-if="selectedDir.description">{{ selectedDir.description }}</small>
+        </label>
+        <div class="upload-path-field">
+          <label for="upload-target-path"><span>子文件夹（选填）</span></label>
+          <input id="upload-target-path" v-model="targetPath" placeholder="留空使用共享位置" :disabled="uploadBusy"
+            :aria-invalid="!!pathError" :aria-describedby="pathError ? 'upload-path-error' : undefined" @paste="onPathPaste" @input="pathPasteRejected = false" />
+          <small v-if="pathError" id="upload-path-error" role="alert" class="field-error">{{ pathError }}</small>
+        </div>
+        <dl v-if="limits" class="upload-limits">
+          <div><dt>单文件上限</dt><dd>{{ formatBytes(limits.uploadMaxFileBytes) }}</dd></div>
+          <div><dt>单次上传上限</dt><dd>{{ formatBytes(limits.uploadMaxBytes) }}</dd></div>
+        </dl>
+      </aside>
+
+      <section
+        v-if="selectedDir"
+        class="dropzone compact"
+        :class="{ over: dragOver, 'has-files': uploadQueue.length > 0 }"
+        aria-label="文件拖放区域"
+        @dragover.prevent="dragOver = !uploadBusy && !pathError"
+        @dragleave="dragOver = false"
+        @drop="onDrop"
+      >
+        <div class="dropzone-symbol"><AppIcon name="upload" :size="24" /></div>
+        <strong>将文件拖到这里</strong>
+        <button class="upload-btn" type="button" :disabled="uploadBusy || !canUpload || !!pathError" @click="chooseFiles"><AppIcon name="plus" />选择文件</button>
+        <input ref="fileInput" hidden type="file" multiple :disabled="uploadBusy || !canUpload || !!pathError" @change="onFileChange" />
+      </section>
+    </div>
   </section>
 </template>

@@ -70,8 +70,28 @@ export async function openInbox(page, { origin, inbox }, shot) {
   ])
   await chooser.setFiles(item)
   await page.waitForURL(url => url.pathname === '/upload')
-  await tap(page.getByRole('button', { name: '开始上传', exact: true }))
+  const viewport = page.viewportSize()
+  await page.setViewportSize({ width: 320, height: 568 })
+  const file = page.locator('.upload-queue').getByText(item.name, { exact: true })
+  const start = page.getByRole('button', { name: '开始上传', exact: true })
+  const home = page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '首页', exact: true })
+  await home.waitFor()
+  await file.waitFor()
+  await start.waitFor()
+  await shot(page, 'visitor-upload-ready', { fullPage: false })
+  // A Playwright tap would otherwise scroll the submit button into view.
+  for (const target of [file, start]) {
+    assert(await target.evaluate(element => {
+      const box = element.getBoundingClientRect()
+      return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth
+        && element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+    }))
+  }
+  await tap(start)
   await page.locator('.upload-queue [data-status=success]').waitFor()
+  await page.getByText('上传完成，共 1 个文件。', { exact: true }).waitFor()
+  await shot(page, 'visitor-upload-complete', { fullPage: false })
+  await page.setViewportSize(viewport)
   assert.deepEqual(await readFile(join(inbox, item.name)), item.buffer)
   assert.equal(await readFile(join(inbox, hidden), 'utf8'), previous)
   // Keep this browser's cookie, but stop background requests during restart.

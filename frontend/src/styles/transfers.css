@@ -1,6 +1,14 @@
 /* The destination is a distinct piece of information, not another full-height navigation rail. */
 .upload-workbench { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; align-items: start; min-width: 0; }
 .upload-workbench:has(> .upload-target-card) { grid-template-columns: minmax(282px, 36%) minmax(0, 1fr); }
+@media (min-width: 781px) {
+  .upload-workbench:has(> .upload-target-card) > .upload-panel { grid-area: 2 / 2; }
+  .upload-panel + .upload-target-card { grid-area: 1 / 1 / 3; }
+  .upload-workbench > .dropzone { grid-area: 1 / 2; }
+  .upload-panel:has(.is-ready) { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .upload-panel .upload-queue { grid-column: 1 / -1; order: 1; }
+  .upload-panel .upload-summary.is-ready .primary-btn { min-width: 136px; }
+}
 .upload-target-card, .upload-panel { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 18px; }
 .upload-target-card { padding: var(--pad); }
 .upload-target-card h2 { display: flex; align-items: center; gap: 10px; font-size: 1.06rem; }
@@ -12,6 +20,8 @@
 .upload-limits dt, .upload-limit-note { font-size: .86rem; color: var(--muted); }
 .upload-limits dd { margin: 0; font-size: .88rem; font-weight: 590; font-variant-numeric: tabular-nums; }
 .upload-panel { container: upload-area / inline-size; animation: web-row .38s var(--ease); }
+.upload-panel > .section-heading { flex-wrap: wrap; justify-content: start; }
+.upload-panel .upload-summary.is-ready { padding: 0; border: 0; background: none; }
 .dropzone {
   display: flex;
   position: relative;
@@ -120,14 +130,26 @@
 @media (max-width: 780px) {
   .upload-workbench:has(> .upload-target-card) { grid-template-columns: minmax(0, 1fr); }
   .upload-target-card { grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); align-items: start; gap: 14px; }
-  .upload-target-card > :is(h2, .upload-limits, .upload-limit-note) { grid-column: 1 / -1; }
+  .upload-target-card > :is(h2, small, .upload-limits) { grid-column: 1 / -1; }
   .upload-limits { display: flex; flex-wrap: wrap; padding: 0; gap: 5px 18px; border: 0; }
+  /* Keep the confirmation next to short selections; long lists must not bury Start. */
+  .upload-panel .upload-queue:has(> li:nth-child(3)) { order: 1; }
+  .upload-panel .upload-summary.is-ready .primary-btn { width: 100%; min-height: 54px; border-radius: 17px; font-size: 1rem; }
+  .upload-panel .upload-queue li[data-status='success'] { order: 1; }
+  .upload-panel .upload-queue li[data-status='queued'] .upload-progress { position: absolute; clip-path: inset(50%); width: 1px; }
 }
 @media (max-width: 660px) {
   .upload-workbench { gap: 12px; }
   .upload-target-card { gap: 12px; padding: 0; background: none; box-shadow: none; border: 0; }
   .upload-target-card h2 { display: none; }
   .upload-panel { gap: 13px; }
+  .upload-panel + .upload-target-card { border-top: 1px solid var(--line); border-radius: 0; margin-top: 4px; padding-top: 14px; }
+  .upload-panel + .upload-target-card .upload-limits { order: -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .upload-panel + .upload-target-card .upload-limits div { display: grid; gap: 2px; overflow-wrap: anywhere; }
+  .upload-panel .upload-queue li { padding-block: 10px; }
+  .upload-panel .upload-queue li:first-child { padding-top: 0; }
+  .upload-panel .upload-queue li:last-child { padding-bottom: 0; }
+  .upload-panel .q-file { gap: 2px; }
   .upload-target-card h2, .upload-panel h2 { font-size: 1.02rem; }
   .upload-target-card > label, .upload-path-field label { font-size: .9rem; }
   .upload-path-field button { justify-self: stretch; }
@@ -150,6 +172,9 @@
   .q-actions .mini-btn { padding-inline: 8px; }
 }
 @media (max-width: 460px) {
+  .upload-panel + .upload-target-card > :is(label, .upload-path-field) { grid-template-columns: 5.4rem minmax(0, 1fr); align-items: center; }
+  .upload-panel + .upload-target-card :is(label, .upload-path-field) > small { grid-column: 1 / -1; }
+  .upload-path-field label { text-wrap: balance; }
   .upload-summary .primary-btn { width: 100%; min-height: 54px; border-radius: 17px; font-size: 1rem; order: 4; }
   .upload-summary .ghost-btn { order: 5; width: 100%; }
   .q-icon { width: 36px; height: 36px; padding: 8px; }
@@ -158,5 +183,4 @@
 @container upload-area (max-width: 500px) {
   .upload-summary .upload-progress { flex: 1 0 100%; order: 3; }
   .upload-summary > div:first-child { flex: 1 1 130px; }
-  .upload-panel .dropzone.has-files { justify-content: flex-end; }
 }
