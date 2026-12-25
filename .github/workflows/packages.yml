@@ -297,10 +297,24 @@ jobs:
           for build in previous candidate; do
             (
               cd "$build"
-              sha256sum --check --strict "$archive.sha256"
               version=${GITHUB_SHA:0:12}
               if [[ "$build" == previous ]]; then version=e22af7e5030a; fi
-              grep -Fx "dev-$version false $(sha256sum "$archive")" "$archive.version"
+              # Compare the exact records written by packaging/desktop.py. The
+              # binary-mode marker in sha256sum's display varies by platform.
+              "$py" -B - "$archive" "$version" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+
+          package = Path(sys.argv[1])
+          digest = hashlib.sha256(package.read_bytes()).hexdigest()
+          checksum = f"{digest}  {package.name}\n"
+          version = f"dev-{sys.argv[2]} false {checksum}"
+          for suffix, expected in ((".sha256", checksum), (".version", version)):
+              record = Path(package.name + suffix)
+              if record.read_bytes() != expected.encode("ascii"):
+                  raise SystemExit(f"{record} does not match {version.strip()}")
+          print(version, end="")
+          PY
               if [[ "$RUNNER_OS" == Windows ]]; then
                 unzip -q "$archive" "$exe"
               else
