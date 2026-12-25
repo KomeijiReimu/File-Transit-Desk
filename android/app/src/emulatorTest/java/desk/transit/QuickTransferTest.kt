@@ -25,6 +25,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.view.KeyEvent
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -37,6 +38,8 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.channels.SocketChannel
 import java.nio.file.Files
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import mobile.Mobile
@@ -67,7 +70,11 @@ class QuickTransferTest {
     }?.notification
     private val payload = "File Transit Desk · 你好\n".toByteArray()
     private val base = "http://127.0.0.1:17878"
-    private val report get() = File(app.filesDir, "acceptance-checks.txt")
+    private val runId by lazy {
+        checkNotNull(InstrumentationRegistry.getArguments().getString("acceptanceRun"))
+            .also { check(it.matches(Regex("[0-9a-f]{32}"))) }
+    }
+    private val report get() = File(app.filesDir, "acceptance-$runId-checks.txt")
     private var cycle = 0
     private var currentPhase = Phase.READY
 
@@ -273,22 +280,41 @@ class QuickTransferTest {
     private val appearance get() = app.getSharedPreferences("desk.appearance", Context.MODE_PRIVATE)
     private fun darkPreference(): Boolean? = if (appearance.contains("dark")) appearance.getBoolean("dark", false) else null
 
+    private fun cabinetList() = ui.onNode(hasScrollToIndexAction() and
+        SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) and !hasAnyAncestor(isDialog()))
+
+    private enum class ThemeStep { SCROLL, OPEN, APPEARANCE, CHOOSE, SELECTED, PERSISTED, CLOSE, DISMISSED }
+
     private fun setAppearance(dark: Boolean?) {
-        // Opening the inbox can scroll the settings button out of composition.
-        if (ui.onAllNodesWithTag("visitor-settings").fetchSemanticsNodes().isEmpty()) {
-            ui.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
-        }
-        ui.onNodeWithTag("visitor-settings").performClick()
-        ui.onNodeWithText("外观").performScrollTo().performClick()
+        fun mark(part: ThemeStep) = report.appendText("cycle=$cycle phase=$currentPhase theme=$part\n")
+        // The header and connection card share a tall lazy item. The header can
+        // still be composed above the viewport when the last inbox row is visible.
+        mark(ThemeStep.SCROLL)
+        cabinetList().performScrollToIndex(0)
+        ui.waitForIdle()
+        mark(ThemeStep.OPEN)
+        ui.onNodeWithTag("visitor-settings").assertIsDisplayed().assertIsEnabled().performClick()
+        val sheet = hasAnyAncestor(isDialog())
+        mark(ThemeStep.APPEARANCE)
+        ui.onNode(sheet and hasText("外观") and hasClickAction())
+            .performScrollTo().assertIsDisplayed().performClick()
         val choice = when (dark) {
             true -> "深色"
             false -> "浅色"
             null -> "跟随系统"
         }
-        ui.onNodeWithText(choice).assertIsDisplayed().performClick()
-        ui.onNodeWithText(choice).assertIsSelected()
+        mark(ThemeStep.CHOOSE)
+        val option = ui.onNode(sheet and hasText(choice) and hasClickAction())
+        option.performScrollTo().assertIsDisplayed().performClick()
+        mark(ThemeStep.SELECTED)
+        option.assertIsSelected()
+        mark(ThemeStep.PERSISTED)
         check(darkPreference() == dark)
-        ui.onNodeWithContentDescription("关闭").performClick()
+        mark(ThemeStep.CLOSE)
+        ui.onNode(sheet and hasContentDescription("关闭") and hasClickAction())
+            .performScrollTo().assertIsDisplayed().performClick()
+        mark(ThemeStep.DISMISSED)
+        ui.waitUntil(timeoutMillis = 5_000) { ui.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() }
         ui.onNodeWithText("减少动态效果").assertDoesNotExist()
     }
 
@@ -333,9 +359,16 @@ class QuickTransferTest {
         val image = checkNotNull(automation.takeScreenshot())
         try {
             if (name == "inbox") checkDarkPixels(image)
-            File(app.filesDir, "acceptance-$name.png").outputStream().use {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val file = File(app.filesDir, "acceptance-$runId-$name.png")
+            check(file.createNewFile())
+            DigestOutputStream(file.outputStream(), digest).use {
                 check(image.compress(Bitmap.CompressFormat.PNG, 100, it))
             }
+            // Only attest the bytes after all fixture checks and a successful
+            // close. This private receipt is not part of the uploaded log.
+            val hash = digest.digest().joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+            report.appendText("capture=$runId:$cycle:$name:$hash\n")
         } finally {
             image.recycle()
         }
@@ -594,6 +627,7 @@ class QuickTransferTest {
         }
         step(Phase.CONFIRM_CANCEL) {
             ui.onNodeWithText("取消上传？").assertIsDisplayed()
+            ui.onNodeWithText("取消后，发送方需要重新上传文件。").assertIsDisplayed()
             check(state.draining && state.transfers.any { it.fileName == pausedName && it.canCancel })
             ui.onNodeWithText("取消上传").assertIsEnabled().performClick()
         }
@@ -728,13 +762,24 @@ class QuickTransferTest {
         }
     }
 
+    private fun withCleanup(cleanup: () -> Unit, action: () -> Unit) {
+        // Both steps write their own sanitized diagnostics. If both fail, keep
+        // the original failure as the JUnit result rather than masking it.
+        val primary = runCatching(action)
+        val secondary = runCatching(cleanup)
+        primary.getOrThrow()
+        secondary.getOrThrow()
+    }
+
     private fun checkInboxExport() {
         val name = "inbound-4.txt" // Only the fifth cycle's successfully verified synthetic upload.
         val destination = step(Phase.EXPORT_PICK) {
             check(state.canStart && name in state.incoming)
             createDownload("export-${UUID.randomUUID()}.txt")
         }
-        try {
+        withCleanup({
+            step(Phase.EXPORT_CLEANUP) { check(app.contentResolver.delete(destination, null, null) == 1) }
+        }) {
             step(Phase.EXPORT_BYTES) {
                 val instrumentation = InstrumentationRegistry.getInstrumentation()
                 val picked = AtomicBoolean(false)
@@ -752,7 +797,7 @@ class QuickTransferTest {
                     ui.onNodeWithTag("inbox-tab").performClick()
                     val export = hasContentDescription("导出：$name")
                     if (ui.onAllNodes(export).fetchSemanticsNodes().isEmpty()) {
-                        ui.onNode(hasScrollToIndexAction()).performScrollToNode(export)
+                        cabinetList().performScrollToNode(export)
                     }
                     step(Phase.INBOX_SCREEN) {
                         ui.onNode(export).performScrollTo().assertIsDisplayed()
@@ -802,13 +847,11 @@ class QuickTransferTest {
                     }
                 }
             }
-        } finally {
-            step(Phase.EXPORT_CLEANUP) { check(app.contentResolver.delete(destination, null, null) == 1) }
         }
     }
 
     @Test fun quickTransfer() {
-        report.writeText("")
+        check(report.createNewFile())
         step(Phase.READY) {
             checkRecoveryGuards()
             await { state.ready && !state.busy }
@@ -847,7 +890,7 @@ class QuickTransferTest {
                 await {
                     val notice = foreground
                     state.running && !state.busy && notice?.actions?.singleOrNull()?.actionIntent != null &&
-                        notice?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.startsWith(base) == true
+                        notice?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() == "仅本机可访问 · $base"
                 }
                 ui.onNodeWithText("共享中").assertIsDisplayed()
                 check(state.addresses == listOf(base))
@@ -949,14 +992,12 @@ class QuickTransferTest {
         report.appendText("completed=5\n")
         checkSharedCopy()
         val original = darkPreference()
-        try {
+        withCleanup({ step(Phase.RESTORE_THEME) { setAppearance(original) } }) {
             step(Phase.DARK_MODE) {
                 setAppearance(false)
                 setAppearance(true)
             }
             checkInboxExport()
-        } finally {
-            step(Phase.RESTORE_THEME) { setAppearance(original) }
         }
         step(Phase.SAF_FOLDER) { checkFolderAccess(app) }
     }

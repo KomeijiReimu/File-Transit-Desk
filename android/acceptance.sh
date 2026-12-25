@@ -13,7 +13,11 @@ device() {
    $(adb shell getprop ro.kernel.qemu 2>/dev/null | tr -d '\r') == 1 ]] || fail READY EMULATOR_REQUIRED
 [[ $(adb shell getprop ro.hardware 2>/dev/null | tr -d '\r') =~ ^(ranchu|goldfish)$ &&
    $(adb shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r') == x86_64 ]] || fail READY EMULATOR_REQUIRED
+[[ ! -L acceptance ]] || fail REPORT UNSAFE_OUTPUT
 mkdir -p acceptance
+# The workflow uploads these exact paths even on failure. Never leave a
+# previous run's public files in place if this run produces fewer captures.
+rm -f -- acceptance/{compose,visitor,inbox}.png acceptance/checks.txt
 device INSTALL_APP install -t -r android/app/build/outputs/apk/debug/app-debug.apk
 device INSTALL_TEST install -t -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 device GRANT shell pm grant desk.transit android.permission.POST_NOTIFICATIONS
@@ -23,9 +27,11 @@ device UNLOCK shell wm dismiss-keyguard
 # am instrument can return zero even when a test fails. Require JUnit's
 # positive completion marker and the final Android instrumentation status.
 result=$(mktemp "$RUNNER_TEMP/transit-instrumentation.XXXXXXXX")
-trap 'rm -f "$result" "$result.png"' EXIT
+trap 'rm -f -- "$result" "$result.png" "$result.report"' EXIT
+run=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+[[ $run =~ ^[0-9a-f]{32}$ ]] || fail REPORT RUN_ID
 status=0
-timeout 6m adb shell am instrument -w -r desk.transit.test/androidx.test.runner.AndroidJUnitRunner > "$result" 2>&1 || status=$?
+timeout 6m adb shell am instrument -w -r -e acceptanceRun "$run" desk.transit.test/androidx.test.runner.AndroidJUnitRunner > "$result" 2>&1 || status=$?
 
 # Never echo the runner stream, exception stack or HTTP body. Even on a
 # timeout collect only the last safe progress markers. Never copy stale files
@@ -36,14 +42,37 @@ phases="READY|NETWORK|IMPORT|START|HEALTH|QUICK_GUARD|OLD_TOKEN|UPLOAD_TOKEN|RAW
 failures='HTTP_400_FORMAT|HTTP_400_STREAM|HTTP_400_READ|HTTP_400_SIZE|HTTP_400|HTTP_401|HTTP_403|HTTP_404|HTTP_409|HTTP_411|HTTP_413|HTTP_429|HTTP_5XX|HTTP_OTHER|NETWORK_TIMEOUT|IO|PERMISSION|JSON|ASSERTION|UNEXPECTED'
 probes='SPACE_BYTES|DIRECTORY|CREATE|WRITE|CHMOD|HARDLINK|CLOSE|REMOVE_LINK|REMOVE_FILE|REMOVE_DIR'
 states='READY|UPLOADING|COMMITTING|COMPLETED|FAILED|CANCELLED|UNKNOWN|UNAVAILABLE'
-adb exec-out run-as desk.transit cat files/acceptance-checks.txt 2>/dev/null |
-  grep -Ex -e "cycle=[0-5] phase=($phases) (started|ok|failed=($failures)|http=(0|[1-5][0-9]{2})|state=($states))" \
+theme='SCROLL|OPEN|APPEARANCE|CHOOSE|SELECTED|PERSISTED|CLOSE|DISMISSED'
+collect_capture() {
+  local name=$1 cycle=$2 phase=$3 receipt checksum
+  grep -Fxq "cycle=$cycle phase=$phase ok" acceptance/checks.txt || return 1
+  receipt=$(grep -aEx "capture=$run:$cycle:$name:[0-9a-f]{64}" "$result.report") || return 1
+  [[ $receipt != *$'\n'* ]] || return 1
+  adb exec-out run-as desk.transit cat "files/acceptance-$run-$name.png" > "$result.png" 2>/dev/null || return 1
+  checksum=$(sha256sum "$result.png") || return 1
+  [[ ${checksum%% *} == "${receipt##*:}" && $(file -b --mime-type "$result.png") == image/png ]] || return 1
+  cp -- "$result.png" "acceptance/$name.png"
+}
+
+# Collect only allow-listed receipts from this invocation, even when a later
+# assertion failed. Collecting evidence must never replace the runner failure.
+report_ok=false
+captures_ok=true
+if adb exec-out run-as desk.transit cat "files/acceptance-$run-checks.txt" > "$result.report" 2>/dev/null &&
+  grep -aEx -e "cycle=[0-5] phase=($phases) (started|ok|failed=($failures)|http=(0|[1-5][0-9]{2})|state=($states))" \
+    -e "cycle=5 phase=(DARK_MODE|RESTORE_THEME) theme=($theme)" \
     -e "probe=($probes) (ok|ok value=[0-9]{1,19}|failed errno=[0-9]{1,5}|skipped)" \
-    -e 'cycle=[1-5] upload=ok download=ok stopped=true goroutines=[0-9]{1,9}|sqlite=3\.[0-9]{1,4}\.[0-9]{1,4}|loopback_without_nearby_permission=true|completed=5' |
-  tee acceptance/checks.txt || fail REPORT UNAVAILABLE
+    -e 'cycle=[1-5] upload=ok download=ok stopped=true goroutines=[0-9]{1,9}|sqlite=3\.[0-9]{1,4}\.[0-9]{1,4}|loopback_without_nearby_permission=true|completed=5' "$result.report" |
+  tee acceptance/checks.txt; then
+  report_ok=true
+  collect_capture compose 1 SCREENSHOT || captures_ok=false
+  collect_capture visitor 1 VISITOR_SCREEN || captures_ok=false
+  collect_capture inbox 5 INBOX_SCREEN || captures_ok=false
+fi
 if (( status != 0 )); then echo 'phase=INSTRUMENTATION failed=RUNNER'; exit "$status"; fi
 grep -Fq 'OK (1 test)' "$result" || fail INSTRUMENTATION JUNIT
 grep -Fq 'INSTRUMENTATION_CODE: -1' "$result" || fail INSTRUMENTATION EXIT_CODE
+[[ $report_ok == true ]] || fail REPORT UNAVAILABLE
 test "$(grep -c 'phase=RAW_RECEIPT ok$' acceptance/checks.txt)" -eq 3 || fail RAW_RECEIPT COUNT
 test "$(grep -c 'phase=MULTIPART ok$' acceptance/checks.txt)" -eq 2 || fail MULTIPART COUNT
 grep -Fxq 'cycle=0 phase=NETWORK ok' acceptance/checks.txt || fail NETWORK MISSING
@@ -58,8 +87,4 @@ grep -Fxq 'completed=5' acceptance/checks.txt || fail REPORT INCOMPLETE
 for phase in ${extra//|/ }; do
   grep -Fxq "cycle=5 phase=$phase ok" acceptance/checks.txt || fail "$phase" MISSING
 done
-for name in compose visitor inbox; do
-  adb exec-out run-as desk.transit cat "files/acceptance-$name.png" > "$result.png" 2>/dev/null || fail SCREENSHOT MISSING
-  [[ $(file -b --mime-type "$result.png") == image/png ]] || fail SCREENSHOT INVALID
-  cp "$result.png" "acceptance/$name.png"
-done
+[[ $captures_ok == true ]] || fail SCREENSHOT UNVERIFIED
