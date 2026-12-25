@@ -61,7 +61,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
+      - &android
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - &gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -142,7 +145,7 @@ jobs:
       - *web
       - *go
       - *java
-      - uses: android-actions/setup-android@v3
+      - *android
       - *gradle
       - *sdk
       - *mobile
@@ -191,7 +194,7 @@ jobs:
         with:
           name: android-signing-input
           path: packages
-      - uses: android-actions/setup-android@v3
+      - *android
       - run: sdkmanager "build-tools;$BUILD_TOOLS"
       - id: release
         name: Sign and verify release (debug only without credentials)
