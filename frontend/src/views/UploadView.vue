@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ApiError, api } from '@/api'
+import { authState } from '@/auth'
 import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import GlassSelect from '@/components/GlassSelect.vue'
@@ -60,6 +61,9 @@ const allUploaded = computed(() => finishedCount.value > 0 && finishedCount.valu
 // 只收位置没有列表可看，返回首页才能看到共享方新添加的文件。
 const canViewTarget = computed(() => !!selectedDir.value && selectedDir.value.canDownload !== false
   && selectedDir.value.allowDownload !== false && !pathError.value)
+const visitor = computed(() => authState.user?.authMethod === 'visitor')
+// 访客的主导航已有首页。仅在能直接查看目标目录时保留页首快捷入口。
+const showHeaderLink = computed(() => !visitor.value || canViewTarget.value)
 const filesRoute = computed(() => canViewTarget.value
   ? { name: 'files', query: { dirId: selectedDirId.value, path: targetPath.value } }
   : { name: 'files' })
@@ -187,11 +191,12 @@ watch(() => route.query, () => {
 
 <template>
   <section class="page-stack upload-page">
-    <header class="page-header split">
-      <h1>上传</h1>
+    <h1 v-if="visitor" class="visually-hidden">上传</h1>
+    <header v-if="showHeaderLink || hasBlockedTarget" class="page-header split">
+      <h1 v-if="!visitor">上传</h1>
       <div class="header-actions">
         <button v-if="hasBlockedTarget" class="ghost-btn" type="button" :disabled="loading || uploadBusy" @click="loadDirs">刷新共享位置</button>
-        <RouterLink class="ghost-btn" :to="filesRoute"><AppIcon name="folder" :size="18" />{{ canViewTarget ? '查看文件' : '返回首页' }}</RouterLink>
+        <RouterLink v-if="showHeaderLink" class="ghost-btn" :to="filesRoute"><AppIcon name="folder" :size="18" />{{ canViewTarget ? '查看文件' : '返回首页' }}</RouterLink>
       </div>
     </header>
 
@@ -252,6 +257,9 @@ watch(() => route.query, () => {
           <button v-if="batchAction" class="primary-btn" type="button" :disabled="uploadBusy || !canUpload" @click="uploadAll">{{ batchAction }}</button>
           <button v-if="uploading" class="ghost-btn danger" type="button" :aria-description="currentUpload?.file.name" @click="cancelCurrentUpload">取消当前上传</button>
         </div>
+        <RouterLink v-else-if="!showHeaderLink && !loading" class="ghost-btn" :to="filesRoute">
+          <AppIcon name="folder" :size="18" />返回首页
+        </RouterLink>
       </div>
 
       <aside v-if="selectedDir" class="upload-target-card">

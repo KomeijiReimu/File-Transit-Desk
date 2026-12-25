@@ -115,6 +115,7 @@ describe('UploadView upload identity lifecycle', () => {
   beforeEach(() => {
     route.query = {}
     authState.user!.sessionBinding = 'binding-a'
+    authState.user!.authMethod = 'account'
     bindingMocks.state.value = 'binding-a'
     bindingMocks.currentSessionBinding.mockClear()
     sessionMocks.acquireUploadSessionHold.mockReset().mockImplementation(() => vi.fn())
@@ -157,6 +158,35 @@ describe('UploadView upload identity lifecycle', () => {
       expect(link.props('to')).toEqual(readable
         ? { name: 'files', query: { dirId: 'uploads', path: 'inbox' } }
         : { name: 'files' })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([false, true])('keeps visitor navigation contextual before and after upload (canDownload: %s)', async canDownload => {
+    authState.user!.authMethod = 'visitor'
+    route.query = { dir: 'uploads', path: 'inbox' }
+    apiMocks.dirs.mockResolvedValueOnce([{ id: 'uploads', name: '收件箱', canUpload: true, canDownload }])
+    stageFiles([new File(['a'], 'visitor.txt')], 'uploads', 'inbox')
+    const wrapper = mount(UploadView, { global: { stubs: { RouterLink: RouterLinkStub } } })
+    try {
+      await flushPromises()
+      expect(wrapper.findAll('h1')).toHaveLength(1)
+      expect(wrapper.get('h1.visually-hidden').text()).toBe('上传')
+      expect(wrapper.find('.page-header').exists()).toBe(canDownload)
+      expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(canDownload ? 1 : 0)
+      expect(wrapper.get('.upload-queue strong').text()).toBe('visitor.txt')
+      await button(wrapper, '开始上传').trigger('click')
+      await flushPromises()
+      expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(1)
+      const link = wrapper.getComponent(RouterLinkStub)
+      expect(link.text()).toBe(canDownload ? '查看文件' : '返回首页')
+      expect(link.props('to')).toEqual(canDownload
+        ? { name: 'files', query: { dirId: 'uploads', path: 'inbox' } }
+        : { name: 'files' })
+      await addFiles(wrapper, ['next.txt'])
+      expect(wrapper.text()).not.toContain('返回首页')
+      expect(button(wrapper, '开始上传').attributes('disabled')).toBeUndefined()
     } finally {
       wrapper.unmount()
     }

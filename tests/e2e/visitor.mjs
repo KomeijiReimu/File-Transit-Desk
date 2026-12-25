@@ -94,6 +94,7 @@ export async function openInbox(page, { origin, inbox }, shot) {
   await home.waitFor()
   await file.waitFor()
   await start.waitFor()
+  assert.equal(await back.count(), 0)
   await shot(page, 'visitor-upload-ready', { fullPage: false })
   await checkUploadViewport(page, file, start)
   await tap(start)
