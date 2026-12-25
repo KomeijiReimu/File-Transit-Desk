@@ -2,6 +2,7 @@
 import { computed, shallowRef, watchEffect } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
+import { useUploadCancelButton } from '@/composables/useUploadCancelButton'
 import { useSessionTransfers } from '@/services/transferSession'
 import { formatSpeed } from '@/utils'
 
@@ -14,18 +15,7 @@ const visible = computed(() => route.name !== 'upload' && !route.meta?.public &&
 const complete = computed(() => finishedCount.value === queue.value.length)
 const progress = computed(() => complete.value ? 100 : overallProgress.value)
 
-// 把按钮绑定到渲染时的那次上传。队列已切换而界面还未更新时，旧点击不能取消下一个文件。
-const cancelAction = computed(() => {
-  const item = currentUpload.value
-  if (!item) return
-  const controller = item.controller
-  return {
-    'aria-description': item.file.name,
-    onClick() {
-      if (currentUpload.value === item && item.controller === controller) cancel(item)
-    },
-  }
-})
+const cancelButton = useUploadCancelButton(currentUpload, cancel)
 
 function dismiss() {
   if (!active.value) dismissed.value = new Set(queue.value.map(item => item.id))
@@ -60,7 +50,7 @@ watchEffect(() => {
         <span>已上传 {{ finishedCount }} / {{ queue.length }}</span>
         <span v-if="uploading && currentSpeed >= 1">{{ formatSpeed(currentSpeed) }}</span>
       </div>
-      <button v-if="currentUpload" :key="currentUpload.id" v-bind="cancelAction" type="button" class="dock-cancel">取消当前上传</button>
+      <button v-if="cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" type="button" class="dock-cancel">取消当前上传</button>
       <button v-else-if="!active" type="button" aria-label="关闭上传浮窗" @click="dismiss">关闭</button>
     </div>
   </aside>

@@ -7,6 +7,7 @@ import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import GlassSelect from '@/components/GlassSelect.vue'
 import StateBlock from '@/components/StateBlock.vue'
+import { useUploadCancelButton } from '@/composables/useUploadCancelButton'
 import { locationChangedMessage, useSessionTransfers } from '@/services/transferSession'
 import { takeStagedFiles } from '@/services/transferIntake'
 import type { DirectoryInfo, UploadLimits } from '@/types'
@@ -46,8 +47,8 @@ const {
   retry: retryUpload,
   recheck,
   cancel: cancelUpload,
-  cancelCurrent: cancelCurrentUpload,
 } = useSessionTransfers()
+const cancelButton = useUploadCancelButton(currentUpload, cancelUpload)
 
 const selectedDir = computed(() => dirs.value.find((dir) => dir.id === selectedDirId.value))
 const dirOptions = computed(() => dirs.value.map((dir) => ({
@@ -239,7 +240,7 @@ watch(() => route.query, () => {
             <div class="q-actions">
               <button v-if="item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryUpload(item)">重试</button>
               <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
-              <button v-if="item.status === 'uploading'" class="mini-btn danger" type="button" :aria-description="item.file.name" @click="cancelUpload(item)">取消上传</button>
+              <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="mini-btn danger" type="button">取消上传</button>
               <button v-if="item.status !== 'uploading'" class="mini-btn" :class="{ danger: item.status !== 'success' }" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeUpload(item.id)">
                 {{ item.status === 'success' ? '移除记录' : '移除' }}
               </button>
@@ -255,7 +256,7 @@ watch(() => route.query, () => {
           </div>
           <div class="upload-progress wide" :class="{ 'visually-hidden': readyToSend }" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
           <button v-if="batchAction" class="primary-btn" type="button" :disabled="uploadBusy || !canUpload" @click="uploadAll">{{ batchAction }}</button>
-          <button v-if="uploading" class="ghost-btn danger" type="button" :aria-description="currentUpload?.file.name" @click="cancelCurrentUpload">取消当前上传</button>
+          <button v-if="cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="ghost-btn danger" type="button">取消当前上传</button>
         </div>
         <RouterLink v-else-if="!showHeaderLink && !loading" class="ghost-btn" :to="filesRoute">
           <AppIcon name="folder" :size="18" />返回首页

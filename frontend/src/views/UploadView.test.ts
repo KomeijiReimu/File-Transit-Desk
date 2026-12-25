@@ -261,6 +261,41 @@ describe('UploadView upload identity lifecycle', () => {
     wrapper.unmount()
   })
 
+  it('does not redirect a pending cancel click to the next upload', async () => {
+    const first = deferred<{ ok: boolean }>()
+    const second = deferred<{ ok: boolean }>()
+    apiMocks.uploadByLease.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const wrapper = await mountView()
+    try {
+      await addFiles(wrapper, ['第一份.txt', '第二份.txt'])
+      await button(wrapper, '开始上传').trigger('click')
+      await flushPromises()
+      const old = button(wrapper, '取消当前上传')
+      const oldRow = button(wrapper, '取消上传')
+      expect(old.attributes('aria-description')).toBe('第一份.txt')
+      expect(oldRow.attributes('aria-description')).toBe('第一份.txt')
+      await old.trigger('pointerdown')
+      first.resolve({ ok: true })
+      await flushPromises()
+
+      const current = button(wrapper, '取消当前上传')
+      expect(current.element).not.toBe(old.element)
+      expect(current.attributes('aria-description')).toBe('第二份.txt')
+      const { signal } = apiMocks.uploadByLease.mock.calls[1][2]
+      old.element.click()
+      oldRow.element.click()
+      expect(signal.aborted).toBe(false)
+      await current.trigger('click')
+      expect(signal.aborted).toBe(true)
+      expect(apiMocks.uploadByLease.mock.calls[0][2].signal.aborted).toBe(false)
+      second.reject(new ApiError('上传已取消。', 0, { aborted: true }))
+      await flushPromises()
+      expect(wrapper.get('[data-status="error"] strong').text()).toBe('第二份.txt')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('keeps the batch across page changes, pins the staged target and isolates a new subject', async () => {
     const visible = ref(true)
     const finish = deferred<{ ok: boolean }>()

@@ -75,6 +75,42 @@ describe('ShareView upload lifecycle', () => {
     wrapper.unmount()
   })
 
+  it('ignores old summary and row cancellation buttons after retrying the same file', async () => {
+    let failFirst!: (reason: Error) => void
+    api.publicUpload.mockImplementationOnce(() => new Promise((_, reject) => { failFirst = reject }))
+      .mockImplementationOnce((_token, _file, options) => new Promise((_, reject) => {
+        options.signal.addEventListener('abort', () => reject(new Error('上传已取消。')), { once: true })
+      }))
+    const { wrapper } = await mountShare()
+    try {
+      await selectFiles(wrapper, '再次上传.txt')
+      await wrapper.get('.primary-btn').trigger('click')
+      const old = wrapper.get<HTMLButtonElement>('.upload-summary .ghost-btn')
+      const oldRow = wrapper.get<HTMLButtonElement>('[data-status="uploading"] .q-actions button')
+      expect(old.text()).toBe('取消当前上传')
+      expect(oldRow.text()).toBe('取消上传')
+      await old.trigger('pointerdown')
+      failFirst(new Error('上传失败'))
+      await flushPromises()
+      await wrapper.get('[data-status="error"] .q-actions button').trigger('click')
+      await flushPromises()
+
+      const retry = wrapper.get<HTMLButtonElement>('.upload-summary .ghost-btn')
+      expect(retry.element).not.toBe(old.element)
+      expect(retry.attributes('aria-description')).toBe('再次上传.txt')
+      const { signal } = api.publicUpload.mock.calls[1][2]
+      old.element.click()
+      oldRow.element.click()
+      expect(signal.aborted).toBe(false)
+      await retry.trigger('click')
+      expect(signal.aborted).toBe(true)
+      await flushPromises()
+      expect(wrapper.find('.upload-summary .ghost-btn').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('offers only the inline retry for one failed file alongside a completed file', async () => {
     api.publicUpload.mockRejectedValueOnce(new Error('上传失败'))
     const { wrapper } = await mountShare()

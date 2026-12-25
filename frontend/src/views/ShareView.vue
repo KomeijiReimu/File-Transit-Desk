@@ -6,6 +6,7 @@ import AppIcon from '@/components/AppIcon.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import StateBlock from '@/components/StateBlock.vue'
+import { useUploadCancelButton } from '@/composables/useUploadCancelButton'
 import { createUploadItem, reconcileConservativeUploadedBytes, useUploadQueue } from '@/composables/useUploadQueue'
 import type { TokenInfo } from '@/types'
 import { buildTransferUrl, formatBytes, formatDate, formatDuration, formatSpeed } from '@/utils'
@@ -162,7 +163,6 @@ const {
   retry: retryItem,
   recheck,
   cancel: cancelUpload,
-  cancelCurrent: cancelCurrentUpload,
   dispose: disposeUploadQueue,
 } = useUploadQueue({
   acquireHold: () => () => {},
@@ -194,6 +194,7 @@ const {
   shouldStopBatch: (_item, queue) => !validFlag.value && queue.some((item) => item.status === 'queued' || item.status === 'error'),
 })
 
+const cancelButton = useUploadCancelButton(currentUpload, cancelUpload)
 const allUploaded = computed(() => finishedCount.value > 0 && finishedCount.value === queue.value.length)
 
 function pickFiles() {
@@ -383,7 +384,7 @@ onUnmounted(() => {
                 </div>
                 <div class="upload-progress wide" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
                 <button v-if="validFlag && batchAction" class="primary-btn" type="button" :disabled="uploadBusy" @click="uploadAll">{{ batchAction }}</button>
-                <button v-if="uploading" class="ghost-btn danger" type="button" :aria-description="currentUpload?.file.name" @click="cancelCurrentUpload">取消当前上传</button>
+                <button v-if="cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="ghost-btn danger" type="button">取消当前上传</button>
               </div>
             </div>
 
@@ -410,7 +411,7 @@ onUnmounted(() => {
                 <div class="q-actions">
                   <button v-if="validFlag && item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryItem(item)">重试</button>
                   <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
-                  <button v-if="item.status === 'uploading'" class="mini-btn danger" type="button" :aria-description="item.file.name" @click="cancelUpload(item)">取消上传</button>
+                  <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="mini-btn danger" type="button">取消上传</button>
                   <button v-if="item.status !== 'uploading'" class="mini-btn" :class="{ danger: item.status !== 'success' }" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeItem(item.id)">
                     {{ item.status === 'success' ? '移除记录' : '移除' }}
                   </button>

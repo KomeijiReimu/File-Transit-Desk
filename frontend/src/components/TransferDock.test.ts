@@ -88,6 +88,30 @@ describe('TransferDock', () => {
     wrapper.unmount()
   })
 
+  it('keeps the button through progress but replaces it for a new attempt on the same item', async () => {
+    const { wrapper, first, transfers } = mountDock('retry.txt', 'later.txt')
+    const button = () => wrapper.get<HTMLButtonElement>('.dock-cancel').element
+    const old = button()
+    first.loaded = 2
+    await nextTick()
+    expect(button()).toBe(old)
+
+    // 更换请求时不让 Vue 先渲染中间的失败状态，确保不能只依赖 item.id。
+    first.status = 'error'
+    const retry = start(first)
+    old.click()
+    expect(retry.aborted).toBe(false)
+    await nextTick()
+    expect(button()).not.toBe(old)
+    old.click()
+    expect(retry.aborted).toBe(false)
+    expect(transfers.stopRequested.value).toBe(false)
+    button().click()
+    expect(retry.aborted).toBe(true)
+    expect(transfers.stopRequested.value).toBe(true)
+    wrapper.unmount()
+  })
+
   it('preserves failed and unconfirmed results without a stale cancellation target', async () => {
     const { wrapper, first, second } = mountDock('one.txt', 'two.txt')
     first.status = 'error'

@@ -802,12 +802,19 @@ async function uploadAcrossNavigation(page, service) {
   // Hold the real requests until navigation. No canned responses or large files:
   // the first upload must survive unmount, and the second must still start.
   const endpoint = `${service.origin}/api/files/upload-raw-by-lease`
-  const gate = Promise.withResolvers()
+  const gates = batch.map(() => Promise.withResolvers())
+  let intercepted = 0
   await page.route(endpoint, async route => {
-    await gate.promise
-    await route.continue().catch(() => {}) // An aborted request fails the response count below.
+    await gates[intercepted++].promise
+    await route.continue().catch(() => {}) // Both responses are required below.
   }, { times: batch.length })
-  let count = 0
+  async function release(index) {
+    const response = page.waitForResponse(endpoint)
+    gates[index].resolve()
+    const result = await response
+    assert(result.ok())
+    assert.equal(await result.finished(), null)
+  }
   try {
     await Promise.all([page.waitForRequest(endpoint), button(page, '开始上传').click()])
     await link(page, '查看文件').click()
@@ -824,17 +831,33 @@ async function uploadAcrossNavigation(page, service) {
     const bar = dock.getByRole('progressbar', { name: '总上传进度' })
     assert.deepEqual((await dock.innerText()).match(/\d+%/g), [`${await bar.getAttribute('aria-valuenow')}%`])
     await shot(page, 'tasks-active')
-    const complete = page.waitForResponse(res => res.url() === endpoint && res.ok() && ++count === batch.length)
-    gate.resolve()
-    assert.equal(await (await complete).finished(), null)
+    // Hold a native pointer press across the queue transition. Releasing at
+    // the same location must not turn it into a click on the second upload.
+    await cancel.scrollIntoViewIfNeeded()
+    const box = await cancel.boundingBox()
+    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    await page.mouse.move(point.x, point.y)
+    await page.mouse.down()
+    try {
+      assert(await cancel.evaluate(node => node.matches(':active')))
+      await Promise.all([page.waitForRequest(endpoint), release(0)])
+      await text(dock, batch[1].name).waitFor()
+      assert.equal(await cancel.getAttribute('aria-description'), batch[1].name)
+      assert(await cancel.evaluate((node, p) => node.contains(document.elementFromPoint(p.x, p.y)), point))
+    } finally {
+      await page.mouse.up()
+    }
+    await release(1)
+    assert.equal(intercepted, batch.length)
     await text(dock, '已上传 2 / 2').waitFor()
     assert.equal(await cancel.count(), 0)
     assert.equal(await text(dock, batch[0].name).count(), 0)
     await button(dock, '关闭上传浮窗').click()
   } finally {
-    gate.resolve()
+    for (const gate of gates) gate.resolve()
   }
   for (const item of batch) assert.deepEqual(await readFile(join(service.shared, item.name)), item.buffer)
+  report.at(-1).cancelAcrossFiles = { requests: intercepted, matchedFiles: batch.length }
   await page.reload()
   for (const item of batch) await text(page.locator('#files-list-table'), item.name).waitFor()
   await shot(page, 'files')
