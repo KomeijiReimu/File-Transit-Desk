@@ -20,9 +20,6 @@ type navigationCompleted func(*webCompletedArgs)
 type newWindowRequested func(*webPopupArgs)
 type processFailed func(*webFailedArgs)
 
-// Only the windows_smoke build installs a probe after the normal restrictions.
-var configureSmokeWebView func(*nativeControl) bool
-
 var registerWebViewEvents = sync.OnceFunc(func() {
 	combridge.RegisterVTable[combridge.IUnknown, controllerCreated]("{6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}",
 		func(this uintptr, hr int32, controller *webController) uintptr {
@@ -78,10 +75,13 @@ func (v *nativeControl) created(hr int32, controller *webController) {
 		v.visible(0) // Keep the native label in front until the first Navigate succeeds.
 	}
 	v.view = controller.getView()
-	if v.view == nil || !v.configure() || (configureSmokeWebView != nil && !configureSmokeWebView(v)) {
+	if v.view == nil || !v.configure() {
 		v.exit()
 		return
 	}
+	// This is optional. Missing messaging support leaves the system picker
+	// available, without relaxing any other setting or changing the host.
+	v.installFolderMessages()
 	winUser.NewProc("KillTimer").Call(v.hwnd, 1)
 	v.resize()
 	close(v.ready)
@@ -98,8 +98,13 @@ func addWebEvent[T any](view *webView, proc uintptr, fn T) bool {
 func (v *nativeControl) configure() bool {
 	t := v.view.vtbl
 	return v.view.restrictSettings() &&
-		addWebEvent[navigationStarting](v.view, t.addNavigationStarting, v.starting) &&
-		addWebEvent[navigationStarting](v.view, t.addFrameNavigationStarting, v.starting) &&
+		addWebEvent[navigationStarting](v.view, t.addNavigationStarting, func(a *webStartingArgs) {
+			if v.allowNavigation(a) {
+				v.endDropDocument()
+				v.navigationID = webNavigationID(unsafe.Pointer(a), a.vtbl.getNavigationID)
+			}
+		}) &&
+		addWebEvent[navigationStarting](v.view, t.addFrameNavigationStarting, func(a *webStartingArgs) { v.allowNavigation(a) }) &&
 		addWebEvent[newWindowRequested](v.view, t.addNewWindowRequested, v.popup) &&
 		addWebEvent[processFailed](v.view, t.addProcessFailed, func(a *webFailedArgs) {
 			kind, ok := webInt32(unsafe.Pointer(a), a.vtbl.getFailedKind)
@@ -112,6 +117,8 @@ func (v *nativeControl) configure() bool {
 				if status, ok := webInt32(unsafe.Pointer(a), a.vtbl.getErrorStatus); !ok || status != webOperationCanceled {
 					v.failed()
 				}
+			} else {
+				v.beginDropDocument(webNavigationID(unsafe.Pointer(a), a.vtbl.getNavigationID))
 			}
 		})
 }
@@ -125,10 +132,12 @@ func (v *nativeControl) popup(a *webPopupArgs) {
 	go openControlLink(webURI(unsafe.Pointer(a), a.vtbl.getURI), v.document, true)
 }
 
-func (v *nativeControl) starting(a *webStartingArgs) {
+func (v *nativeControl) allowNavigation(a *webStartingArgs) bool {
 	if !isControlDocument(webURI(unsafe.Pointer(a), a.vtbl.getURI), v.document) {
 		syscall.SyscallN(a.vtbl.putCancel, uintptr(unsafe.Pointer(a)), 1)
+		return false
 	}
+	return true
 }
 
 func isControlDocument(uri, document string) bool {
@@ -137,6 +146,7 @@ func isControlDocument(uri, document string) bool {
 }
 
 func (v *nativeControl) release() {
+	v.endDropDocument()
 	// Controller.Close unregisters every WebView2 event handler. Never do it
 	// from the event itself or from a goroutine outside the owning apartment.
 	if v.controller != nil {

@@ -36,13 +36,13 @@ type windowOwner struct {
 	revision uint64
 }
 
-func newControlWindow(dataDir string) (show func(func() (string, error), bool) error, close func()) {
+func (c *control) newControlWindow(dataDir string) (show func(func() (string, error), bool) error, close func()) {
 	owner := &windowOwner{create: func() (controlWindow, error) {
 		private := filepath.Join(dataDir, "private")
 		if !filepath.IsAbs(private) || os.MkdirAll(private, 0700) != nil {
 			return nil, errControlWindow
 		}
-		if view := startWebView(filepath.Join(private, "WebView2")); view != nil {
+		if view := startWebView(filepath.Join(private, "WebView2"), c); view != nil {
 			return view, nil
 		}
 		return startEdgeWindow(private)

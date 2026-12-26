@@ -568,8 +568,6 @@ def check_no_auth_setup(page):
 
 
 def capture_first_location(page, origin, dialog, output, evidence):
-    from PIL import Image, ImageDraw
-
     # Only this fresh, isolated setup dialog. Never export storage paths or a
     # surrounding desktop; first-run.png separately records the resulting home.
     paths = dialog.locator('.hd-choice span > small')
@@ -590,26 +588,34 @@ def capture_first_location(page, origin, dialog, output, evidence):
             r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight && !button.disabled &&
             button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
     }'''), 'Unexpected first-screen text or layout on storage selection.')
+    save_masked_dialog(dialog, '.hd-choice span > small', 2, output / 'first-location.png')
+    evidence['firstLocation'] = {'portableSelected': True, 'pathsMasked': 2,
+                                 'maskPixelsVerified': True, 'continueHit': True}
+
+
+def save_masked_dialog(dialog, selector, count, destination):
+    from PIL import Image, ImageDraw
+
     # Playwright's overlay mask can sit *behind* a modal dialog in WebView2.
     # Keep the original layout, but never write the unredacted frame to disk.
     def geometry():
-        return dialog.evaluate('''panel => {
+        return dialog.evaluate('''(panel, selector) => {
             const box = panel.getBoundingClientRect();
-            const paths = [...panel.querySelectorAll('.hd-choice span > small')].map(node => {
+            const paths = [...panel.querySelectorAll(selector)].map(node => {
                 const r = node.getBoundingClientRect();
                 return [Math.floor(r.left - box.left) - 2, Math.floor(r.top - box.top) - 2,
                         Math.ceil(r.right - box.left) + 2, Math.ceil(r.bottom - box.top) + 2];
             });
             return [box.width, box.height, paths];
-        }''')
+        }''', selector)
 
     width, height, boxes = geometry()
     frame = dialog.screenshot(animations='disabled', scale='css', timeout=5000,
-                              style='dialog[open] .hd-choice span > small { visibility: hidden !important; }')
+                              style='dialog[open] ' + selector + ' { visibility: hidden !important; }')
     image = Image.open(io.BytesIO(frame)).convert('RGB')
     require(geometry() == [width, height, boxes] and abs(image.width - width) <= 2
-            and abs(image.height - height) <= 2 and len(boxes) == 2 and boxes[0][3] < boxes[1][1],
-            'Storage selection moved during capture.')
+            and abs(image.height - height) <= 2 and len(boxes) == count
+            and all(a[3] < b[1] for a, b in zip(boxes, boxes[1:])), 'Dialog moved during capture.')
     draw = ImageDraw.Draw(image)
     for left, top, right, bottom in boxes:
         require(0 <= left < right <= image.width and 0 <= top < bottom <= image.height
@@ -620,9 +626,8 @@ def capture_first_location(page, origin, dialog, output, evidence):
     with Image.open(redacted) as saved:
         require(all(saved.crop(box).getextrema() == ((115, 115),) * 3 for box in boxes),
                 'Storage paths not fully masked.')
-    (output / 'first-location.png').write_bytes(redacted.getvalue())
-    evidence['firstLocation'] = {'portableSelected': True, 'pathsMasked': len(boxes),
-                                 'maskPixelsVerified': True, 'continueHit': True}
+    destination.write_bytes(redacted.getvalue())
+    return boxes
 
 
 def check_storage_move(page, origin, source, destination, marker, evidence):
@@ -1412,8 +1417,21 @@ WATCH_DIRECTORY = r'''() => {
 }'''
 
 
+def drop_directory(page, session, directory):
+    target = page.locator('.hd-dropzone')
+    target.scroll_into_view_if_needed(timeout=5000)
+    point = target.evaluate('''el => {
+        const r = el.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2
+        return el.contains(document.elementFromPoint(x,y)) ? {x,y} : null
+    }''')
+    require(point, 'Directory drop target not reachable.')
+    for action in ('dragEnter', 'dragOver', 'drop'):
+        session.send('Input.dispatchDragEvent', dict(point, type=action, data={
+            'items': [], 'files': [str(directory)], 'dragOperationsMask': 1,
+        }))
+
+
 def check_directory_drop(page, origin, data, resources, output, evidence):
-    from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
     # CDP-generated drag in the ordinary windowed controller, not physical OLE input.
     session = page.context.new_cdp_session(page)
@@ -1421,11 +1439,40 @@ def check_directory_drop(page, origin, data, resources, output, evidence):
     outbox = data / 'outbox'
     # A fresh controller creates the outbox lazily on the first file import.
     require(data.resolve(strict=True) == data and not os.path.lexists(outbox), 'Expected no prior outbox.')
-    writes = []
+    writes, picks = [], []
+    form = page.get_by_role('dialog', name='添加共享内容', exact=True)
+    apply = form.get_by_role('button', name='应用', exact=True)
 
     def observe(request):
+        if request.method == 'POST' and request.url == origin + '/control/api/pick':
+            picks.append(request.post_data_json)
+            return
         if request.method not in ('GET', 'HEAD', 'OPTIONS'):
-            writes.append(True)
+            writes.append(request.url == origin + '/control/api/save' and request.method == 'POST')
+
+    def snapshot():
+        with page.expect_response(origin + '/control/api/state', timeout=15000) as poll:
+            pass
+        state = poll.value.json() if poll.value.ok else {}
+        require(state.get('running') is False and state.get('stopping') is False and not state.get('error'),
+                'Unexpected service change during folder confirmation.')
+        return state['settings']['resources']
+
+    def prefilled(directory, number):
+        form.wait_for(state='visible', timeout=5000)
+        page.wait_for_function('''() => !!document.querySelector('dialog[open] #hd-path')?.value &&
+            document.fonts.status === 'loaded' &&
+            document.querySelector('dialog[open]').getAnimations().every(a => a.playState !== 'running')''', timeout=5000)
+        require(len(picks) == number and set(picks[-1]) == {'type', 'dropId'} and picks[-1]['type'] == 'directory'
+                and re.fullmatch('[0-9a-f]{32}', picks[-1]['dropId']) and len({p['dropId'] for p in picks}) == number,
+                'Expected a fresh, path-free native folder handoff.')
+        require(Path(form.locator('#hd-path').input_value()) == directory
+                and form.get_by_role('radio', name='文件夹', exact=True).is_checked() and apply.is_enabled()
+                and '原文件夹' in form.locator('#hd-folder-hint').inner_text()
+                and form.get_by_role('checkbox', name='允许浏览和下载', exact=True).is_checked()
+                and not form.get_by_role('checkbox', name='允许上传', exact=True).is_checked(),
+                'Dropped folder or initial permissions did not match.')
+        require(not writes and not os.path.lexists(outbox), 'Folder published or copied without confirmation.')
 
     page.on('request', observe)
     try:
@@ -1436,32 +1483,14 @@ def check_directory_drop(page, origin, data, resources, output, evidence):
             if not empty:
                 with (directory / 'sample.txt').open('x', encoding='ascii') as f:
                     f.write('Disposable folder drop check.')
-            target = page.locator('.hd-dropzone')
-            target.scroll_into_view_if_needed(timeout=5000)
-            point = target.evaluate('''el => {
-                const r = el.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2
-                return el.contains(document.elementFromPoint(x,y)) ? {x,y} : null
-            }''')
-            require(point, 'Directory drop target not reachable.')
-            sample = {'empty': empty, 'entry': 'dispatch', 'manualFallback': False}
+            sample = {'empty': empty, 'entry': 'dispatch', 'prefilled': False}
             result['samples'].append(sample)
             probe = page.evaluate_handle(WATCH_DIRECTORY)
             try:
-                for action in ('dragEnter', 'dragOver', 'drop'):
-                    session.send('Input.dispatchDragEvent', dict(point, type=action, data={
-                        'items': [], 'files': [str(directory)], 'dragOperationsMask': 1,
-                    }))
-                try:
-                    page.wait_for_function("p => p.input !== 'no-drop'", arg=probe, timeout=3000)
-                except PlaywrightTimeout:
-                    # Record a missing event separately from an unsupported object.
-                    pass
+                drop_directory(page, session, directory)
+                page.wait_for_function("p => p.input !== 'no-drop'", arg=probe, timeout=3000)
                 sample['entry'] = probe.evaluate('p => p.input')
-                if sample['entry'] != 'directory':
-                    # A File-only CDP injection cannot establish support for an
-                    # Explorer directory. Never accept a file-import dialog here.
-                    print('::warning::CDP did not provide a trusted directory entry; path transport not exercised.')
-                    break
+                require(sample['entry'] == 'directory', 'No trusted directory event for this WebView2 runtime.')
                 page.wait_for_function('p => p.done', arg=probe, timeout=10000)
                 value = probe.json_value()
             finally:
@@ -1477,26 +1506,61 @@ def check_directory_drop(page, origin, data, resources, output, evidence):
                 else:
                     require('path' not in reply, 'Unexpected path on failed directory probe.')
                 sample[key] = 'path-matched' if stage == 'ok' else stage
-            form = page.get_by_role('dialog', name='添加共享内容', exact=True)
-            form.wait_for(state='visible', timeout=5000)
-            require(form.locator('#hd-folder-hint').is_visible() and not form.locator('#hd-path').input_value()
-                    and form.get_by_role('button', name='应用', exact=True).is_disabled(), 'Unsafe folder fallback.')
-            sample['manualFallback'] = True
+            prefilled(directory, len(result['samples']))
+            sample['prefilled'] = True
             form.get_by_role('button', name='取消', exact=True).click(timeout=5000)
             form.wait_for(state='hidden', timeout=5000)
-        with page.expect_response(origin + '/control/api/state', timeout=15000) as poll:
-            pass
-        require(poll.value.ok and poll.value.json()['settings']['resources'] == resources,
-                'Shared items changed during the directory probe.')
+        require(snapshot() == resources, 'Shared items changed during the directory probe.')
         require(not page.get_by_role('dialog', name='导入文件', exact=True).count(),
                 'Directory drop unexpectedly offered a file import.')
         require(not writes and not os.path.lexists(outbox), 'Unexpected write request or outbox creation during directory probe.')
-        result['resourcesUnchanged'] = result['outboxEmpty'] = result['noPageWriteRequests'] = True
+        result['cancelledBothWithoutMutation'] = True
         for key in ('file', 'handle'):
             if len(result['samples']) == 2 and all(s.get(key) == 'path-matched' for s in result['samples']):
                 result['matchedBoth'].append(key)
-        if not result['matchedBoth']:
-            print('::warning::Directory path transport not verified on both samples; retain the manual picker.')
+        require('file' in result['matchedBoth'], 'Expected native File paths for both folder samples.')
+
+        # No test message or observer for this drop. Only the production editor
+        # and authenticated handoff may determine which original is saved.
+        result['stage'] = 'unassisted drop'
+        folder = data.parent / '行程 资料'
+        original = (folder / 'sample.txt').stat()
+        drop_directory(page, session, folder)
+        prefilled(folder, 3)
+        form.get_by_role('checkbox', name='允许上传', exact=True).check(timeout=5000)
+        require(not form.locator('[role=alert]').count() and page.url == origin + '/control'
+                and not re.search(r'[\\/]|key=|bearer ', form.inner_text(), re.I), 'Unexpected text in folder dialog.')
+        result['pathMask'] = save_masked_dialog(form, '#hd-path', 1, output / 'folder-drop.png')
+        require(not writes and snapshot() == resources, 'Folder change reached the service before confirmation.')
+        result['stage'] = 'confirm original'
+        with page.expect_response(origin + '/control/api/save', timeout=10000) as saved:
+            apply.click(timeout=5000)
+        reply = saved.value
+        receipt = reply.json()
+        require(reply.ok and receipt.get('ok') is True and len(receipt.get('added', [])) == 1
+                and reply.request.post_data_json.get('dropId') == picks[-1]['dropId'], 'Missing folder receipt.')
+        form.wait_for(state='hidden', timeout=5000)
+        entry = receipt['added'][0]
+        require(entry.get('id') and Path(entry['inputPath']) == folder and Path(entry['path']) == folder,
+                'Receipt did not identify the original folder.')
+        added = snapshot()
+        matches = [r for r in added if r['id'] == entry['id']]
+        require(writes == [True] and len(matches) == 1 and [r for r in added if r not in matches] == resources,
+                'Expected exactly one added directory.')
+        item = matches[0]
+        require(item['type'] == 'directory' and Path(item['path']) == folder and item['name'] == folder.name
+                and item['allowDownload'] is True and item['allowUpload'] is True and not item.get('disabled')
+                and not os.path.lexists(outbox), 'Shared directory, permissions or outbox mismatch.')
+        result.update(verifiedOriginal=True, verifiedPermissions=True, stage='undo')
+        with page.expect_response(origin + '/control/api/save', timeout=10000) as undone:
+            page.get_by_role('button', name='撤销添加', exact=True).click(timeout=5000)
+        require(undone.value.ok and undone.value.json().get('ok') is True
+                and 'dropId' not in undone.value.request.post_data_json and snapshot() == resources
+                and writes == [True, True] and len(picks) == 3 and not os.path.lexists(outbox),
+                'Undo failed to restore the previous resource list.')
+        require(os.path.samestat(original, (folder / 'sample.txt').stat()) and
+                (folder / 'sample.txt').read_bytes() == b'Disposable folder drop check.', 'Original file changed.')
+        result.update(stage='complete', picks=len(picks), restored=True, originalIntact=True, outboxAbsent=True)
     finally:
         page.remove_listener('request', observe)
         session.detach()
@@ -1676,7 +1740,8 @@ def check_send_file(exe, proc, pair, page, origin, data, resources, output, evid
 
 
 def measure_loopback(exe, data, output, playwright, evidence):
-    # New, empty smoke profile only. No captures here, and no direct API calls or credentials.
+    # New, empty smoke profile only. Only a masked folder dialog may be saved;
+    # no direct API calls or credentials.
     data.mkdir()
     proc = subprocess.Popen([exe, '-data', data], env=dict(os.environ, FTD_SMOKE_DIRECTORY='1'), stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

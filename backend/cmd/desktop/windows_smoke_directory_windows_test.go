@@ -12,17 +12,17 @@ func TestWindowsSmokeDirectoryProbeBoundary(t *testing.T) {
 	const control = "http://127.0.0.1:31234/control"
 	const refreshed = control + "?reopen=7"
 	for _, source := range []string{control, control + "#key=x", refreshed, refreshed + "#anything"} {
-		if !smokeProbeSource(source, refreshed) {
+		if !isFolderSource(source, refreshed) {
 			t.Error("selected control document rejected")
 		}
 	}
 	for _, source := range []string{"", "about:blank", "http://127.0.0.1:31235/control", "http://localhost:31234/control",
 		control + "/api/state", control + "/", control + "?reopen=8", refreshed + "&other=1", control + "?anything"} {
-		if smokeProbeSource(source, refreshed) {
+		if isFolderSource(source, refreshed) {
 			t.Error("unselected source accepted")
 		}
 	}
-	if smokeProbeSource(refreshed, control) || smokeProbeSource(control, "") {
+	if isFolderSource(refreshed, control) || isFolderSource(control, "") {
 		t.Error("unselected document accepted")
 	}
 	for _, probe := range []string{"directory-file", "directory-handle"} {
@@ -43,14 +43,10 @@ func TestWindowsSmokeDirectoryProbeBoundary(t *testing.T) {
 }
 
 func TestWindowsSmokeDirectoryProbeABI(t *testing.T) {
-	registerSmokeMessage()
+	registerWebMessage()
 	var view smokeViewVtbl
-	var args smokeMessage2Vtbl
 	for _, slot := range []struct{ offset, index uintptr }{
-		{unsafe.Offsetof(view.getSource), 4}, {unsafe.Offsetof(view.postJSON), 32}, {unsafe.Offsetof(view.addMessageReceived), 34},
-		{unsafe.Offsetof(args.getSource), 3}, {unsafe.Offsetof(args.getJSON), 4}, {unsafe.Offsetof(args.getAdditionalObjects), 6},
-		{unsafe.Offsetof(smokeObjectsVtbl{}.getCount), 3}, {unsafe.Offsetof(smokeObjectsVtbl{}.getValueAtIndex), 4},
-		{unsafe.Offsetof(smokeFileVtbl{}.getPath), 3}, {unsafe.Offsetof(smokeHandleVtbl{}.getKind), 3}, {unsafe.Offsetof(smokeHandleVtbl{}.getPath), 4},
+		{unsafe.Offsetof(view.postJSON), 32}, {unsafe.Offsetof(smokeHandleVtbl{}.getKind), 3}, {unsafe.Offsetof(smokeHandleVtbl{}.getPath), 4},
 	} {
 		if slot.offset != slot.index*unsafe.Sizeof(uintptr(0)) {
 			t.Fatalf("wrong WebView2 slot %d at byte %d", slot.index, slot.offset)

@@ -9,6 +9,6 @@ import "os"
 func init() {
 	controlWebViewArgs = "--remote-debugging-port=0 --remote-debugging-address=127.0.0.1"
 	if os.Getenv("FTD_SMOKE_DIRECTORY") == "1" {
-		configureSmokeWebView = installDirectoryProbe
+		diagnosticMessage = (*nativeControl).directoryProbe
 	}
 }

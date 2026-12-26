@@ -105,7 +105,7 @@ func run() error {
 			defer os.RemoveAll(cacheRoot)
 		}
 		var release func()
-		show, release = newControlWindow(cacheRoot)
+		show, release = desk.newControlWindow(cacheRoot)
 		defer release()
 	}
 	httpd := &http.Server{Handler: desk, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}

@@ -49,13 +49,16 @@ type nativeControl struct {
 	controller           *webController
 	view                 *webView
 	document             string // never retain the fragment
+	desk                 *control
+	navigationID         uint64
+	dropPage             *dropDocument
 	dpi                  int32
 	loading, loadingFont uintptr
 	launchForeground     windows.HWND
 }
 
-func startWebView(dir string) *nativeControl {
-	v := &nativeControl{ready: make(chan struct{}), done: make(chan struct{}), requests: make(chan windowRequest, 1)}
+func startWebView(dir string, desk *control) *nativeControl {
+	v := &nativeControl{desk: desk, ready: make(chan struct{}), done: make(chan struct{}), requests: make(chan windowRequest, 1)}
 	go v.run(dir)
 	select {
 	case <-v.ready:
@@ -181,6 +184,7 @@ func (v *nativeControl) run(dir string) {
 }
 
 func (v *nativeControl) exit() {
+	v.endDropDocument()
 	takeLoadingWake(v.hwnd, true)
 	if !v.exiting && !v.destroyed {
 		// A COM callback can execute inside GetMessage rather than DispatchMessage.
@@ -242,6 +246,7 @@ func (v *nativeControl) show(target string) error {
 		return errControlWindow
 	}
 	if target != "" {
+		v.endDropDocument()
 		document, _, _ := strings.Cut(target, "#")
 		v.document = strings.Clone(document)
 		if err := v.view.navigate(target); err != nil {

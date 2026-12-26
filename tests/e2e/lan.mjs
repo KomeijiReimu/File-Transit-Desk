@@ -169,7 +169,7 @@ async function desk(page) {
     assert(await receive('watching') === 'ok')
     stage = 'import'
     const [chooser] = await Promise.all([
-      page.waitForEvent('filechooser'), button(page, '拖入文件，或点此导入副本').click(),
+      page.waitForEvent('filechooser'), button(page, '拖入文件或文件夹，点此导入文件副本').click(),
     ])
     await chooser.setFiles(outgoing)
     const form = dialog(page, '导入文件')

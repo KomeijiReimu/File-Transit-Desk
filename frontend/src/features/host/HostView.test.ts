@@ -5,6 +5,7 @@ import { formatDate } from '@/utils'
 import HostView from '@/views/HostView.vue'
 import type { HostState, HostTransfer, Resource, SaveRequest, Settings, StorageInfo, SystemInfo } from './control'
 import ResourceEditor from './ResourceEditor.vue'
+import * as folderBridge from './folderDrop'
 import { isAbsolutePath, readOnlyFile, shareKind, validPassword } from './sharing'
 
 vi.mock('qrcode', () => ({ toDataURL: vi.fn(async () => 'data:image/png;base64,qr') }))
@@ -68,7 +69,7 @@ function fixture(endpoint: string, request: RequestInit) {
       break
     case 'save': {
       if (saveError) return Response.json({ error: saveError }, { status: 409 })
-      const { password, guestPassword, accessPassword, disableGuest, resources, ...settings } = JSON.parse(request.body as string) as SaveRequest
+      const { password, guestPassword, accessPassword, disableGuest, dropId, resources, ...settings } = JSON.parse(request.body as string) as SaveRequest
       if (password) state.adminConfigured = true
       if (guestPassword || disableGuest) state.guestEnabled = !disableGuest
       // Match Go SetResources + Resources: allocate IDs first, read directories before files.
@@ -2032,6 +2033,110 @@ describe('本机控制中心', () => {
     await click('应用')
     expect(payload('save').resources[2]).toMatchObject({ path: '/home/照片', type: 'directory', allowUpload: true })
     expect(calls.some(call => call.endpoint.startsWith('import?'))).toBe(false)
+  })
+
+  describe('本机窗口拖入文件夹', () => {
+    const id = '105ccc549522450b8c954e954050e932'
+    const name = '行程 资料'
+    const path = `C:\\共享\\${name}`
+    const directory = { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true, fullPath: '/virtual' }) }
+    const drop = () => wrapper.get('main').trigger('drop', { dataTransfer: { files: [], items: [directory] } })
+
+    afterEach(() => vi.restoreAllMocks())
+
+    it('只把可信事件提供的 File 交给当前主控，不传虚拟路径，旧运行时退回手选', () => {
+      history.replaceState({}, '', '/control')
+      const post = vi.fn()
+      vi.stubGlobal('chrome', { webview: { postMessageWithAdditionalObjects: post } })
+      vi.stubGlobal('crypto', { randomUUID: () => '105ccc54-9522-450b-8c95-4e954050e932' })
+      const file = new File([], name)
+      const item = { getAsFile: () => file }
+      expect(folderBridge.handOffFolder(false, item)).toBeUndefined()
+      expect(folderBridge.handOffFolder(true, { getAsFile: () => null })).toBeUndefined()
+      expect(post).not.toHaveBeenCalled()
+      expect(folderBridge.handOffFolder(true, item)).toEqual({ id, name })
+      expect(post).toHaveBeenCalledWith(`ftd:folder-drop:${id}`, [file])
+      post.mockImplementationOnce(() => { throw new Error('unsupported') })
+      expect(folderBridge.handOffFolder(true, item)).toBeUndefined()
+      history.replaceState({}, '', '/control-other')
+      expect(folderBridge.handOffFolder(true, item)).toBeUndefined()
+      expect(post).toHaveBeenCalledTimes(2)
+    })
+
+    it('自动填入原目录，确认权限后才保存，拒绝后重试仍核对原目录身份', async () => {
+      const finishSystem = holdRequest('system')
+      await openDesk()
+      expect(requests('system')).toHaveLength(1)
+      vi.spyOn(folderBridge, 'handOffFolder').mockReturnValueOnce({ id, name })
+      delayed.pick = Promise.resolve(Response.json({ path }))
+      await drop()
+      await flushPromises()
+      expect(payload('pick')).toEqual({ type: 'directory', dropId: id })
+      expect(field('文件夹路径').element.value).toBe(path)
+      expect(dialog('添加共享内容').text()).toContain('直接共享原文件夹')
+      expect(requests('save')).toHaveLength(0)
+      finishSystem(Response.json(system))
+      await flushPromises()
+      expect(field('文件夹路径').element.value).toBe(path)
+      await field('允许上传').setValue(true)
+      saveError = '请重新选择文件夹。'
+      await click('应用')
+      expect(payload('save').dropId).toBe(id)
+      expect(dialog('添加共享内容').text()).toContain(saveError)
+      saveError = ''
+      await click('应用')
+      expect(payload('save', 1)).toEqual(payload('save'))
+      expect(payload('save').resources[2]).toEqual({ id: '', type: 'directory', name, path, allowDownload: true, allowUpload: true })
+      expect(calls.some(call => call.endpoint.startsWith('import?'))).toBe(false)
+      expect(state.settings).not.toHaveProperty('dropId')
+    })
+
+    it.each(['浏览', '手动输入', '切换类型', '关闭', '超时'])('%s 后不让迟到的原目录覆盖当前选择', async action => {
+      await openDesk()
+      vi.spyOn(folderBridge, 'handOffFolder').mockReturnValueOnce({ id, name })
+      const reply = holdRequest('pick')
+      await drop()
+      expect(dialog('添加共享内容').text()).toContain('正在读取文件夹路径')
+      const chosen = 'D:\\另一个文件夹'
+      if (action === '浏览') {
+        delayed.pick = Promise.resolve(Response.json({ path: chosen }))
+        await click('浏览')
+      } else if (action === '手动输入') {
+        await field('文件夹路径').setValue(chosen)
+        await field('文件夹路径').setValue('')
+      } else if (action === '切换类型') {
+        await press(radio('文件'))
+        await press(radio('文件夹'))
+      } else if (action === '关闭') {
+        await click('取消')
+        await drop()
+      } else {
+        await vi.advanceTimersByTimeAsync(2501)
+      }
+      expect(requests('pick')[0].request.signal?.aborted).toBe(true)
+      reply(Response.json({ path }))
+      await flushPromises()
+      expect(field('文件夹路径').element.value).toBe(action === '浏览' ? chosen : '')
+      if (action !== '浏览') await field('文件夹路径').setValue(chosen)
+      await click('应用')
+      expect(payload('save').resources[2].path).toBe(chosen)
+      expect(payload('save')).not.toHaveProperty('dropId')
+    })
+
+    it('目录名称不符、路径无效或交接不可用时仍可手选，不自动保存', async () => {
+      await openDesk()
+      vi.spyOn(folderBridge, 'handOffFolder').mockReturnValue({ id, name })
+      for (const next of ['C:\\另一个文件夹', '/virtual', '', `C:\\公\n用\\${name}`]) {
+        delayed.pick = Promise.resolve(Response.json({ path: next }))
+        await drop()
+        await flushPromises()
+        expect(field('文件夹路径').element.value).toBe('')
+        expect(dialog('添加共享内容').text()).toContain('选择原文件夹')
+        expect(button('应用').element.disabled).toBe(true)
+        await click('取消')
+      }
+      expect(requests('save')).toHaveLength(0)
+    })
   })
 
   it('混合拖入文件与文件夹或拖入多个目录时，不导入部分文件', async () => {

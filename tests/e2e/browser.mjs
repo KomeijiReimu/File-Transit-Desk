@@ -1102,7 +1102,7 @@ async function importedDownload(browser, desk, { dropRoot } = {}) {
     await dropFiles(page, [source])
   } else {
     const [chooser] = await Promise.all([
-      page.waitForEvent('filechooser'), button(page, '拖入文件，或点此导入副本').click(),
+      page.waitForEvent('filechooser'), button(page, '拖入文件或文件夹，点此导入文件副本').click(),
     ])
     await chooser.setFiles(item)
   }
@@ -1242,7 +1242,7 @@ async function privateCopy(browser, desk, root, restart) {
     }
   }
 
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, '拖入文件，或点此导入副本').click()])
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, '拖入文件或文件夹，点此导入文件副本').click()])
   await chooser.setFiles(item)
   const form = dialog(page, '导入文件')
   const picker = panel => panel.getByRole('group', { name: '访问范围', exact: true })

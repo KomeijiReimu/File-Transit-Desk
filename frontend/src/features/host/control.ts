@@ -34,6 +34,7 @@ export interface Settings {
 }
 
 export interface SaveRequest extends Settings {
+  dropId?: string
   accessPassword?: string
   password?: string
   guestPassword?: string
@@ -265,6 +266,7 @@ export const control = {
   update: (signal: AbortSignal) => request<Release>('update', undefined, signal),
   importFile: (file: File, signal?: AbortSignal) => request<{ path: string }>(`import?name=${encodeURIComponent(file.name)}`, file, signal),
   pick: (type: Resource['type'], signal?: AbortSignal) => request<{ path: string }>('pick', { type }, signal),
+  droppedFolder: (dropId: string, signal: AbortSignal) => request<{ path: string }>('pick', { type: 'directory', dropId }, signal),
   async link(expected: Resource, kind: 'upload' | 'download', managementId: string, options?: LinkOptions, signal?: AbortSignal) {
     if (expected.disabled) throw new ControlError('已暂停共享，请先恢复共享。')
     if (expected.accountAccess?.mode === 'selected') throw new ControlError('访问范围限于指定账号和管理员，不能创建公开链接。')

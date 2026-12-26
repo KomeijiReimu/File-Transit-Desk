@@ -7,13 +7,14 @@ import {
   type SaveResult, type Settings, type StorageInfo, type SystemInfo,
 } from './control'
 import { isAbsolutePath, readOnlyFile, shareKind, validPassword } from './sharing'
+import { handOffFolder, type FolderDrop } from './folderDrop'
 
 export type Panel = 'settings' | 'add' | 'add-folder' | 'edit' | 'toggle' | 'remove' | 'quit' | 'stop' | 'transfers' | 'update' | 'import'
   | 'storage' | 'inbox' | 'accounts' | 'activity' | 'messages' | 'links' | 'link' | 'audience' | 'original'
 type Action = 'profile' | 'save' | 'start' | 'stop' | 'stop-now' | 'quit' | 'link' | 'integration' | 'import' | 'storage'
 
 type ShareIntent = { resource: Resource; host: string; port: number; managementId: string; access: Access }
-type DropItem = { webkitGetAsEntry?: () => { isDirectory: boolean } | null }
+type DropItem = { webkitGetAsEntry?: () => { isDirectory: boolean } | null; getAsFile?: () => File | null }
 type Saved = { state: HostState; added: SaveResult['added'] }
 
 const drainDelays = [60, 120, 250, 500]
@@ -83,6 +84,7 @@ export function useHost(launchKey: string | null) {
   const panel = ref<Panel>()
   const editTarget = shallowRef<{ mode: Mode; resource: Resource }>()
   const pendingOriginal = shallowRef<Resource>()
+  const folderDrop = shallowRef<FolderDrop>()
   const importFiles = shallowRef<File[]>([])
   const importedPaths = ref<string[]>([])
   const importFile = computed(() => importFiles.value[0])
@@ -395,6 +397,7 @@ export function useHost(launchKey: string | null) {
     panel.value = undefined
     editTarget.value = undefined
     pendingOriginal.value = undefined
+    folderDrop.value = undefined
     resourceBase.value = undefined
     audienceGeneration = undefined
     settingsOrigin = undefined
@@ -517,13 +520,14 @@ export function useHost(launchKey: string | null) {
     return true
   }
 
-  async function saveResource(resource?: Resource) {
+  async function saveResource(resource?: Resource, dropId?: string) {
     if (!canSaveResource()) return
+    if (dropId && (panel.value !== 'add-folder' || dropId !== folderDrop.value?.id || resource?.type !== 'directory' || resource.id)) return
     const change = resourceChange(resource)
     if (!change) return
     const before = state.value!.settings
     return run('save', async () => {
-      const saved = await persist(change.profile, change.target)
+      const saved = await persist(dropId ? { ...change.profile, dropId } : change.profile, change.target)
       if (saved && resource && !resource.id) return rememberAddition(before, change.profile, saved, `已添加「${resource.name}」。`)
     })
   }
@@ -606,7 +610,7 @@ export function useHost(launchKey: string | null) {
     return addPendingFile(readOnlyFile(path))
   }
 
-  function offerImport(files: FileList | File[] | null, items: DropItem[] = []) {
+  function offerImport(files: FileList | File[] | null, items: DropItem[] = [], trustedDrop = false) {
     if (panel.value || !canSaveResource()) return
     const selection = Array.from(files ?? [])
     // A directory may have no File or a single placeholder. Only its kind is
@@ -617,6 +621,9 @@ export function useHost(launchKey: string | null) {
     notice.value = ''
     if (entries.length === 1 && entries[0]?.isDirectory && selection.length <= 1) {
       open('add-folder')
+      // A drop can precede /system. Only the embedded WebView2 exposes this
+      // bridge, and its File must be read synchronously during the event.
+      folderDrop.value = handOffFolder(trustedDrop, items[0])
       return
     }
     if (entries.some(entry => entry?.isDirectory) || selection.some(file => file.webkitRelativePath)) {
@@ -844,7 +851,7 @@ export function useHost(launchKey: string | null) {
   return {
     state, storage, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError: connectionAlert, expired, exited,
     selected, item, pendingResource, pendingOriginal, sharePath, panel, editing, waitingForExit, stopStatus, interruptDisabled,
-    acceptPending, ignorePending, offerImport, importCopy, importFiles, importFile, importedPath, notice, undoable, undoAddition,
+    acceptPending, ignorePending, offerImport, folderDrop, importCopy, importFiles, importFile, importedPath, notice, undoable, undoAddition,
     refresh, open, discard, fail, switchAccess, selectResource, editResource, saveResource, saveAudience, staleSnapshot, setHost, setStorage,
     save, start, generateLink, stop, quit, toggleIntegration,
   }

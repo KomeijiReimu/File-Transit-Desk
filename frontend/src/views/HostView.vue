@@ -24,7 +24,7 @@ import '@/features/host/host.css'
 const {
   state, storage, settings, system, pending, locked, busy, hasDrafts, error, connectionError, expired, exited,
   selected, item, pendingResource, pendingOriginal, sharePath, panel, editing, waitingForExit, stopStatus, interruptDisabled, acceptPending, ignorePending, offerImport,
-  importCopy, importFiles, importedPath, notice, undoable, undoAddition, refresh, open, fail, switchAccess, selectResource,
+  folderDrop, importCopy, importFiles, importedPath, notice, undoable, undoAddition, refresh, open, fail, switchAccess, selectResource,
   saveResource, saveAudience, staleSnapshot, setStorage, save, start, generateLink, stop, quit, toggleIntegration,
 } = useHost(takeLaunchKey())
 const router = inject(routerKey, null)
@@ -134,7 +134,10 @@ function drop(event: DragEvent) {
   if (!data || !state.value) return
   const items = Array.from(data.items ?? []).filter(item => item.kind !== 'string')
   if (!items.length && !data.files?.length && !data.types?.includes('Files')) return
-  offerImport(data.files, items)
+  offerImport(data.files, items, event.isTrusted)
+}
+function applyResource(resource: Resource, dropId?: string) {
+  return locateResources(saveResource(resource, dropId))
 }
 function selectFiles() {
   if (!files.value) return
@@ -261,7 +264,7 @@ async function closeTransfers() {
             <div v-else class="hd-empty"><AppIcon name="folder" :size="31" />{{ query ? '没有找到匹配的共享内容' : '还没有添加共享内容' }}</div>
             <input ref="files" data-testid="host-import" type="file" hidden multiple @change="selectFiles" />
             <button class="hd-dropzone" type="button" :disabled="busy || locked" @click="files?.click()">
-              <span><HostIcon name="upload" :size="21" /></span>{{ dragging ? '松开以导入文件' : '拖入文件，或点此导入副本' }}
+              <span><HostIcon name="upload" :size="21" /></span>{{ dragging ? '松开后确认共享内容' : '拖入文件或文件夹，点此导入文件副本' }}
             </button>
           </section>
         </div>
@@ -278,8 +281,8 @@ async function closeTransfers() {
           </div>
         </footer>
         <ResourceEditor v-if="(panel === 'edit' && !toggling) || panel === 'add' || panel === 'add-folder'" :state="state" :resource="settings.resources[editing]"
-          :dropped-folder="panel === 'add-folder'"
-          :inbox="state.inbox" :blocked="blocked" :pending="!!pending" :problem="error" @close="open()" @apply="locateResources(saveResource($event))" />
+          :dropped-folder="panel === 'add-folder'" :folder-drop="folderDrop"
+          :inbox="state.inbox" :blocked="blocked" :pending="!!pending" :problem="error" @close="open()" @apply="applyResource" />
         <ServiceSettings v-else-if="panel === 'settings'" :settings="settings" :state="state" :system="system" :storage="storage" :pending="pending" :blocked="blocked"
           :initial-access="accessSettings" :error="error" @commit="save(false, $event)" @access="switchAccess" @storage="open('storage')" @close="open()" @toggle="toggleIntegration" />
         <HostTransfers v-else-if="panel === 'transfers'" :waiting-for-exit="waitingForExit" :stopping="locked" :stop-status="stopStatus" :pending="interruptDisabled" :error="connectionError || error"

@@ -33,7 +33,7 @@ func init() { runtime.LockOSThread() }
 
 var nativeControlAvailable = sync.OnceValue(func() bool { return C.ftdLoadAppKit() != 0 })
 
-func newControlWindow(root string) (func(func() (string, error), bool) error, func()) {
+func (*control) newControlWindow(root string) (func(func() (string, error), bool) error, func()) {
 	if !nativeControlAvailable() {
 		return newBrowserControlWindow(root)
 	}

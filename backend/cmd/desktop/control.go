@@ -38,6 +38,8 @@ type control struct {
 	mu                         sync.Mutex
 	keyHash, sessionHash       string
 	keyExpires, sessionExpires time.Time
+	dropPage                   *dropDocument // protected by mu; only a live native document can publish one
+	dropChecking               bool
 	picking                    chan struct{}
 }
 
@@ -57,6 +59,10 @@ func (c *control) launchURL() (string, error) {
 		return "", err
 	}
 	c.mu.Lock()
+	if c.dropPage != nil {
+		clear(c.dropPage.entries)
+	}
+	c.dropPage = nil
 	c.keyHash, c.keyExpires = digest, time.Now().Add(2*time.Minute)
 	c.mu.Unlock()
 	return "http://" + c.address + "/control#key=" + key, nil
@@ -78,9 +84,13 @@ func (c *control) exchange(key string) (string, bool) {
 }
 
 func (c *control) authorized(header string) bool {
-	value, ok := strings.CutPrefix(header, "Bearer ")
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.authorizedLocked(header)
+}
+
+func (c *control) authorizedLocked(header string) bool {
+	value, ok := strings.CutPrefix(header, "Bearer ")
 	return ok && time.Now().Before(c.sessionExpires) && security.ValidateToken(value, c.sessionHash) == nil
 }
 
@@ -236,7 +246,10 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 	var err error
 	switch path {
 	case "save":
-		var settings host.Settings
+		var settings struct {
+			host.Settings
+			DropID dropID `json:"dropId"`
+		}
 		if !parseBody(w, r, &settings) {
 			return
 		}
@@ -245,7 +258,11 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 			return
 		}
 		var added []host.ResourceAddition
-		added, err = c.engine.ApplyWithAdditions(settings)
+		if settings.DropID != "" {
+			added, err = c.saveDrop(r, settings.DropID, settings.Settings)
+		} else {
+			added, err = c.engine.ApplyWithAdditions(settings.Settings)
+		}
 		if err == nil && len(added) != 0 {
 			respond(w, 200, map[string]any{"ok": true, "added": added})
 			return
@@ -291,9 +308,18 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 		}
 	case "pick":
 		var input struct {
-			Type string `json:"type"`
+			Type   string `json:"type"`
+			DropID dropID `json:"dropId"`
 		}
 		if !parseBody(w, r, &input) {
+			return
+		}
+		if input.DropID != "" {
+			var path string
+			if input.Type == "directory" && c.engine != nil {
+				path = c.pickDrop(r, input.DropID)
+			}
+			respond(w, 200, map[string]string{"path": path})
 			return
 		}
 		if input.Type != "file" && input.Type != "directory" {

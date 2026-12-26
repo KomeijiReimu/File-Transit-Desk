@@ -70,6 +70,12 @@ func (c *control) detach() {
 }
 
 func (c *control) releaseProfile() {
+	c.mu.Lock()
+	if c.dropPage != nil {
+		clear(c.dropPage.entries)
+		c.dropPage.entries = make(map[dropID]*folderDrop)
+	}
+	c.mu.Unlock()
 	if c.engine != nil {
 		_ = c.engine.Close()
 		_ = c.lock.Close()

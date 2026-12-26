@@ -2,6 +2,6 @@
 
 package main
 
-func newControlWindow(root string) (func(func() (string, error), bool) error, func()) {
+func (*control) newControlWindow(root string) (func(func() (string, error), bool) error, func()) {
 	return newBrowserControlWindow(root)
 }

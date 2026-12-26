@@ -1,23 +1,25 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import AccountAccessPicker from '@/components/AccountAccessPicker.vue'
 import { accessChange, copyAccountAccess } from '@/features/settings/resource'
 import { isResourcePathText } from '@/utils/resourcePath'
 import HostDialog from './HostDialog.vue'
-import { control, messageFor, type HostState, type Resource } from './control'
+import { control, messageFor, SessionError, type HostState, type Resource } from './control'
+import type { FolderDrop } from './folderDrop'
 import { isAbsolutePath, pathName, resourceNotice } from './sharing'
 
 const props = defineProps<{
   state: HostState
   resource?: Resource
   droppedFolder?: boolean
+  folderDrop?: FolderDrop
   inbox: string
   blocked: string
   pending: boolean
   problem: string
 }>()
-const emit = defineEmits<{ close: []; apply: [value: Resource] }>()
+const emit = defineEmits<{ close: []; apply: [value: Resource, dropId?: string] }>()
 const type = ref<Resource['type']>(props.resource?.type ?? (props.droppedFolder ? 'directory' : 'file'))
 const path = ref(props.resource?.path ?? '')
 const name = ref(props.resource?.name ?? '')
@@ -33,8 +35,20 @@ const selectionError = ref('')
 const picking = ref(false)
 const file = computed(() => type.value === 'file')
 const needsFolder = computed(() => props.droppedFolder && !file.value && !path.value)
+const dropId = ref<string>()
+const resolving = ref(false)
+const folderHint = computed(() => {
+  if (resolving.value) return '正在读取文件夹路径…'
+  if (needsFolder.value) return '请点「浏览」选择原文件夹，或输入完整路径。'
+  if (dropId.value) return '直接共享原文件夹，不另存副本。'
+  return ''
+})
 const lifetime = new AbortController()
-onBeforeUnmount(() => lifetime.abort())
+const lookup = new AbortController()
+onBeforeUnmount(() => {
+  lifetime.abort()
+  lookup.abort()
+})
 const invalidPath = '路径首尾不能有空白，也不能包含换行或无效字符。请重新选择或输入。'
 const pathError = computed(() => selectionError.value || (path.value && !isResourcePathText(path.value) ? invalidPath : ''))
 const fallbackName = computed(() => pathError.value ? '' : pathName(path.value))
@@ -49,10 +63,47 @@ const impact = computed(() => {
   return resourceNotice(props.state, !!changed && !changedAccess.value)
 })
 
+function stopLookup() {
+  lookup.abort()
+  resolving.value = false
+}
+
+function manualPath() {
+  stopLookup()
+  dropId.value = undefined
+  selectionError.value = ''
+}
+
 function clearPath(problem = '') {
+  manualPath()
   path.value = ''
   selectionError.value = problem
   error.value = ''
+}
+
+// The native lookup is optional, not a modal picker. Never replace a path the
+// user started entering, even if they cleared it again before the reply.
+async function resolveFolder(drop: FolderDrop) {
+  resolving.value = true
+  const timer = window.setTimeout(stopLookup, 2500)
+  try {
+    const reply = await control.droppedFolder(drop.id, lookup.signal)
+    if (lookup.signal.aborted || props.folderDrop !== drop || props.blocked || props.pending || file.value || path.value) return
+    if (managementId !== props.state.managementId || typeof reply.path !== 'string' || !isAbsolutePath(reply.path)
+      || !/^[A-Za-z]:\\/.test(reply.path) || pathName(reply.path) !== drop.name) return
+    path.value = reply.path
+    dropId.value = drop.id
+  } catch (reason) {
+    if (!lookup.signal.aborted && reason instanceof SessionError) selectionError.value = messageFor(reason)
+  } finally {
+    window.clearTimeout(timer)
+    resolving.value = false
+  }
+}
+
+if (props.folderDrop && props.droppedFolder && !props.resource) {
+  void resolveFolder(props.folderDrop)
+  watch([() => props.blocked, () => props.state.managementId, () => props.state.settings.revision], stopLookup)
 }
 
 function selectPath(value: string) {
@@ -124,7 +175,7 @@ function apply() {
     name: name.value.trim() || fallbackName.value || fullPath, allowDownload: allowDownload.value, allowUpload: allowUpload.value,
     ...(props.resource?.disabled ? { disabled: true } : {}),
     ...(accountMode && (props.resource?.accountAccess || changedAccess.value) ? { accountAccess: copyAccountAccess(accountAccess.value) } : {}),
-  })
+  }, dropId.value)
 }
 </script>
 
@@ -137,14 +188,14 @@ function apply() {
           <label><input type="radio" name="kind" :checked="!file" @change="changeType('directory')" /><AppIcon name="folder" />文件夹</label>
         </div>
         <div class="hd-field">
-          <p v-if="needsFolder" id="hd-folder-hint" class="hd-tip">拖入的文件夹没有提供完整路径。请点「浏览」选择原文件夹，或手动输入完整路径。</p>
+          <p v-if="folderHint" id="hd-folder-hint" class="hd-tip" role="status">{{ folderHint }}</p>
           <label for="hd-path">{{ file ? '文件路径' : '文件夹路径' }}</label>
           <div class="hd-row">
             <!-- Unlike input[type=text], a one-row textarea keeps line breaks visible to validation. -->
-            <textarea id="hd-path" v-model="path" rows="1" wrap="off" data-initial-focus spellcheck="false" autocomplete="off"
+            <textarea id="hd-path" v-model="path" rows="1" :wrap="dropId ? 'soft' : 'off'" data-initial-focus spellcheck="false" autocomplete="off"
               autocapitalize="off" autocorrect="off" required placeholder="输入本机完整路径"
-              :aria-invalid="!!pathError" :aria-describedby="pathError ? 'hd-editor-error' : needsFolder ? 'hd-folder-hint' : file && !blockedFile ? 'hd-file-hint' : undefined"
-              @input="selectionError = ''" @paste="checkPaste" @keydown.enter="submitPath" />
+              :aria-invalid="!!pathError" :aria-describedby="pathError ? 'hd-editor-error' : folderHint ? 'hd-folder-hint' : file && !blockedFile ? 'hd-file-hint' : undefined"
+              @input="manualPath" @compositionstart="stopLookup" @paste="checkPaste" @keydown.enter="submitPath" />
             <button class="hd-button" type="button" @click="pick">{{ picking ? '选择中…' : '浏览' }}</button>
           </div>
           <button v-if="inbox && !file && !droppedFolder && path !== inbox" class="hd-inline" type="button" :title="inbox" @click="selectPath(inbox); download = false; upload = true">使用默认收件箱</button>
@@ -177,4 +228,5 @@ function apply() {
 
 <style scoped>
 #hd-path { height: 44px; line-height: 24px; resize: none; overflow: hidden; }
+#hd-path[wrap='soft'] { height: auto; field-sizing: content; overflow: auto; overflow-wrap: anywhere; }
 </style>

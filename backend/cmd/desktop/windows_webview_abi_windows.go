@@ -40,17 +40,21 @@ type webView struct{ vtbl *webViewVtbl }
 type webViewVtbl struct {
 	combridge.IUnknownVtbl
 	getSettings                uintptr // 3
-	_                          uintptr
+	getSource                  uintptr // 4
 	navigate                   uintptr // 5
 	_                          uintptr
 	addNavigationStarting      uintptr // 7
-	_                          [7]uintptr
+	_                          [3]uintptr
+	addSourceChanged           uintptr // 11
+	_                          [3]uintptr
 	addNavigationCompleted     uintptr // 15
 	_                          uintptr
 	addFrameNavigationStarting uintptr // 17
 	_                          [7]uintptr
 	addProcessFailed           uintptr // 25
-	_                          [18]uintptr
+	_                          [8]uintptr
+	addMessageReceived         uintptr // 34
+	_                          [9]uintptr
 	addNewWindowRequested      uintptr // 44
 }
 
@@ -72,9 +76,10 @@ type webSettingsVtbl struct {
 type webStartingArgs struct{ vtbl *webStartingVtbl }
 type webStartingVtbl struct {
 	combridge.IUnknownVtbl
-	getURI    uintptr // 3
-	_         [4]uintptr
-	putCancel uintptr // 8
+	getURI          uintptr // 3
+	_               [4]uintptr
+	putCancel       uintptr // 8
+	getNavigationID uintptr // 9
 }
 
 type webPopupArgs struct{ vtbl *webPopupVtbl }
@@ -89,6 +94,7 @@ type webCompletedArgs struct{ vtbl *webCompletedVtbl }
 type webCompletedVtbl struct {
 	combridge.IUnknownVtbl
 	getSuccess, getErrorStatus uintptr // 3..4
+	getNavigationID            uintptr // 5
 }
 
 type webFailedArgs struct{ vtbl *webFailedVtbl }
