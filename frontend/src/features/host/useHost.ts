@@ -716,11 +716,11 @@ export function useHost(launchKey: string | null) {
       await control.command('stop-now', lifetime.signal)
       if (quitAttempt.value === attempt) stopIntent.value = 'interrupt'
     } catch (reason) {
-      if (quitAttempt.value !== attempt) return
+      if (quitAttempt.value !== attempt || lifetime.signal.aborted) return
       // The interruption may have taken effect even if its reply was lost.
       // Quit suspends state polling, so the previous wait is no longer evidence.
       stopIntent.value = 'unknown'
-      fail(reason)
+      fail(reason instanceof ControlError ? reason : new ControlError(retryStop))
     } finally {
       attempt.interrupting = false
     }

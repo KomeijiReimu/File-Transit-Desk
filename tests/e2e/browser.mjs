@@ -521,16 +521,19 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
       assert(lost.failure())
       const unknown = page.getByTestId('host-draining').filter({ hasText: /^暂时无法确认停止进度$/ })
       await unknown.waitFor()
-      await panel.getByRole('alert').waitFor()
+      const retry = panel.getByRole('alert').filter({ hasText: /^未能确认立即停止。请重试。$/ })
+      await retry.waitFor()
+      assert.equal(await page.getByText(/无法连接本机程序/).count(), 0)
       assert(!quitSettled && !upload.destroyed && await button(panel, '立即停止').isEnabled())
       await shot(page, 'control-quit-uncertain')
       await button(panel, '关闭').click()
       await unknown.waitFor()
       await button(page, '传输').click()
       await panel.getByTestId('host-draining').filter({ hasText: /^暂时无法确认停止进度$/ }).waitFor()
+      await retry.waitFor()
       assert(await button(panel, '立即停止').isEnabled())
       await progress.waitFor()
-      report.at(-1).quitInterrupt = { requestDropped: true, unknownAfterReopen: true, retryEnabled: true }
+      report.at(-1).quitInterrupt = { requestDropped: true, unknownAfterReopen: true, retryEnabled: true, retryNotice: true }
     } else {
       await shot(page, 'control-transfer-active')
     }

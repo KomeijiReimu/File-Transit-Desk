@@ -797,13 +797,15 @@ describe('本机控制中心', () => {
     expect(requests('state')).toHaveLength(reads)
     expect(requests('stop-now')).toHaveLength(1)
     expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('暂时无法确认停止进度')
+    expect(dialog('传输').get('[role="alert"]').text()).toBe('未能确认立即停止。请重试。')
     expect(button('立即停止', dialog('传输')).element.disabled).toBe(false)
     await click('关闭', dialog('传输'))
     expect(wrapper.get('[data-testid="host-draining"]').text()).toBe('暂时无法确认停止进度')
     expect(wrapper.get('.hd-access h3').text()).toBe('暂时无法确认停止进度')
+    expect(wrapper.get('[role="alert"]').text()).toBe('未能确认立即停止。请重试。')
     expect(button('立即停止').element.disabled).toBe(false)
     await click('传输')
-    expect(dialog('传输').get('[role="alert"]').text()).toContain('无法连接本机程序')
+    expect(dialog('传输').get('[role="alert"]').text()).toBe('未能确认立即停止。请重试。')
     const retry = holdRequest('stop-now')
     await click('立即停止', dialog('传输'))
     expect(requests('stop-now')).toHaveLength(2)
@@ -836,7 +838,8 @@ describe('本机控制中心', () => {
     await poll()
     expect(dialog('传输').find(transfer).exists()).toBe(false)
     expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('暂时无法确认停止进度')
-    expect(wrapper.text()).not.toMatch(/正在等待传输完成|程序已退出/)
+    expect(dialog('传输').get('[role="alert"]').text()).toBe('未能确认立即停止。请重试。')
+    expect(wrapper.text()).not.toMatch(/正在等待传输完成|程序已退出|无法连接本机程序/)
     expect(button('立即停止', dialog('传输')).element.disabled).toBe(false)
     expect(requests('stop-now')).toHaveLength(1)
     finishQuit(Response.json({ ok: true }))
@@ -844,6 +847,39 @@ describe('本机控制中心', () => {
     expect(wrapper.text()).toContain('程序已退出')
     expect(wrapper.text()).not.toContain('暂时无法确认停止进度')
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('退出中强停遭明确拒绝时保留原因，不自动重发', async () => {
+    state.running = true
+    state.active = 1
+    const finishQuit = holdRequest('quit')
+    delayed['stop-now'] = Promise.resolve(Response.json({ error: '服务正在切换。' }, { status: 409 }))
+    await openDesk()
+    await confirmQuit()
+    await click('立即停止', dialog('传输'))
+    await poll()
+    expect(dialog('传输').get('[role="alert"]').text()).toBe('服务正在切换。')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(false)
+    expect(requests('stop-now')).toHaveLength(1)
+    finishQuit(Response.json({ ok: true }))
+    await flushPromises()
+  })
+
+  it('退出中强停发现会话失效，不再提示重试或把迟到的退出响应当成成功', async () => {
+    state.running = true
+    state.active = 1
+    const finishQuit = holdRequest('quit')
+    delayed['stop-now'] = Promise.resolve(new Response(null, { status: 401 }))
+    await openDesk()
+    await confirmQuit()
+    await click('立即停止', dialog('传输'))
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(sessionStorage.length).toBe(0)
+    finishQuit(Response.json({ ok: true }))
+    await flushPromises()
+    expect(wrapper.text()).toContain('重新打开控制中心')
+    expect(wrapper.text()).not.toMatch(/未能确认立即停止|程序已退出/)
+    expect(requests('stop-now')).toHaveLength(1)
   })
 
   it('上一轮退出中的强停迟报失败，不覆盖新服务的强停或提前放开重试', async () => {
