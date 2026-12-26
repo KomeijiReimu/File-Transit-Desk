@@ -52,7 +52,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import mobile.Mobile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -658,6 +660,7 @@ class QuickTransferTest {
             check(runBlocking { receipt.await() } == submission.id)
             check(state.messages.single().mine && state.messages.single().author == "我")
             check(state.messageListHint == null)
+            checkMessageComposer()
             desk.setVisitorChat(false)
             await { state.running && !state.busy && !state.visitorChat && state.messages.isEmpty() }
             check(state.messageRead == MessageRead.Unread)
@@ -705,6 +708,92 @@ class QuickTransferTest {
                 check(state.serviceId == owner && state.addresses == listOf(base))
             }
         }
+    }
+
+    private enum class ChatStep { OPEN, MESSAGES, EDIT, SEND, READBACK, CLEARED, CLOSE, RESTORED }
+
+    private fun checkMessageComposer() {
+        fun mark(part: ChatStep) = report.appendText("cycle=$cycle phase=VISITOR_CHAT chatStep=$part\n")
+        val before = state
+        val original = before.messages.single()
+        val body = "compose-fixture"
+        val viewport = sheet and hasAnyAncestor(hasTestTag("sheet-viewport"))
+        val history = viewport and hasAnyAncestor(hasScrollToIndexAction())
+        mark(ChatStep.OPEN)
+        cabinetList().performScrollToIndex(0)
+        ui.onNodeWithTag("visitor-settings").assertIsDisplayed().assertIsEnabled().performClick()
+        mark(ChatStep.MESSAGES)
+        ui.onNode(viewport and hasText("查看消息") and hasClickAction())
+            .performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        ui.onAllNodes(isDialog()).assertCountEquals(1)
+        ui.onNode(history and hasText(original.body)).performScrollTo().assertIsDisplayed()
+
+        mark(ChatStep.EDIT)
+        // SetText exercises the real field without tapping it or depending on an IME.
+        // EditableText excludes the placeholder and the identical body in history.
+        val editor = viewport and hasSetTextAction()
+        val input = ui.onNode(editor)
+        fun draft() = input.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+        input.performScrollTo().assertIsDisplayed().assertIsEnabled()
+        check(draft().isEmpty())
+        input.performTextReplacement(body)
+        check(draft() == body)
+        mark(ChatStep.SEND)
+        val sendButton = viewport and hasText("发送")
+        val send = ui.onNode(sendButton).performScrollTo()
+        // Opening Messages starts a refresh. Cached history alone says nothing
+        // about whether this dialog is ready to accept a send.
+        val buttons = ui.onAllNodes(sendButton)
+        val actionable = isEnabled() and hasClickAction()
+        ui.waitUntil(timeoutMillis = 5_000) {
+            val nodes = buttons.fetchSemanticsNodes()
+            val current = state
+            check(nodes.size <= 1 && current.sameImportTarget(before.importTarget) &&
+                current.messageGeneration == before.messageGeneration && current.messages == before.messages &&
+                current.messageRead != MessageRead.Failed)
+            !current.busy && nodes.size == 1 && actionable.matches(nodes.single())
+        }
+        send.assertIsDisplayed().assertIsEnabled().assertHasClickAction().performClick()
+
+        mark(ChatStep.READBACK)
+        // Observe the existing flow only; do not issue a refresh to rescue a failed read.
+        val saved = runBlocking {
+            withTimeoutOrNull(10_000) {
+                desk.state.first { !it.busy && (it.messages != before.messages || it.messageRead == MessageRead.Failed ||
+                    it.messageGeneration != before.messageGeneration) }
+            }
+        } ?: throw java.util.concurrent.TimeoutException()
+        check(saved.sameImportTarget(before.importTarget) && saved.messageRead == MessageRead.Loaded)
+        check(saved.messages.size == 2 && original in saved.messages)
+        val added = saved.messages.single { it.id != original.id }
+        check(added.id > original.id && added.mine && added.author == "我" && added.body == body)
+        // The model read and the Compose receipt consumer can finish in either order.
+        val bubble = history and hasText(body)
+        val refresh = viewport and hasContentDescription("刷新消息")
+        val rendered = ui.onAllNodes(bubble or editor or refresh)
+        ui.waitUntil(timeoutMillis = 5_000) {
+            val nodes = rendered.fetchSemanticsNodes()
+            nodes.count { bubble.matches(it) } == 1 &&
+                nodes.any { refresh.matches(it) && isEnabled().matches(it) } &&
+                nodes.singleOrNull { editor.matches(it) }?.config?.get(SemanticsProperties.EditableText)?.text == ""
+        }
+        ui.onNode(bubble).performScrollTo().assertIsDisplayed()
+
+        mark(ChatStep.CLEARED)
+        input.performScrollTo().assertIsDisplayed()
+        check(draft().isEmpty())
+        // Disabled because the draft is empty, not because a send is still busy.
+        ui.onNode(refresh).assertIsEnabled()
+        send.performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        mark(ChatStep.CLOSE)
+        ui.onNode(viewport and hasContentDescription("关闭") and hasClickAction())
+            .performScrollTo().assertIsDisplayed().performClick()
+        ui.waitForIdle()
+        ui.onAllNodes(isDialog()).assertCountEquals(0)
+        ui.onNodeWithText("停止共享").assertIsDisplayed().assertIsEnabled()
+        val restored = state
+        check(restored.sameImportTarget(before.importTarget) && !restored.busy && restored.messages == saved.messages)
+        mark(ChatStep.RESTORED)
     }
 
     private fun receipt(ticket: JSONObject, phase: Phase): JSONObject {

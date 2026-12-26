@@ -69,6 +69,7 @@ states='READY|UPLOADING|COMMITTING|COMPLETED|FAILED|CANCELLED|UNKNOWN|UNAVAILABL
 theme='SCROLL|OPEN|APPEARANCE|CHOOSE|SELECTED|PERSISTED|CLOSE|DISMISSED'
 capture_steps='WAIT_CARD|CARD|OBSERVE|WAIT_IDLE|WAIT_WINDOW|FIXTURE|FRAME|PIXELS|ENCODE|RECEIPT|EXPORT_NOTICE|INBOX_BOUNDS|DISMISS_NOTICE|SETTINGS_REJECT|SHEET_BOUNDS|SHEET_DISMISS|NO_REPLAY'
 stop_steps='WAIT|IDLE|STARTABLE|UI|STATE|SOCKET|REMOVE'
+chat_steps='OPEN|MESSAGES|EDIT|SEND|READBACK|CLEARED|CLOSE|RESTORED'
 bool='(true|false)'
 collect_capture() {
   local name=$1 cycle=$2 phase=$3 receipt checksum
@@ -92,6 +93,7 @@ if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-check
     -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|FEEDBACK_DISMISS|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
     -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|SYSTEM|LAUNCHER|PERMISSION_CONTROLLER|OTHER|APP) (observed|awake=$bool locked=$bool activity=(RESUMED|STARTED|CREATED|DESTROYED|INITIALIZED|UNKNOWN) focus=(true|false|unknown))" \
     -e 'cycle=1 phase=LIVE_FILES liveStep=(CREATE|WRITE|STALE|SELECT|AWAIT_FILE|LINK|REMOVE|CLEANUP|CLEANED)' \
+    -e "cycle=1 phase=VISITOR_CHAT chatStep=($chat_steps)" \
     -e 'cycle=1 phase=PICKER_BIND pickerStep=(LAUNCH|MAP)' \
     -e 'cycle=1 phase=PICKER_STALE pickerStep=(BEFORE|MAP|DISPATCH|CONSUME|AFTER)' \
     -e 'cycle=5 phase=PICKER_SOURCE pickerStep=BEFORE' \
@@ -226,6 +228,9 @@ test "$(grep -c 'phase=MULTIPART ok$' acceptance/checks.txt)" -eq 2 || fail MULT
 grep -Fxq 'cycle=0 phase=NETWORK ok' acceptance/checks.txt || fail NETWORK MISSING
 for phase in ${visitor//|/ }; do
   grep -Fxq "cycle=1 phase=$phase ok" acceptance/checks.txt || fail "$phase" MISSING
+done
+for part in ${chat_steps//|/ }; do
+  grep -Fxq "cycle=1 phase=VISITOR_CHAT chatStep=$part" acceptance/checks.txt || fail VISITOR_CHAT MISSING
 done
 for phase in PAUSE_OPEN PAUSE_LEASE PAUSE_SEND PAUSE_REGISTER STOP_UI DRAIN CONFIRM_CANCEL STOPPED; do
   grep -Fxq "cycle=3 phase=$phase ok" acceptance/checks.txt || fail "$phase" MISSING
