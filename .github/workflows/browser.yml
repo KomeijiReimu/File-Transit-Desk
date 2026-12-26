@@ -58,6 +58,11 @@ jobs:
         working-directory: tests/e2e
         timeout-minutes: 3
         run: bash lan.sh
+      - name: Reopen the Linux control tab in a running Chrome session
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/candidate/')
+        working-directory: tests/e2e
+        timeout-minutes: 2
+        run: DESKTOP_BIN="$TMPDIR/desktop" TMPDIR="$RUNNER_TEMP" xvfb-run -a node linux-desktop.mjs
       - name: Retain screenshots, simulated QR clip and sanitized report
         if: always()
         uses: actions/upload-artifact@v4

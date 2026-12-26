@@ -12,6 +12,20 @@ const host = '127.0.0.1'
 export const scratch = fileURLToPath(new URL('../../.slim/temp', import.meta.url))
 export const password = () => `Ab9!${randomBytes(18).toString('hex')}`
 
+// Wait for the data lock to be released before removing the isolated profile.
+// A successful UI quit must be observed independently of cleanup.
+export async function closeDesktop(child) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return
+  const force = setTimeout(() => child.kill('SIGKILL'), 5_000)
+  try {
+    const exited = once(child, 'exit')
+    child.kill()
+    await exited
+  } finally {
+    clearTimeout(force)
+  }
+}
+
 // Each scenario owns its data directory. An explicit restart reuses only that
 // directory, never a control URL or a browser session from the first process.
 export async function withDesktop(run) {
@@ -33,14 +47,6 @@ export async function withDesktop(run) {
     assert(new URLSearchParams(control.hash.slice(1)).get('key'))
     return control
   }
-  async function close() {
-    if (child?.pid && child.exitCode === null && child.signalCode === null) {
-      const force = setTimeout(() => child.kill('SIGKILL'), 5_000)
-      const exited = once(child, 'exit')
-      child.kill()
-      try { await exited } finally { clearTimeout(force) }
-    }
-  }
   async function waitForExit() {
     // The UI must have requested the exit. Never mask a stuck shutdown by
     // sending SIGTERM here; only failure cleanup may terminate the process.
@@ -57,7 +63,7 @@ export async function withDesktop(run) {
     await mkdir(data)
     return await run(await launch(), root, restartAfterQuit, waitForExit)
   } finally {
-    await close()
+    await closeDesktop(child)
     await rm(root, { recursive: true, force: true })
   }
 }
