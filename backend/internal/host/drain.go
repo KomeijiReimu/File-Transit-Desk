@@ -78,6 +78,7 @@ func (c *Controller) StopNow() error {
 	c.mu.Lock()
 	r := c.run
 	if r != nil {
+		r.interrupting = true
 		c.stopLocked(r)
 	}
 	c.mu.Unlock()

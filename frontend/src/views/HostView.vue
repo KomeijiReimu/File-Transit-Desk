@@ -23,7 +23,7 @@ import '@/features/host/host.css'
 
 const {
   state, storage, settings, system, pending, locked, busy, hasDrafts, error, connectionError, expired, exited,
-  selected, item, pendingResource, sharePath, panel, editing, waitingForExit, acceptPending, ignorePending, offerImport,
+  selected, item, pendingResource, sharePath, panel, editing, waitingForExit, waitingForTransfers, interruptDisabled, acceptPending, ignorePending, offerImport,
   importCopy, importFiles, importedPath, notice, undoable, undoAddition, refresh, open, fail, switchAccess, selectResource,
   saveResource, setStorage, save, start, generateLink, stop, quit, toggleIntegration,
 } = useHost(takeLaunchKey())
@@ -44,6 +44,7 @@ function openSettings(access = false) {
   open('settings')
 }
 const blocked = computed(() => connectionError.value || (locked.value ? '正在停止共享，请稍后重试。' : ''))
+const stopStatus = computed(() => waitingForTransfers.value ? '正在等待传输完成' : '正在停止共享')
 const additionImpact = computed(() => state.value ? resourceNotice(state.value, false) : '')
 const resourceAction = computed(() => {
   const resource = settings.value?.resources[editing.value]
@@ -215,7 +216,7 @@ async function closeTransfers() {
           <button v-if="connectionError" class="hd-inline" type="button" @click="refresh">重试</button>
         </div>
         <div class="hd-workspace">
-          <HostAccess :state="state" :pending="pending" :disconnected="!!connectionError" :addresses="addresses" :origin="origin"
+          <HostAccess :state="state" :pending="pending" :stop-status="stopStatus" :disconnected="!!connectionError" :addresses="addresses" :origin="origin"
             @start="start()" @stop="stop()" @select="preferred = $event" @transmit="open('transfers')" @network="openSettings()" />
           <section class="hd-library hd-pane ft-glass" :class="{ 'is-dragging': dragging }" aria-labelledby="hd-library-title">
             <div class="hd-tabs" role="group" aria-label="文件与传输">
@@ -226,8 +227,8 @@ async function closeTransfers() {
               </button>
             </div>
             <div v-if="(waitingForExit || locked) && panel !== 'transfers'" class="hd-row hd-draining">
-              <span data-testid="host-draining" role="status">正在等待传输完成</span>
-              <button class="hd-inline hd-cancel" type="button" :disabled="busy && !waitingForExit" @click="stop(true)">立即停止</button>
+              <span data-testid="host-draining" role="status">{{ stopStatus }}</span>
+              <button class="hd-inline hd-cancel" type="button" :disabled="interruptDisabled" @click="stop(true)">立即停止</button>
             </div>
             <div class="hd-toolbar">
               <label class="hd-search"><HostIcon name="search" :size="17" /><input v-model="query" type="search" placeholder="名称或路径" aria-label="搜索名称或路径" /></label>
@@ -281,7 +282,7 @@ async function closeTransfers() {
           :inbox="state.inbox" :blocked="blocked" :pending="!!pending" :problem="error" @close="open()" @apply="locateResources(saveResource($event))" />
         <ServiceSettings v-else-if="panel === 'settings'" :settings="settings" :state="state" :system="system" :storage="storage" :pending="pending" :blocked="blocked"
           :initial-access="accessSettings" :error="error" @commit="save(false, $event)" @access="switchAccess" @storage="open('storage')" @close="open()" @toggle="toggleIntegration" />
-        <HostTransfers v-else-if="panel === 'transfers'" :waiting-for-exit="waitingForExit" :stopping="locked" :pending="busy && !waitingForExit" :error="connectionError || error"
+        <HostTransfers v-else-if="panel === 'transfers'" :waiting-for-exit="waitingForExit" :stopping="locked" :stop-status="stopStatus" :pending="interruptDisabled" :error="connectionError || error"
           @close="closeTransfers" @refresh="refresh" @interrupt="stop(true)" />
         <HostManagement v-else-if="managed" :key="managed" :page="managed" :state="state" :blocked="blocked" @close="open()" @settings="openSettings(true)" @fail="fail" />
         <HostLink v-else-if="panel === 'link' && item" :item="item" :origin="origin" :path="sharePath" :generate="generateLink" :pending="!!pending" :error="error || blocked" @close="open()" />
@@ -302,6 +303,7 @@ async function closeTransfers() {
             <p>{{ resourceAction.text }}</p>
             <p v-if="resourceAction.impact">{{ resourceAction.impact }}</p>
           </template>
+          <p v-else-if="pending === 'stop' || pending === 'stop-now'" role="status">{{ stopStatus }}</p>
           <p v-else>立即停止会中断 {{ state.active }} 项传输。</p>
           <p v-if="error || connectionError" role="alert" class="hd-error">{{ error || connectionError }}</p>
           <div class="hd-actions">
@@ -309,7 +311,7 @@ async function closeTransfers() {
             <button v-if="resourceAction" class="hd-primary" :class="{ 'hd-stop': panel === 'remove' || !settings.resources[editing]?.disabled }"
               type="button" :disabled="busy || locked" @click="resourceAction.confirm()">{{ resourceAction.label }}</button>
             <template v-else>
-              <button class="hd-button hd-cancel" type="button" :disabled="busy" @click="stop(true)">立即停止</button>
+              <button class="hd-button hd-cancel" type="button" :disabled="interruptDisabled" @click="stop(true)">立即停止</button>
               <button class="hd-primary" type="button" :disabled="busy" @click="stop()">等待传输完成</button>
             </template>
           </div>
@@ -324,7 +326,8 @@ async function closeTransfers() {
       <StoragePanel v-if="storage && panel !== 'quit' && (!storage.root || panel === 'storage')" :storage="storage" :pending="!!pending" :error="error || connectionError"
         @close="open()" @save="setStorage" @quit="open('quit')" />
       <HostDialog v-if="panel === 'quit'" title="退出文件传输台？" :pending="!!pending" @close="open()">
-        <p v-if="state?.active">将停止接收新请求，等 {{ state.active }} 项传输完成后退出。</p>
+        <p v-if="state?.stopping">共享停止后将退出程序。</p>
+        <p v-else-if="state?.active">将停止接收新请求，等 {{ state.active }} 项传输完成后退出。</p>
         <p v-else-if="state?.running">其他设备将无法继续访问。</p>
         <p v-else>再次使用时，请重新打开文件传输台。</p>
         <p v-if="hasDrafts">尚未保存的更改会丢失。</p>

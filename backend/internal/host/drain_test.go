@@ -259,7 +259,7 @@ func TestStopNowUpgradesStalledUpload(t *testing.T) {
 	if err := c.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	if state := c.State(); !state.Stopping || state.Active != 1 || r.store.DB.Ping() != nil {
+	if state := c.State(); !state.Stopping || !state.WaitingForTransfers || state.Active != 1 || r.store.DB.Ping() != nil {
 		t.Fatalf("lost upload during graceful stop: %+v", state)
 	}
 	started := time.Now()
@@ -267,6 +267,9 @@ func TestStopNowUpgradesStalledUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("upgraded after %s", time.Since(started))
+	if c.State().WaitingForTransfers {
+		t.Fatal("still reporting a graceful wait after interruption")
+	}
 	awaitHostStop(t, r, started)
 	if files, err := os.ReadDir(c.State().Inbox); err != nil || len(files) != 0 {
 		t.Fatalf("unpublished files left behind: %v %v", files, err)

@@ -11,6 +11,7 @@ import { isLoopback, isLoopbackHost } from './sharing'
 const props = defineProps<{
   state: HostState
   pending?: string
+  stopStatus: string
   disconnected: boolean
   addresses: string[]
   origin: string
@@ -61,7 +62,7 @@ const hint = computed(() => {
     <div class="hd-controls">
       <div :key="status" class="hd-caption">
         <h3 v-if="disconnected">正在重新连接本机</h3>
-        <h3 v-else-if="stopping">{{ state.active ? '正在等待传输完成' : status }}</h3>
+        <h3 v-else-if="stopping">{{ state.running || state.stopping ? stopStatus : status }}</h3>
         <template v-else-if="active">
           <h3>{{ !origin ? '暂无可用地址' : local ? '仅本机可访问' : '同一网络下扫码连接' }}</h3>
           <div v-if="addresses.length > 1" class="hd-address-select">

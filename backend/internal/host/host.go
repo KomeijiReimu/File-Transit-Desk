@@ -33,6 +33,9 @@ type State struct {
 	AdminConfigured bool     `json:"adminConfigured"`
 	GuestEnabled    bool     `json:"guestEnabled"`
 	ManagementID    string   `json:"managementId,omitempty"`
+
+	// Stopping also covers forced interruption and final cleanup.
+	WaitingForTransfers bool `json:"waitingForTransfers,omitempty"`
 }
 
 type Controller struct {
@@ -58,6 +61,7 @@ type instance struct {
 	store        *store.Store
 	listener     *readyListener
 	stopping     bool
+	interrupting bool
 	served       chan error
 	done         chan struct{}
 	err          error
@@ -118,6 +122,7 @@ func (c *Controller) State() State {
 	if r := c.run; r != nil {
 		s.Running, s.Stopping = !r.stopping, r.stopping
 		s.Active = r.runtime.HostActive()
+		s.WaitingForTransfers = r.stopping && !r.interrupting && s.Active > 0
 		if s.Running {
 			s.Addresses = origins(s.Settings, interfaces)
 		}

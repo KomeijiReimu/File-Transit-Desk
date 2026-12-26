@@ -5,7 +5,7 @@ import { formatBytes, formatDuration, formatSpeed } from '@/utils'
 import HostDialog from './HostDialog.vue'
 import { control, messageFor, type HostTransfer } from './control'
 
-const props = defineProps<{ waitingForExit: boolean; stopping: boolean; error: string; pending: boolean }>()
+const props = defineProps<{ waitingForExit: boolean; stopping: boolean; stopStatus: string; error: string; pending: boolean }>()
 const emit = defineEmits<{ close: []; refresh: []; interrupt: [] }>()
 const items = ref<HostTransfer[]>()
 const loadError = ref('')
@@ -64,7 +64,7 @@ onBeforeUnmount(() => {
 <template>
   <HostDialog title="传输" :pending="!!cancelling && !waitingForExit" @close="emit('close')">
     <div v-if="waitingForExit || stopping" class="hd-row hd-draining">
-      <span data-testid="host-draining" role="status">正在等待传输完成</span>
+      <span data-testid="host-draining" role="status">{{ stopStatus }}</span>
       <button type="button" class="hd-inline hd-cancel" :disabled="pending" @click="emit('interrupt')">立即停止</button>
     </div>
     <p v-if="loadError || cancelError || error" class="hd-error" role="alert">{{ loadError || cancelError || error }}</p>

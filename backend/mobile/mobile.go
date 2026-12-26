@@ -68,6 +68,7 @@ func (c *Client) Snapshot() (string, error) {
 	state := c.controller.State()
 	transfers := c.controller.Transfers()
 	state.Active = len(transfers)
+	state.WaitingForTransfers = state.WaitingForTransfers && state.Active > 0
 	sizes := make(map[string]int64)
 	for _, r := range state.Settings.Resources {
 		if r.Type != "file" {

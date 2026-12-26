@@ -32,7 +32,7 @@ const requests = (name: string) => calls.filter(call => call.endpoint === name)
 const payload = (name: string, index = 0) => JSON.parse(requests(name)[index].request.body as string)
 
 function holdRequest(endpoint: string) {
-  let resolve!: (response: Response) => void
+  let resolve!: (response: Response | PromiseLike<Response>) => void
   delayed[endpoint] = new Promise<Response>(done => { resolve = done })
   return resolve
 }
@@ -63,6 +63,7 @@ function fixture(endpoint: string, request: RequestInit) {
     case 'stop-now':
       state.running = false
       state.stopping = endpoint === 'stop' && state.active > 0
+      state.waitingForTransfers = state.stopping
       if (!state.stopping) state.active = 0
       break
     case 'save': {
@@ -733,6 +734,108 @@ describe('本机控制中心', () => {
     expect(wrapper.find('dialog').exists()).toBe(false)
     expect(wrapper.text()).toContain('程序已退出')
     expect(sessionStorage.length).toBe(0)
+  })
+
+  it.each([false, true])('退出时改为立即停止，重新打开面板不再提示等待；新服务退出仍正常等待（已有等待快照：%s）', async stopping => {
+    const finishQuit = holdRequest('quit')
+    const finishStop = holdRequest('stop-now')
+    state.running = !stopping
+    state.stopping = stopping
+    state.waitingForTransfers = stopping
+    state.active = 1
+    await openDesk()
+    await confirmQuit()
+    expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('正在等待传输完成')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(false)
+    await click('立即停止', dialog('传输'))
+    expect(wrapper.get('.hd-access h3').text()).toBe('正在停止共享')
+    expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('正在停止共享')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(true)
+    expect(button('取消传输', dialog('传输')).element.disabled).toBe(false)
+    finishStop(Response.json({ ok: true }))
+    await flushPromises()
+    await click('关闭', dialog('传输'))
+    expect(wrapper.get('[data-testid="host-draining"]').text()).toBe('正在停止共享')
+    expect(button('立即停止').element.disabled).toBe(true)
+    await click('传输')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(true)
+    expect(wrapper.text()).not.toContain('正在等待传输完成')
+    expect(requests('stop-now')).toHaveLength(1)
+    expect(requests('quit')).toHaveLength(1)
+
+    state.running = true
+    state.stopping = false
+    state.waitingForTransfers = false
+    state.managementId = 'generation-2'
+    finishQuit(Response.json({ error: '退出失败。' }, { status: 500 }))
+    await flushPromises()
+    const finishNextQuit = holdRequest('quit')
+    await confirmQuit()
+    expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('正在等待传输完成')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(false)
+    finishNextQuit(Response.json({ ok: true }))
+    await flushPromises()
+  })
+
+  it('退出中强停失败后保留等待与失败原因，重开传输面板可以重试', async () => {
+    const finishQuit = holdRequest('quit')
+    const failStop = holdRequest('stop-now')
+    state.running = true
+    state.active = 1
+    await openDesk()
+    await confirmQuit()
+    await click('立即停止', dialog('传输'))
+    await click('关闭', dialog('传输'))
+    expect(button('立即停止').element.disabled).toBe(true)
+    await click('传输')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(true)
+    expect(requests('stop-now')).toHaveLength(1)
+    failStop(Promise.reject(new TypeError('offline')))
+    await flushPromises()
+    expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('正在等待传输完成')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(false)
+    await click('关闭', dialog('传输'))
+    expect(button('立即停止').element.disabled).toBe(false)
+    await click('传输')
+    expect(dialog('传输').get('[role="alert"]').text()).toContain('无法连接本机程序')
+    const retry = holdRequest('stop-now')
+    await click('立即停止', dialog('传输'))
+    expect(requests('stop-now')).toHaveLength(2)
+    expect(requests('quit')).toHaveLength(1)
+    expect(dialog('传输').find('[role="alert"]').exists()).toBe(false)
+    retry(Response.json({ ok: true }))
+    await flushPromises()
+    expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('正在停止共享')
+    finishQuit(Response.json({ ok: true }))
+    await flushPromises()
+  })
+
+  it('上一轮退出中的强停迟报失败，不覆盖新服务的强停或提前放开重试', async () => {
+    const oldQuit = holdRequest('quit')
+    const oldStop = holdRequest('stop-now')
+    state.running = true
+    state.active = 1
+    await openDesk()
+    await confirmQuit()
+    await click('立即停止', dialog('传输'))
+    state.managementId = 'generation-2'
+    oldQuit(Promise.reject(new TypeError('offline')))
+    await flushPromises()
+
+    const finishQuit = holdRequest('quit')
+    const finishStop = holdRequest('stop-now')
+    await confirmQuit()
+    await click('立即停止', dialog('传输'))
+    expect(requests('stop-now')).toHaveLength(2)
+    oldStop(Promise.reject(new TypeError('offline')))
+    await flushPromises()
+    expect(dialog('传输').find('[role="alert"]').exists()).toBe(false)
+    expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('正在停止共享')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(true)
+    expect(requests('stop-now')).toHaveLength(2)
+    finishStop(Response.json({ ok: true }))
+    finishQuit(Response.json({ ok: true }))
+    await flushPromises()
   })
 
   it('账号登录时退出等待期间禁用管理入口，退出失败后刷新状态并恢复操作', async () => {
@@ -1865,21 +1968,127 @@ describe('本机控制中心', () => {
     expect(button('开启共享').element.disabled).toBe(false)
   })
 
-  it('等待停止仍可打开传输并取消任务，清空后回到可启动状态', async () => {
+  it('立即停止后仍有传输计数，命令返回、状态轮询和随后退出都不承诺等传输完成', async () => {
+    const finishStop = holdRequest('stop-now')
+    state.running = true
+    state.active = 1
+    await openDesk()
+    await click('停止共享')
+    await click('立即停止', dialog('停止共享？'))
+    expect(dialog('停止共享？').get('[role="status"]').text()).toBe('正在停止共享')
+    expect(wrapper.get('.hd-access h3').text()).toBe('正在停止共享')
+    state.running = false
+    state.stopping = true
+    state.managementId = ''
+    finishStop(Response.json({ ok: true }))
+    await flushPromises()
+    await poll()
+    expect(wrapper.get('[data-testid="host-draining"]').text()).toBe('正在停止共享')
+    await click('查看传输')
+    expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('正在停止共享')
+    await click('关闭', dialog('传输'))
+    const finishQuit = holdRequest('quit')
+    await click('退出程序')
+    expect(dialog('退出文件传输台？').text()).toContain('共享停止后将退出程序。')
+    await click('确认退出')
+    expect(wrapper.text()).not.toContain('正在等待传输完成')
+    finishQuit(Response.json({ ok: true }))
+    await flushPromises()
+  })
+
+  it('收到外部停止快照时，只有明确等待且仍有传输才显示等待，强停后旧快照不能恢复提示', async () => {
+    state.stopping = true
+    state.active = 1
+    await openDesk()
+    const status = () => wrapper.get('[data-testid="host-draining"]').text()
+    expect(status()).toBe('正在停止共享')
+    state.waitingForTransfers = true
+    await poll()
+    expect(status()).toBe('正在等待传输完成')
+    await click('查看传输')
+    expect(status()).toBe('正在等待传输完成')
+    const finishStop = holdRequest('stop-now')
+    await click('立即停止', dialog('传输'))
+    expect(status()).toBe('正在停止共享')
+    expect(wrapper.get('.hd-access h3').text()).toBe('正在停止共享')
+    finishStop(Response.json({ ok: true }))
+    await flushPromises()
+    await poll()
+    expect(status()).toBe('正在停止共享')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(true)
+    await click('关闭', dialog('传输'))
+    expect(status()).toBe('正在停止共享')
+    expect(button('立即停止').element.disabled).toBe(true)
+
+    state.stopping = false
+    state.running = true
+    state.managementId = 'next'
+    await poll()
+    state.stopping = true
+    state.running = false
+    state.managementId = ''
+    await poll()
+    expect(status()).toBe('正在等待传输完成')
+    state.active = 0
+    await poll()
+    expect(status()).toBe('正在停止共享')
+    state.waitingForTransfers = false
+    state.active = 1
+    await poll()
+    expect(status()).toBe('正在停止共享')
+  })
+
+  it('强停请求未送达，按同一轮回读恢复等待，允许重新停止', async () => {
+    const failStop = holdRequest('stop-now')
+    state.stopping = true
+    state.waitingForTransfers = true
+    state.active = 1
+    await openDesk()
+    const reads = requests('state').length
+    await click('立即停止')
+    expect(button('立即停止').element.disabled).toBe(true)
+    failStop(Promise.reject(new TypeError('offline')))
+    await flushPromises()
+    expect(requests('state')).toHaveLength(reads + 1)
+    expect(wrapper.get('[data-testid="host-draining"]').text()).toBe('正在等待传输完成')
+    expect(wrapper.get('[role="alert"]').text()).toContain('无法连接本机程序')
+    expect(button('立即停止').element.disabled).toBe(false)
+    delete delayed['stop-now']
+    await click('立即停止')
+    expect(requests('stop-now')).toHaveLength(2)
+    expect(button('开启共享').element.disabled).toBe(false)
+  })
+
+  it('手动等待在请求期间及服务确认后均有反馈，可打开传输并取消任务', async () => {
+    const finishStop = holdRequest('stop')
     state.running = true
     state.active = 1
     await openDesk()
     await click('停止共享')
     await click('等待传输完成', dialog('停止共享？'))
+    expect(dialog('停止共享？').get('[role="status"]').text()).toBe('正在等待传输完成')
+    expect(wrapper.get('.hd-access h3').text()).toBe('正在等待传输完成')
+    state.running = false
+    state.stopping = true
+    state.waitingForTransfers = true
+    state.managementId = ''
+    finishStop(Response.json({ ok: true }))
+    await flushPromises()
     expect(requests('stop')).toHaveLength(1)
     expect(requests('stop-now')).toHaveLength(0)
     expect(wrapper.find(mainQR).exists()).toBe(false)
-    if (wrapper.find('dialog').exists()) await click('关闭', dialog('传输'))
+    expect(wrapper.get('[data-testid="host-draining"]').text()).toBe('正在等待传输完成')
+    expect(button('立即停止').element.disabled).toBe(false)
     await click('传输')
+    expect(dialog('传输').get('[data-testid="host-draining"]').text()).toBe('正在等待传输完成')
+    expect(button('立即停止', dialog('传输')).element.disabled).toBe(false)
     await click('取消传输')
     await click('确认取消', dialog('取消传输？'))
     expect(payload('cancel')).toEqual({ id: 't' })
     await click('关闭', dialog('传输'))
+    state.waitingForTransfers = false
+    await poll()
+    expect(wrapper.get('[data-testid="host-draining"]').text()).toBe('正在停止共享')
     state.stopping = false
     state.active = 0
     await vi.advanceTimersByTimeAsync(900)

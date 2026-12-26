@@ -87,7 +87,17 @@ export function useHost(launchKey: string | null) {
   })
   const locked = computed(() => Boolean(state.value?.stopping))
   const busy = computed(() => Boolean(pending.value || connectionError.value))
-  const waitingForExit = computed(() => pending.value === 'quit' && Boolean(state.value?.running || locked.value))
+  const quitAttempt = ref<{ interrupting: boolean }>()
+  const waitingForExit = computed(() => !!quitAttempt.value && Boolean(state.value?.running || locked.value))
+  const stopIntent = ref<'wait' | 'interrupt'>()
+  const interruptDisabled = computed(() => (busy.value && !waitingForExit.value)
+    || !!quitAttempt.value?.interrupting || stopIntent.value === 'interrupt')
+  const waitingForTransfers = computed(() => {
+    const current = state.value
+    if (!current || connectionError.value || pending.value === 'stop-now' || quitAttempt.value?.interrupting) return false
+    if (stopIntent.value) return stopIntent.value === 'wait'
+    return current.stopping && current.active > 0 && current.waitingForTransfers === true
+  })
 
   // Each profile owns its edits. Polling updates the live service, not the working copies.
   const preview = shallowRef<Settings>()
@@ -175,7 +185,6 @@ export function useHost(launchKey: string | null) {
   let readingSystem = false
   let timer: number | undefined
   let drainStep = 0
-  let interruptingExit = false
 
   function pause() {
     window.clearTimeout(timer)
@@ -241,6 +250,10 @@ export function useHost(launchKey: string | null) {
       next.addresses ??= []
       const last = state.value
       const previous = last?.settings
+      // Only an acknowledged interruption outranks a late waiting snapshot.
+      if (!next.stopping || stopIntent.value === 'wait' || (next.managementId && next.managementId !== last?.managementId)) {
+        stopIntent.value = undefined
+      }
       state.value = next
       if (lastAddition.value && !undoable.value) {
         if (notice.value === lastAddition.value.message) notice.value = ''
@@ -355,6 +368,7 @@ export function useHost(launchKey: string | null) {
 
   function reset() {
     closePanel()
+    stopIntent.value = undefined
     preview.value = undefined
     delete drafts.quick
     delete drafts.server
@@ -398,7 +412,7 @@ export function useHost(launchKey: string | null) {
     }
     if (changesResources) resourceBase.value = profile
     panel.value = next
-    error.value = ''
+    if (!waitingForExit.value) error.value = ''
   }
 
   function switchAccess(access: Access) {
@@ -674,24 +688,30 @@ export function useHost(launchKey: string | null) {
   // Quit holds the command slot until draining finishes. Escalation must not
   // replace that pending action or take away the transfer controls.
   async function interruptExit() {
-    if (interruptingExit) return
-    interruptingExit = true
+    const attempt = quitAttempt.value
+    if (!attempt) return
+    attempt.interrupting = true
+    error.value = ''
     try {
       await control.command('stop-now', lifetime.signal)
+      if (quitAttempt.value === attempt) stopIntent.value = 'interrupt'
     } catch (reason) {
-      fail(reason)
+      if (quitAttempt.value === attempt) fail(reason)
     } finally {
-      interruptingExit = false
+      attempt.interrupting = false
     }
   }
 
   function stop(now = false) {
+    if (now === true && interruptDisabled.value) return
     if (waitingForExit.value && now === true) return interruptExit()
     if (busy.value || (locked.value && now !== true)) return
     if (!locked.value && state.value?.active && panel.value !== 'stop') return open('stop')
     const action = now === true ? 'stop-now' : 'stop'
     return run(action, async () => {
+      if (action === 'stop' && state.value?.active) stopIntent.value = 'wait'
       await control.command(action, lifetime.signal)
+      if (action === 'stop-now') stopIntent.value = 'interrupt'
       link.value = undefined
       if (panel.value !== 'transfers') closePanel()
       drainStep = 0
@@ -704,8 +724,15 @@ export function useHost(launchKey: string | null) {
       // The active count is only a snapshot. Keep transfer controls available
       // until the server acknowledges that it has finished draining.
       link.value = undefined
+      quitAttempt.value = { interrupting: false }
       panel.value = waitingForExit.value ? 'transfers' : undefined
-      await control.command('quit', lifetime.signal)
+      if (state.value?.running && !locked.value) stopIntent.value = 'wait'
+      try {
+        await control.command('quit', lifetime.signal)
+      } finally {
+        // A late stop-now response must not settle another quit's request.
+        quitAttempt.value = undefined
+      }
       if (lifetime.signal.aborted) return
       exited.value = true
       reset()
@@ -739,7 +766,7 @@ export function useHost(launchKey: string | null) {
 
   return {
     state, storage, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError: connectionAlert, expired, exited,
-    selected, item, pendingResource, sharePath, panel, editing, waitingForExit,
+    selected, item, pendingResource, sharePath, panel, editing, waitingForExit, waitingForTransfers, interruptDisabled,
     acceptPending, ignorePending, offerImport, importCopy, importFiles, importFile, importedPath, notice, undoable, undoAddition,
     refresh, open, discard, fail, switchAccess, selectResource, editResource, saveResource, setHost, setStorage,
     save, start, generateLink, stop, quit, toggleIntegration,
