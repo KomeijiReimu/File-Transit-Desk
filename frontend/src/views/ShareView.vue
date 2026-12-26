@@ -383,8 +383,12 @@ onUnmounted(() => {
                   <small>{{ formatBytes(finishedBytes) }} / {{ formatBytes(totalBytes) }}<template v-if="uploading"> · {{ formatSpeed(currentSpeed) }}</template></small>
                 </div>
                 <div class="upload-progress wide" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
-                <button v-if="validFlag && batchAction" class="primary-btn" type="button" :disabled="uploadBusy" @click="uploadAll">{{ batchAction }}</button>
-                <button v-if="cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="ghost-btn danger" type="button">取消当前上传</button>
+                <div v-if="cancelButton" class="upload-stop">
+                  <small id="share-stop-note">停止后，本轮剩余文件不再上传，已保存的文件会保留。</small>
+                  <button :key="cancelButton.key" v-bind="cancelButton.attrs" class="ghost-btn danger" type="button"
+                    aria-describedby="share-current-file share-stop-note">停止本轮上传</button>
+                </div>
+                <button v-else-if="validFlag && batchAction" class="primary-btn" type="button" :disabled="uploadBusy" @click="uploadAll">{{ batchAction }}</button>
               </div>
             </div>
 
@@ -392,7 +396,7 @@ onUnmounted(() => {
               <li v-for="item in queue" :key="item.id" :data-status="item.status">
                 <AppIcon class="q-icon" :name="item.status === 'success' ? 'check' : item.status === 'error' ? 'alert-triangle' : 'file'" />
                 <div class="q-file">
-                  <strong>{{ item.savedName || item.file.name }}</strong>
+                  <strong :id="item === currentUpload ? 'share-current-file' : undefined">{{ item.savedName || item.file.name }}</strong>
                   <small>
                     {{ formatBytes(item.file.size) }}<template v-if="!allUploaded"> · <span class="q-status">{{
                       item.status === 'queued' ? '待上传'
@@ -411,7 +415,8 @@ onUnmounted(() => {
                 <div class="q-actions">
                   <button v-if="validFlag && item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryItem(item)">重试</button>
                   <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
-                  <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="mini-btn danger" type="button">取消上传</button>
+                  <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="mini-btn danger" type="button"
+                    aria-describedby="share-current-file share-stop-note">停止本轮上传</button>
                   <button v-if="item.status !== 'uploading'" class="mini-btn" :class="{ danger: item.status !== 'success' }" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeItem(item.id)">
                     {{ item.status === 'success' ? '移除记录' : '移除' }}
                   </button>

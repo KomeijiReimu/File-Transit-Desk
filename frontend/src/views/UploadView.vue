@@ -228,7 +228,7 @@ watch(() => route.query, () => {
           <li v-for="item in uploadQueue" :key="item.id" :data-status="item.status">
             <AppIcon class="q-icon" :name="item.status === 'success' ? 'check' : item.status === 'error' ? 'alert-triangle' : 'file'" />
             <div class="q-file">
-              <strong dir="auto">{{ item.savedName || item.file.name }}</strong>
+              <strong :id="item === currentUpload ? 'upload-current-file' : undefined" dir="auto">{{ item.savedName || item.file.name }}</strong>
               <small v-if="item.status === 'success' && item.savedName && item.savedName !== item.file.name">原文件名：<bdi>{{ item.file.name }}</bdi></small>
               <small>{{ item.status === 'success' ? '已保存到' : '保存到' }} <bdi>{{ item.dirName }}{{ item.path ? `/${item.path}` : '' }}</bdi></small>
               <small>
@@ -249,7 +249,8 @@ watch(() => route.query, () => {
             <div class="q-actions">
               <button v-if="item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryUpload(item)">重试</button>
               <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
-              <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="mini-btn danger" type="button">取消上传</button>
+              <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="mini-btn danger" type="button"
+                aria-describedby="upload-current-file upload-stop-note">停止本轮上传</button>
               <button v-if="item.status !== 'uploading'" class="mini-btn" :class="{ danger: item.status !== 'success' }" type="button" :aria-description="item.savedName || item.file.name" :disabled="uploadBusy" @click="removeUpload(item.id)">
                 {{ item.status === 'success' ? '移除记录' : '移除' }}
               </button>
@@ -264,8 +265,12 @@ watch(() => route.query, () => {
             <p v-if="uploading" class="upload-limit-note" role="status">上传期间请勿关闭页面。</p>
           </div>
           <div class="upload-progress wide" :class="{ 'visually-hidden': readyToSend }" role="progressbar" :aria-valuenow="overallProgress" aria-valuemin="0" aria-valuemax="100" aria-label="整体上传进度"><span :style="{ width: `${overallProgress}%` }" /></div>
-          <button v-if="batchAction" class="primary-btn" type="button" :disabled="uploadBusy || !canUpload" @click="uploadAll">{{ batchAction }}</button>
-          <button v-if="cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="ghost-btn danger" type="button">取消当前上传</button>
+          <div v-if="cancelButton" class="upload-stop">
+            <small id="upload-stop-note">停止后，本轮剩余文件不再上传，已保存的文件会保留。</small>
+            <button :key="cancelButton.key" v-bind="cancelButton.attrs" class="ghost-btn danger" type="button"
+              aria-describedby="upload-current-file upload-stop-note">停止本轮上传</button>
+          </div>
+          <button v-else-if="batchAction" class="primary-btn" type="button" :disabled="uploadBusy || !canUpload" @click="uploadAll">{{ batchAction }}</button>
         </div>
         <RouterLink v-else-if="!showHeaderLink && !loading" class="ghost-btn" :to="filesRoute">
           <AppIcon name="folder" :size="18" />返回首页

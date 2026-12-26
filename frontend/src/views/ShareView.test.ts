@@ -75,6 +75,36 @@ describe('ShareView upload lifecycle', () => {
     wrapper.unmount()
   })
 
+  it.each(['.upload-summary .ghost-btn', '[data-status="uploading"] .q-actions button'])(
+    'stops the first file without starting the next one from %s', async selector => {
+      api.publicUpload.mockImplementationOnce((_token, _file, { signal }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('上传已取消。')), { once: true })
+      }))
+      const { wrapper } = await mountShare()
+      try {
+        await selectFiles(wrapper, '第一份.txt', '第二份.txt')
+        await wrapper.get('.upload-summary .primary-btn').trigger('click')
+        await flushPromises()
+        const stop = wrapper.get(selector)
+        expect(stop.text()).toBe('停止本轮上传')
+        expect(stop.attributes('aria-description')).toBe('第一份.txt')
+        expect(stop.attributes('aria-describedby')).toBe('share-current-file share-stop-note')
+        expect(wrapper.get('#share-current-file').text()).toBe('第一份.txt')
+        expect(wrapper.get('#share-stop-note').text()).toBe('停止后，本轮剩余文件不再上传，已保存的文件会保留。')
+        expect(wrapper.find('.upload-summary .primary-btn').exists()).toBe(false)
+        await stop.trigger('click')
+        expect(api.publicUpload.mock.calls[0][2].signal.aborted).toBe(true)
+        await flushPromises()
+        expect(api.publicUpload.mock.calls.map(([, file]) => file.name)).toEqual(['第一份.txt'])
+        expect(wrapper.get('[data-status="error"] strong').text()).toBe('第一份.txt')
+        expect(wrapper.get('[data-status="queued"] strong').text()).toBe('第二份.txt')
+        expect(wrapper.find('.upload-stop').exists()).toBe(false)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it('ignores old summary and row cancellation buttons after retrying the same file', async () => {
     let failFirst!: (reason: Error) => void
     api.publicUpload.mockImplementationOnce(() => new Promise((_, reject) => { failFirst = reject }))
@@ -87,8 +117,8 @@ describe('ShareView upload lifecycle', () => {
       await wrapper.get('.primary-btn').trigger('click')
       const old = wrapper.get<HTMLButtonElement>('.upload-summary .ghost-btn')
       const oldRow = wrapper.get<HTMLButtonElement>('[data-status="uploading"] .q-actions button')
-      expect(old.text()).toBe('取消当前上传')
-      expect(oldRow.text()).toBe('取消上传')
+      expect(old.text()).toBe('停止本轮上传')
+      expect(oldRow.text()).toBe('停止本轮上传')
       await old.trigger('pointerdown')
       failFirst(new Error('上传失败'))
       await flushPromises()
@@ -96,8 +126,11 @@ describe('ShareView upload lifecycle', () => {
       await flushPromises()
 
       const retry = wrapper.get<HTMLButtonElement>('.upload-summary .ghost-btn')
+      const retryRow = wrapper.get<HTMLButtonElement>('[data-status="uploading"] .q-actions button')
       expect(retry.element).not.toBe(old.element)
+      expect(retryRow.element).not.toBe(oldRow.element)
       expect(retry.attributes('aria-description')).toBe('再次上传.txt')
+      expect(retryRow.attributes('aria-description')).toBe('再次上传.txt')
       const { signal } = api.publicUpload.mock.calls[1][2]
       old.element.click()
       oldRow.element.click()

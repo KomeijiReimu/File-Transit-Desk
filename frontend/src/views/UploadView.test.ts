@@ -302,6 +302,37 @@ describe('UploadView upload identity lifecycle', () => {
     wrapper.unmount()
   })
 
+  it.each(['.upload-summary .ghost-btn', '[data-status="uploading"] .q-actions button'])(
+    'stops the first file without starting the next one from %s', async selector => {
+      apiMocks.uploadByLease.mockImplementationOnce((_lease, _file, { signal }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(new ApiError('上传已取消。', 0, { aborted: true })), { once: true })
+      }))
+      const wrapper = await mountView()
+      try {
+        await addFiles(wrapper, ['第一份.txt', '第二份.txt'])
+        await button(wrapper, '开始上传').trigger('click')
+        await flushPromises()
+        const stop = wrapper.get(selector)
+        expect(stop.text()).toBe('停止本轮上传')
+        expect(stop.attributes('aria-description')).toBe('第一份.txt')
+        expect(stop.attributes('aria-describedby')).toBe('upload-current-file upload-stop-note')
+        expect(wrapper.get('#upload-current-file').text()).toBe('第一份.txt')
+        expect(wrapper.get('#upload-stop-note').text()).toBe('停止后，本轮剩余文件不再上传，已保存的文件会保留。')
+        expect(wrapper.find('.upload-summary .primary-btn').exists()).toBe(false)
+        await stop.trigger('click')
+        expect(apiMocks.uploadByLease.mock.calls[0][2].signal.aborted).toBe(true)
+        await flushPromises()
+        expect(apiMocks.createUploadLease.mock.calls.map(([request]) => request.fileName)).toEqual(['第一份.txt'])
+        expect(apiMocks.uploadByLease).toHaveBeenCalledOnce()
+        expect(wrapper.get('[data-status="error"] strong').text()).toBe('第一份.txt')
+        expect(wrapper.get('[data-status="queued"] strong').text()).toBe('第二份.txt')
+        expect(wrapper.find('.upload-stop').exists()).toBe(false)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it('does not redirect a pending cancel click to the next upload', async () => {
     const first = deferred<{ ok: boolean }>()
     const second = deferred<{ ok: boolean }>()
@@ -311,17 +342,20 @@ describe('UploadView upload identity lifecycle', () => {
       await addFiles(wrapper, ['第一份.txt', '第二份.txt'])
       await button(wrapper, '开始上传').trigger('click')
       await flushPromises()
-      const old = button(wrapper, '取消当前上传')
-      const oldRow = button(wrapper, '取消上传')
+      const old = wrapper.get<HTMLButtonElement>('.upload-summary .ghost-btn')
+      const oldRow = wrapper.get<HTMLButtonElement>('[data-status="uploading"] .q-actions button')
       expect(old.attributes('aria-description')).toBe('第一份.txt')
       expect(oldRow.attributes('aria-description')).toBe('第一份.txt')
       await old.trigger('pointerdown')
       first.resolve({ ok: true })
       await flushPromises()
 
-      const current = button(wrapper, '取消当前上传')
+      const current = wrapper.get<HTMLButtonElement>('.upload-summary .ghost-btn')
+      const currentRow = wrapper.get<HTMLButtonElement>('[data-status="uploading"] .q-actions button')
       expect(current.element).not.toBe(old.element)
+      expect(currentRow.element).not.toBe(oldRow.element)
       expect(current.attributes('aria-description')).toBe('第二份.txt')
+      expect(currentRow.attributes('aria-description')).toBe('第二份.txt')
       const { signal } = apiMocks.uploadByLease.mock.calls[1][2]
       old.element.click()
       oldRow.element.click()

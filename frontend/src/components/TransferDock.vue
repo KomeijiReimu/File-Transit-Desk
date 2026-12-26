@@ -95,8 +95,8 @@ watchEffect(() => {
         <div class="dock-row">
           <strong role="status">{{ status }}</strong>
           <span>已上传 {{ finishedCount }} / {{ queue.length }}</span>
-          <AppIcon name="chevron-down" :size="15" class="dock-disclosure" />
         </div>
+        <AppIcon name="chevron-down" :size="19" class="dock-disclosure" />
         <bdi v-if="currentUpload" class="dock-filename" aria-live="polite" aria-atomic="true">{{ currentUpload.file.name }}</bdi>
         <div v-if="active || complete" class="dock-row dock-progress">
           <span class="dock-progress-label" aria-hidden="true">总进度</span>
@@ -106,20 +106,20 @@ watchEffect(() => {
           <span class="dock-percent" aria-hidden="true">{{ expanded ? '' : `${progress}%` }}</span>
         </div>
       </div>
-      <button v-if="cancelButton" :key="cancelButton.key" v-bind="askCancel" type="button" class="dock-action dock-cancel" aria-label="取消当前上传" aria-haspopup="dialog">取消</button>
+      <button v-if="cancelButton" :key="cancelButton.key" v-bind="askCancel" type="button" class="dock-action dock-cancel" aria-label="停止本轮上传" aria-haspopup="dialog">停止本轮</button>
       <button v-else-if="!active" type="button" class="dock-action" aria-label="关闭上传浮窗" @click="dismiss"><AppIcon name="close" :size="18" /></button>
     </div>
 
-    <dialog ref="sheet" class="dock-sheet" aria-labelledby="dock-heading" @cancel.prevent="back" @click.self="back">
+    <dialog ref="sheet" class="dock-sheet" aria-labelledby="dock-heading" :aria-describedby="pendingCancel ? 'dock-stop-detail' : undefined" @cancel.prevent="back" @click.self="back">
       <div v-if="pendingCancel" class="dock-sheet-body">
-        <header><h2 id="dock-heading">取消当前上传？</h2></header>
-        <div class="dock-scroll">
+        <header><h2 id="dock-heading">停止本轮上传？</h2></header>
+        <div id="dock-stop-detail" class="dock-scroll">
           <strong><bdi>{{ pendingCancel.attrs['aria-description'] }}</bdi></strong>
-          <p>取消后，本轮上传将停止。已保存的文件不受影响。</p>
+          <p>当前文件将停止上传，本轮不再上传后续文件。已保存的文件不会被删除。</p>
         </div>
         <footer>
           <button type="button" class="ghost-btn" autofocus @click="back">继续上传</button>
-          <button type="button" class="primary-btn danger" @click="confirmCancel">确认取消</button>
+          <button type="button" class="primary-btn danger" @click="confirmCancel">确认停止</button>
         </footer>
       </div>
       <div v-else-if="expanded" class="dock-sheet-body">
@@ -146,7 +146,7 @@ watchEffect(() => {
               <small v-if="item === currentUpload && currentSpeed >= 1">{{ formatSpeed(currentSpeed) }}</small>
               <small v-if="item.dirName">保存到 {{ item.dirName }}/{{ item.path }}</small>
               <small v-if="item.error" class="field-error">{{ item.error }}</small>
-              <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="askCancel" type="button" class="ghost-btn danger">取消当前上传</button>
+              <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="askCancel" type="button" class="ghost-btn danger">停止本轮上传</button>
               <button v-else-if="item.status === 'error'" class="ghost-btn" type="button" :aria-description="item.file.name" :disabled="active" @click="retry(item)">重试</button>
               <button v-else-if="item.status === 'unknown' && item.operationToken" class="ghost-btn" type="button" :aria-description="item.file.name" :disabled="active" @click="recheck(item)">查询结果</button>
             </li>
@@ -162,7 +162,7 @@ watchEffect(() => {
 </template>
 
 <style scoped>
-.transfer-dock { width: min(100%, 414px); min-width: 0; }
+.transfer-dock { width: min(100%, 414px); min-width: 0; container: upload-dock / inline-size; }
 .dock-peek {
   --ft-radius: 20px; --ft-glass: var(--glass-strong);
   position: relative; display: grid; align-items: center; grid-template-columns: 34px minmax(0, 1fr) auto;
@@ -174,15 +174,16 @@ watchEffect(() => {
 .dock-open:active { scale: none; }
 .dock-action { display: grid; place-items: center; position: relative; z-index: 2; min-height: 44px; min-width: 44px; border-radius: 14px; }
 .dock-action:hover, .dock-open:hover { background: var(--tint); }
-.dock-cancel { color: var(--danger); font-weight: 600; }
+.dock-cancel { padding-inline: .4em; color: var(--danger); font-weight: 600; }
 .dock-icon {
   display: grid; width: 34px; height: 34px; place-items: center; border-radius: 50%; color: var(--on-primary);
   background: var(--ft-fill); box-shadow: inset 0 1px 2px #ffffff91, 0 5px 14px -5px #414dd89c;
 }
-.dock-info { min-width: 0; display: grid; gap: 2px; grid-template-columns: minmax(0, 1fr); }
+.dock-info { min-width: 0; display: grid; gap: 2px 4px; grid-template-columns: minmax(0, 1fr) auto; }
+.dock-filename, .dock-info .dock-progress { grid-column: 1 / -1; }
 .dock-row, .dock-total { display: flex; align-items: center; gap: 2px 8px; flex-wrap: wrap; color: var(--quiet); }
 .dock-row strong, .dock-total strong { font-size: .92rem; color: var(--ink); overflow-wrap: anywhere; }
-.dock-disclosure { margin-left: auto; transform: rotate(180deg); }
+.dock-disclosure { align-self: center; color: var(--brand); transform: rotate(180deg); }
 .dock-filename {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   white-space: pre-wrap; overflow: hidden; overflow-wrap: anywhere; font-size: .89rem;
@@ -218,7 +219,12 @@ watchEffect(() => {
 }
 @media (max-width: 360px) {
   .dock-peek { gap: 6px; padding-inline: 9px 4px; }
-  .dock-disclosure { display: none; }
+}
+/* At larger text sizes, reclaim the decorative icon's space before wrapping the file and progress. */
+@container upload-dock (max-width: 17em) {
+  .dock-peek { grid-template-columns: minmax(0, 1fr) auto; }
+  .dock-icon { display: none; }
+  .dock-cancel { max-width: 3em; }
 }
 @media (max-height: 465px) {
   .dock-peek { padding-block: 3px; }
