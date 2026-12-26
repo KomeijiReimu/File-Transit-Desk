@@ -735,7 +735,10 @@ function canInspectDirectory(dir: DirectoryInfo) {
 }
 
 function resourcePermissionLabel(dir: DirectoryInfo) {
-  if (directDownload.value?.id === dir.id && directDownload.value.resourceVersion === dir.resourceVersion) return '正在准备下载…'
+  if (directDownload.value && canDownloadLocation(dir)) {
+    return directDownload.value.id === dir.id && directDownload.value.resourceVersion === dir.resourceVersion
+      ? '正在准备下载…' : '请稍后下载'
+  }
   const upload = permitsUpload(dir)
   const download = permitsDownload(dir)
   if (upload && download) return '可发送和下载'

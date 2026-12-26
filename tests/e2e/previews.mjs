@@ -50,6 +50,8 @@ export async function homeDownloads(page, desk, root, shot, record) {
   let firstDownload
   try {
     await Promise.all([page.waitForRequest(endpoint), tap(first)])
+    await button(home, `打开 ${files[0].name}`).getByText('正在准备下载…', { exact: true }).waitFor()
+    await button(home, `打开 ${files[1].name}`).getByText('请稍后下载', { exact: true }).waitFor()
     assert(await first.isDisabled() && await second.isDisabled())
     // A normal locator.tap() waits for the disabled button to be enabled again.
     // Tap its actual centre while the first lease is still outstanding instead.
@@ -61,8 +63,6 @@ export async function homeDownloads(page, desk, root, shot, record) {
     })
     assert(point)
     await page.touchscreen.tap(point.x, point.y)
-    await button(home, `打开 ${files[0].name}`).getByText('正在准备下载…', { exact: true }).waitFor()
-    await button(home, `打开 ${files[1].name}`).getByText('可下载', { exact: true }).waitFor()
     assert.equal(await first.getAttribute('aria-description'), '正在准备下载…')
     assert.equal(await second.getAttribute('aria-description'), '正在准备另一项下载，请稍候。')
     await shot(page, 'visitor-home-pending', { fullPage: false })

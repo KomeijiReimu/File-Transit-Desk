@@ -334,7 +334,7 @@ describe('FilesView file actions', () => {
           expect(wrapper.get(action).attributes('aria-description')).toBe('正在准备下载…')
           expect(wrapper.get(secondAction).attributes('aria-description')).toBe('正在准备另一项下载，请稍候。')
           expect(wrapper.get('[aria-label="打开 合影.jpg"] small').text()).toBe('正在准备下载…')
-          expect(wrapper.get('[aria-label="打开 风景.jpg"] small').text()).toBe('可下载')
+          expect(wrapper.get('[aria-label="打开 风景.jpg"] small').text()).toBe('请稍后下载')
           expect(wrapper.text().match(/正在准备下载/g)).toHaveLength(1)
           expect(wrapper.get('[aria-label="打开 风景.jpg"]').attributes('disabled')).toBeUndefined()
         }
