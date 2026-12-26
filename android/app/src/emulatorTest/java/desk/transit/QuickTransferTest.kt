@@ -16,6 +16,7 @@ import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -87,7 +88,7 @@ class QuickTransferTest {
     private enum class Phase {
         READY, SCREENSHOT, IMPORT, START, HEALTH, QUICK_GUARD, OLD_TOKEN, UPLOAD_TOKEN,
         RAW_LEASE, RAW_UPLOAD, RAW_VALIDATE, RAW_RECEIPT, RAW_FAILURE_RECEIPT, MULTIPART, INBOX, DOWNLOAD_TOKEN, DOWNLOAD_LEASE,
-        DOWNLOAD, INBOX_UI, STOP_UI, STOP_NOTIFICATION, STOPPED, GOROUTINES,
+        DOWNLOAD, INBOX_UI, STOP_UI, STOP_NOTIFICATION, STOPPED, GOROUTINES, STOP_IMPORT,
         PAUSE_OPEN, PAUSE_LEASE, PAUSE_SEND, PAUSE_REGISTER, DRAIN, CONFIRM_CANCEL,
         SHARE_SEND, SHARE_PENDING, SHARE_CONFIRM, SHARE_COPY, SHARE_CLEANUP,
         EXPORT_PICK, EXPORT_BYTES, EXPORT_CLEANUP, PENDING_EXPORTS, PENDING_SCREEN, PENDING_SETTINGS, PENDING_CLEAR,
@@ -95,6 +96,8 @@ class QuickTransferTest {
         NETWORK, VISITOR_SCREEN, INBOX_SCREEN, ACTIVITY, FILE_CONTROLS, SHARE_INCOMING, SAF_FOLDER, VISITOR_CHAT,
         LOOPBACK_UI, LOCAL_LINK, DARK_MODE, RESTORE_THEME, IMPORT_PROGRESS, IMPORT_CANCEL, IMPORT_CLEANUP,
     }
+
+    private enum class NetworkStep { BUTTON, LOOPBACK, AUTO, RESTORE, CARD }
 
     private enum class Failure {
         HTTP_400_FORMAT, HTTP_400_STREAM, HTTP_400_READ, HTTP_400_SIZE, HTTP_400,
@@ -385,19 +388,42 @@ class QuickTransferTest {
     }
 
     private fun checkDarkPixels(image: Bitmap) {
-        // Sample the actual app, excluding system bars. A selected radio button
-        // alone does not prove that the captured window adopted the dark palette.
+        // A sparse grid can miss all the text on a dimmed sheet. Sample the
+        // captured pixels, not the theme preference, and exclude system bars.
         val pixels = checkNotNull(image.copy(Bitmap.Config.ARGB_8888, false))
         try {
-            var dark = 0
-            var bright = 0
-            for (row in 2..17) for (col in 1..19) {
-                val color = pixels.getPixel(pixels.width * col / 20, pixels.height * row / 20)
-                val level = (Color.red(color) * 3 + Color.green(color) * 6 + Color.blue(color)) / 10
-                if (level < 115) dark++
-                if (level > 145) bright++
+            val row = IntArray(pixels.width)
+            fun checkRegion(area: String, bounds: Rect) {
+                check(Rect(0, 0, pixels.width, pixels.height).contains(bounds) && !bounds.isEmpty)
+                var total = 0
+                var dark = 0
+                var bright = 0
+                for (y in bounds.top until bounds.bottom step 4) {
+                    pixels.getPixels(row, 0, pixels.width, 0, y, pixels.width, 1)
+                    for (x in bounds.left until bounds.right step 4) {
+                        val color = row[x]
+                        val level = (Color.red(color) * 3 + Color.green(color) * 6 + Color.blue(color)) / 10
+                        total++
+                        if (level < 115) dark++
+                        if (level > 145) bright++
+                    }
+                }
+                report.appendText("cycle=$cycle phase=$currentPhase area=$area total=$total dark=$dark bright=$bright\n")
+                check(total > 0 && dark * 5 >= total * 3 && bright * 1000 >= total)
             }
-            check(dark > 180 && bright > 0)
+            checkRegion("CONTENT", Rect(pixels.width / 20, pixels.height / 10,
+                pixels.width * 19 / 20, pixels.height * 9 / 10))
+            // Check the list itself, excluding the dimmed inbox behind the dialog.
+            if (currentPhase == Phase.PENDING_SCREEN) {
+                val list = ui.onNodeWithTag("pending-export-list").assertIsDisplayed().fetchSemanticsNode()
+                val bounds = ui.runOnIdle {
+                    val origin = list.positionOnScreen
+                    val x = origin.x.toInt()
+                    val y = origin.y.toInt()
+                    Rect(x, y, x + list.size.width, y + list.size.height)
+                }
+                checkRegion("PENDING_LIST", bounds)
+            }
         } finally {
             pixels.recycle()
         }
@@ -852,7 +878,7 @@ class QuickTransferTest {
         step(Phase.IMPORT_PROGRESS) {
             check(before.canImport && before.running && before.importProgress == null)
             check(desk.includePicked(listOf(ImportFixtureProvider.source), before.importTarget))
-            val pipe = ImportFixtureProvider.writer.get(10, TimeUnit.SECONDS)
+            val pipe = checkNotNull(ImportFixtureProvider.writers.poll(10, TimeUnit.SECONDS))
             ParcelFileDescriptor.AutoCloseOutputStream(pipe).use { source ->
                 await { state.importProgress?.phase == ImportPhase.Copying }
                 val task = checkNotNull(state.importProgress)
@@ -892,6 +918,27 @@ class QuickTransferTest {
             ui.onNode(hasText(Folder.Files.label) and hasClickAction()).performClick()
             cabinetList().performScrollToIndex(0)
         }
+    }
+
+    // Keep a provider read pending while the notification stops the host. A
+    // failure at the publication gate after EOF would not prove cancellation.
+    private fun stopWhileImporting() = step(Phase.STOP_IMPORT) {
+        val before = state
+        val outbox = File(app.filesDir.canonicalFile, "transit/outbox")
+        fun directories() = checkNotNull(outbox.listFiles()).toSet()
+        val original = directories()
+        check(before.running && desk.includePicked(listOf(ImportFixtureProvider.source), before.importTarget))
+        val pipe = checkNotNull(ImportFixtureProvider.writers.poll(10, TimeUnit.SECONDS))
+        ParcelFileDescriptor.AutoCloseOutputStream(pipe).use { source ->
+            source.write(ByteArray(4096))
+            await { (directories() - original).singleOrNull()?.resolve(ImportFixtureProvider.NAME)?.length() == 4096L }
+            val task = checkNotNull(state.importProgress)
+            check(task.phase == ImportPhase.Copying && !task.signal.isCanceled)
+            step(Phase.STOP_NOTIFICATION) { checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent).send() }
+            await { task.signal.isCanceled }
+        }
+        await { !state.importing }
+        check(state.files == before.files && directories() == original)
     }
 
     private fun checkSharedCopy() {
@@ -1145,6 +1192,8 @@ class QuickTransferTest {
 
     @Test fun quickTransfer() {
         check(report.createNewFile())
+        // Private receipt only. The runner never publishes a PID or raw logs.
+        report.appendText("process=${android.os.Process.myPid()}\n")
         step(Phase.READY) {
             // Only the emulator fixture stays awake. Keep all foreground checks
             // before and after capture, even if another window takes focus.
@@ -1161,13 +1210,19 @@ class QuickTransferTest {
             report.appendText("sqlite=$version\nloopback_without_nearby_permission=true\n")
         }
         step(Phase.NETWORK) {
+            fun mark(part: NetworkStep) = report.appendText("cycle=0 phase=NETWORK networkStep=$part\n")
+            mark(NetworkStep.BUTTON)
             ui.onNodeWithText("开启共享").assertIsDisplayed().assertIsEnabled()
+            mark(NetworkStep.LOOPBACK)
             desk.setNetwork("127.0.0.1", 17878)
             await { state.canStart && state.host == "127.0.0.1" && !state.autoHost }
+            mark(NetworkStep.AUTO)
             desk.setNetwork("", 17879)
             await { state.canStart && state.autoHost && state.port == 17879 && state.host != "127.0.0.1" }
+            mark(NetworkStep.RESTORE)
             desk.setNetwork("127.0.0.1", 17878)
             await { state.canStart && state.host == "127.0.0.1" && !state.autoHost && state.port == 17878 }
+            mark(NetworkStep.CARD)
             checkNoQrWhileVisible(hasText("开启后仅本机可访问")) {
                 ui.onNodeWithText("开启共享").assertIsDisplayed().assertIsEnabled()
                 ui.onNodeWithText("开启后仅本机可访问").assertIsDisplayed()
@@ -1255,7 +1310,7 @@ class QuickTransferTest {
                 if (round % 2 == 0) step(Phase.STOP_UI) {
                     ui.onNodeWithText("停止共享").assertIsEnabled().performClick()
                     if (round == 2) ui.onNodeWithText("等待传输完成").assertIsEnabled().performClick()
-                } else step(Phase.STOP_NOTIFICATION) {
+                } else if (round == 3) stopWhileImporting() else step(Phase.STOP_NOTIFICATION) {
                     checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent).send()
                 }
                 if (round == 2) cancelDuringDrain()

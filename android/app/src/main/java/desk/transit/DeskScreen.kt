@@ -72,7 +72,7 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
         val connection: @Composable () -> Unit = {
             ConnectionCard(state, actions, network = { settings = SettingsPage.Network },
                 stop = {
-                    if (state.active > 0) stopping = true else actions.stop(owner)
+                    if (state.active > 0 || state.importProgress?.canCancel == true) stopping = true else actions.stop(owner)
                 },
                 copy = { value ->
                     val copied = copyLink(context, value)
@@ -163,6 +163,8 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                 DeskButton("继续上传", Modifier.fillMaxWidth(), style = ButtonStyle.Quiet) { cancelId = null }
             }
             stopping && state.running && !state.stopping -> DeskSheet("停止共享？", dismiss = { stopping = false }) {
+                val copying = state.importProgress?.canCancel == true
+                if (copying) Hint("停止共享时，尚未加入共享的文件会取消导入。")
                 if (state.active > 0) {
                     Hint("立即停止会中断 ${state.active} 项传输。")
                     DeskButton("等待传输完成", Modifier.fillMaxWidth(), enabled = !state.busy) {
@@ -170,7 +172,7 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                         tab = Folder.Transfers
                         actions.stop(owner)
                     }
-                } else Hint("传输已完成，可以停止共享。")
+                } else if (!copying && !state.importing) Hint("当前没有进行中的传输。")
                 DeskButton("立即停止", Modifier.fillMaxWidth(), style = ButtonStyle.Warning, enabled = !state.busy) {
                     stopping = false
                     actions.stopNow(owner)

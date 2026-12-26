@@ -6,14 +6,14 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
-import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ArrayBlockingQueue
 
 // Only installed by -PemulatorTest=true. The instrumentation owns the write
 // end so a real content read stays pending until the user presses Cancel.
 class ImportFixtureProvider : ContentProvider() {
     companion object {
         val source: Uri = Uri.parse("content://desk.transit.importfixture/large")
-        val writer = CompletableFuture<ParcelFileDescriptor>()
+        val writers = ArrayBlockingQueue<ParcelFileDescriptor>(1)
         const val NAME = "旅行视频.mp4"
         const val SIZE = 16L * 1024 * 1024
     }
@@ -33,9 +33,9 @@ class ImportFixtureProvider : ContentProvider() {
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        require(uri == source && mode == "r" && !writer.isDone)
+        require(uri == source && mode == "r")
         val pipe = ParcelFileDescriptor.createPipe()
-        check(writer.complete(pipe[1]))
+        check(writers.offer(pipe[1]))
         return pipe[0]
     }
 }

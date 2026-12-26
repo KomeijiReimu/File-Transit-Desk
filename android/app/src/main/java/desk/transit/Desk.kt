@@ -386,7 +386,7 @@ class Desk(private val app: Application) {
             else -> available.firstOrNull { it != LOOPBACK }.orEmpty()
         }
         val issue = if (root.getBoolean("running")) networkIssue(host, available) else null
-        if (issue != null) client.stop() // Serialized with Start and Stop by operations.
+        if (issue != null) stopHost()
         val running = root.getBoolean("running") && issue == null
         val stopping = root.getBoolean("stopping") || issue != null
         val chat = settings.optBoolean("visitorChat")
@@ -446,6 +446,10 @@ class Desk(private val app: Application) {
                 messages = emptyList(), managementId = null) }
             return
         }
+        // Also handle a listener that stopped independently. Cancel before
+        // releasing its owner, never an offline import that starts afterward.
+        val observed = current.value
+        if (observed.stopping) observed.importProgress?.let { cancelImport(it.id) }
         if (releaseOwner != null) current.update { it.releaseIfStopped(releaseOwner) }
     }
 
@@ -584,12 +588,19 @@ class Desk(private val app: Application) {
         }
     }
 
+    // Serialized with Start and publication by operations. Once Stop succeeds,
+    // cancellation must not depend on a subsequent status read succeeding.
+    private fun stopHost(immediate: Boolean = false) {
+        if (immediate) client.stopNow() else client.stop()
+        current.value.importProgress?.let { cancelImport(it.id) }
+    }
+
     // Capture ownership before dispatch. A delayed command must not stop the next host.
     fun stop(owner: String?, release: Boolean = false, immediate: Boolean = false) = scope.launch {
         if (owner == null) return@launch
         change(owner, release) {
             dismissLink()
-            if (immediate) client.stopNow() else client.stop()
+            stopHost(immediate)
         }
         // While alive, TransferService polls the host. After destruction this
         // job keeps draining uploads cancellable, even across failed reads.
@@ -599,7 +610,7 @@ class Desk(private val app: Application) {
             delay(retryMs)
             operations.withLock {
                 if (current.value.serviceId != owner) return@launch
-                if (current.value.ready && current.value.running) runCatching { client.stop() }
+                if (current.value.ready && current.value.running) runCatching { stopHost() }
                 observe(owner)
                 retryMs = if (current.value.ready && current.value.draining) 500L else minOf(8000L, retryMs * 2)
             }

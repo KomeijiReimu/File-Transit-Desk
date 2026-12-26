@@ -38,7 +38,7 @@ timeout 6m adb shell am instrument -w -r -e acceptanceRun "$run" desk.transit.te
 # from a previous app run or arbitrary assets from the device.
 visitor='SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS|IMPORT_CANCEL|IMPORT_CLEANUP|LOOPBACK_UI|LOCAL_LINK|VISIT|ACTIVITY|PASSWORD|OPEN_ACCESS|LIMITS|LIVE_FILES|FILE_CONTROLS|VISITOR_CHAT'
 extra='SHARE_SEND|SHARE_PENDING|SHARE_CONFIRM|SHARE_COPY|SHARE_CLEANUP|EXPORT_PICK|EXPORT_BYTES|EXPORT_CLEANUP|LEGACY_INBOX|IMMEDIATE_STOP|STOPPED|DARK_MODE|INBOX_SCREEN|PENDING_EXPORTS|PENDING_SCREEN|PENDING_SETTINGS|PENDING_CLEAR|RESTORE_THEME|SHARE_INCOMING|SAF_FOLDER'
-phases="READY|NETWORK|IMPORT|START|HEALTH|QUICK_GUARD|OLD_TOKEN|UPLOAD_TOKEN|RAW_LEASE|RAW_UPLOAD|RAW_VALIDATE|RAW_RECEIPT|RAW_FAILURE_RECEIPT|MULTIPART|INBOX|DOWNLOAD_TOKEN|DOWNLOAD_LEASE|DOWNLOAD|INBOX_UI|STOP_UI|STOP_NOTIFICATION|STOPPED|GOROUTINES|PAUSE_OPEN|PAUSE_LEASE|PAUSE_SEND|PAUSE_REGISTER|DRAIN|CONFIRM_CANCEL|$visitor|$extra"
+phases="READY|NETWORK|IMPORT|START|HEALTH|QUICK_GUARD|OLD_TOKEN|UPLOAD_TOKEN|RAW_LEASE|RAW_UPLOAD|RAW_VALIDATE|RAW_RECEIPT|RAW_FAILURE_RECEIPT|MULTIPART|INBOX|DOWNLOAD_TOKEN|DOWNLOAD_LEASE|DOWNLOAD|INBOX_UI|STOP_UI|STOP_NOTIFICATION|STOP_IMPORT|STOPPED|GOROUTINES|PAUSE_OPEN|PAUSE_LEASE|PAUSE_SEND|PAUSE_REGISTER|DRAIN|CONFIRM_CANCEL|$visitor|$extra"
 failures='HTTP_400_FORMAT|HTTP_400_STREAM|HTTP_400_READ|HTTP_400_SIZE|HTTP_400|HTTP_401|HTTP_403|HTTP_404|HTTP_409|HTTP_411|HTTP_413|HTTP_429|HTTP_5XX|HTTP_OTHER|NETWORK_TIMEOUT|UI_TIMEOUT|IO|PERMISSION|JSON|ASSERTION|UNEXPECTED|ARGUMENT|MISSING_ITEM|STATE_TIMEOUT|PROVIDER|INTERRUPTED'
 probes='SPACE_BYTES|DIRECTORY|CREATE|WRITE|CHMOD|HARDLINK|CLOSE|REMOVE_LINK|REMOVE_FILE|REMOVE_DIR'
 states='READY|UPLOADING|COMMITTING|COMPLETED|FAILED|CANCELLED|UNKNOWN|UNAVAILABLE'
@@ -51,7 +51,7 @@ collect_capture() {
   grep -Fxq "cycle=$cycle phase=$phase ok" acceptance/checks.txt || return 1
   receipt=$(grep -aEx "capture=$run:$cycle:$name:[0-9a-f]{64}" "$result.report") || return 1
   [[ $receipt != *$'\n'* ]] || return 1
-  adb exec-out run-as desk.transit cat "files/acceptance-$run-$name.png" > "$result.png" 2>/dev/null || return 1
+  timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-$name.png" > "$result.png" 2>/dev/null || return 1
   checksum=$(sha256sum "$result.png") || return 1
   [[ ${checksum%% *} == "${receipt##*:}" && $(file -b --mime-type "$result.png") == image/png ]] || return 1
   cp -- "$result.png" "acceptance/$name.png"
@@ -61,12 +61,14 @@ collect_capture() {
 # assertion failed. Collecting evidence must never replace the runner failure.
 report_ok=false
 captures_ok=true
-if adb exec-out run-as desk.transit cat "files/acceptance-$run-checks.txt" > "$result.report" 2>/dev/null &&
+if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-checks.txt" > "$result.report" 2>/dev/null &&
   grep -aEx -e "cycle=[0-5] phase=($phases) (started|ok|failed=($failures)|http=(0|[1-5][0-9]{2})|state=($states))" \
     -e "cycle=5 phase=(DARK_MODE|RESTORE_THEME) theme=($theme)" \
+    -e 'cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN) area=(CONTENT|PENDING_LIST) total=[0-9]{1,8} dark=[0-9]{1,8} bright=[0-9]{1,8}' \
     -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
     -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|OTHER|APP) awake=$bool locked=$bool" \
     -e 'cycle=1 phase=LIVE_FILES liveStep=(CREATE|WRITE|STALE|SELECT|AWAIT_FILE|LINK|REMOVE|CLEANUP|CLEANED)' \
+    -e 'cycle=0 phase=NETWORK networkStep=(BUTTON|LOOPBACK|AUTO|RESTORE|CARD)' \
     -e "cycle=[1-5] phase=STOPPED stopStep=($stop_steps)" \
     -e "cycle=[1-5] phase=STOPPED running=$bool stopping=$bool busy=$bool owned=$bool canStart=$bool error=$bool" \
     -e "cycle=[1-5] phase=STOPPED (notification|serviceGone)=$bool" \
@@ -86,6 +88,24 @@ fi
 event=NO_FAILURE_MARKER
 if grep -aqE '^INSTRUMENTATION_RESULT: shortMsg=Process crashed\.?[[:space:]]*$' "$result"; then
   event=PROCESS_CRASH
+  # This emulator's crash buffer may contain arbitrary exception messages.
+  # Only export fixed categories and allowlisted app source positions, scoped
+  # to the process that created this run's private receipt. Never log the PID.
+  pid=$(grep -aEx 'process=[1-9][0-9]{0,8}' "$result.report" 2>/dev/null || :)
+  if [[ $pid =~ ^process=([1-9][0-9]{0,8})$ ]]; then
+    timeout 10s adb logcat -d -b crash -v raw --pid="${BASH_REMATCH[1]}" 2>/dev/null |
+      awk '
+        /^FATAL EXCEPTION: / { kind="JAVA" }
+        /^Fatal signal [0-9]+ / { kind="NATIVE" }
+        /^(Caused by: )?(java\.lang\.|android\.os\.)(IllegalStateException|IllegalArgumentException|SecurityException|NullPointerException|OutOfMemoryError|StackOverflowError|NoSuchMethodError|UnsatisfiedLinkError|RuntimeException|DeadObjectException)(:|$)/ {
+          sub(/^Caused by: /, ""); sub(/:.*/, ""); category=$0
+        }
+        /^[[:space:]]+at desk\.transit\./ && match($0, /\((Desk|DeskCabinet|DeskScreen|MainActivity|TransferService|PrivateFiles|QuickTransferTest)\.kt:[1-9][0-9]*\)/) && RLENGTH <= 32 && !frame {
+          frame=substr($0, RSTART+1, RLENGTH-2)
+        }
+        END { if (kind) print "phase=INSTRUMENTATION crash=" kind, "category=" (category ? category : "UNKNOWN"), "frame=" (frame ? frame : "UNKNOWN") }
+      ' | tee -a acceptance/checks.txt || :
+  fi
 elif grep -aqE '^INSTRUMENTATION_STATUS_CODE: -1[[:space:]]*$' "$result"; then
   event=TEST_ERROR
 elif grep -aqE '^INSTRUMENTATION_STATUS_CODE: -2[[:space:]]*$' "$result"; then
@@ -113,7 +133,9 @@ done
 for phase in PAUSE_OPEN PAUSE_LEASE PAUSE_SEND PAUSE_REGISTER STOP_UI DRAIN CONFIRM_CANCEL STOPPED; do
   grep -Fxq "cycle=3 phase=$phase ok" acceptance/checks.txt || fail "$phase" MISSING
 done
-grep -Fxq 'cycle=4 phase=START ok' acceptance/checks.txt || fail START MISSING
+for phase in START STOP_NOTIFICATION STOP_IMPORT STOPPED; do
+  grep -Fxq "cycle=4 phase=$phase ok" acceptance/checks.txt || fail "$phase" MISSING
+done
 grep -Fxq 'completed=5' acceptance/checks.txt || fail REPORT INCOMPLETE
 for phase in ${extra//|/ }; do
   grep -Fxq "cycle=5 phase=$phase ok" acceptance/checks.txt || fail "$phase" MISSING
