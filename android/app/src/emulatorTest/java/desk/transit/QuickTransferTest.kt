@@ -33,6 +33,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -95,6 +96,7 @@ class QuickTransferTest {
         VISIT, PASSWORD, OPEN_ACCESS, LIMITS, LIVE_FILES, IMMEDIATE_STOP, LEGACY_INBOX,
         NETWORK, VISITOR_SCREEN, INBOX_SCREEN, ACTIVITY, FILE_CONTROLS, SHARE_INCOMING, SAF_FOLDER, VISITOR_CHAT,
         LOOPBACK_UI, LOCAL_LINK, DARK_MODE, RESTORE_THEME, IMPORT_PROGRESS, IMPORT_CANCEL, IMPORT_CLEANUP,
+        PICKER_BIND, PICKER_STALE, PICKER_SOURCE, PICKER_LAUNCH, PICKER_RECREATE, PICKER_IMPORT, PICKER_REPLAY, PICKER_CLEANUP,
     }
 
     private enum class NetworkStep { BUTTON, LOOPBACK, AUTO, RESTORE, CARD }
@@ -578,6 +580,10 @@ class QuickTransferTest {
             await { state.sessions.any { it.method == "visitor" } && state.events.any { it.action == "dirs" } }
             check(state.activityError == null)
         }
+        val oldRequest = step(Phase.PICKER_BIND) {
+            check(state.canImport && state.sameImportTarget(pickedBeforeRestart))
+            onCurrentActivity { PickerRequest.launch(it) }
+        }
         step(Phase.PASSWORD) {
             desk.setPassword("1234")
             await { state.running && state.passwordRequired && !state.busy }
@@ -637,6 +643,16 @@ class QuickTransferTest {
                 // foreground service. A late picker result must not publish.
                 liveStep(LiveStep.STALE)
                 check(state.serviceId == owner && state.managementId != pickedBeforeRestart.managementId)
+                step(Phase.PICKER_STALE) {
+                    onCurrentActivity { activity ->
+                        check(state.canImport)
+                        desk.message(null)
+                        oldRequest.deliver(activity, uri)
+                        check(!state.importing && state.message == "共享状态已改变，请重新导入。")
+                    }
+                    check(state.files.none { it.name == name })
+                }
+                currentPhase = Phase.LIVE_FILES // Preserve the existing HTTP receipt for the subsequent link.
                 check(state.canImport && !desk.includePicked(listOf(uri), pickedBeforeRestart))
                 check(!state.importing && state.files.none { it.name == name })
                 // Explicitly confirming the same source now is still allowed.
@@ -1190,6 +1206,76 @@ class QuickTransferTest {
         }
     }
 
+    // Query the scenario on every call; never route a result through an Activity
+    // cached before recreate(). Propagate assertions on the instrumentation thread.
+    private fun <T> onCurrentActivity(action: (MainActivity) -> T): T {
+        var result: Result<T>? = null
+        ui.activityRule.scenario.onActivity { activity -> result = runCatching { action(activity) } }
+        return checkNotNull(result).getOrThrow()
+    }
+
+    private fun checkRecreatedPicker() {
+        val before = state.files
+        val original = state.importTarget
+        val name = "picker-${UUID.randomUUID()}.txt"
+        val outbox = File(app.filesDir.canonicalFile, "transit/outbox")
+        fun copies() = checkNotNull(outbox.listFiles()).map { File(it, name) }.filter { it.isFile }
+        val source = step(Phase.PICKER_SOURCE) {
+            check(cycle == 5 && state.canStart && state.canImport && before.single().name == "fixture.txt")
+            check(copies().isEmpty())
+            createDownload(name)
+        }
+        withCleanup({
+            step(Phase.PICKER_CLEANUP) {
+                check(app.contentResolver.delete(source, null, null) == 1)
+                state.files.singleOrNull { it.name == name && it !in before }?.let { added ->
+                    desk.remove(added.id)
+                    await { state.canStart && added !in state.files }
+                }
+                check(state.files == before && copies().isEmpty())
+            }
+        }) {
+            val request = step(Phase.PICKER_LAUNCH) {
+                checkNotNull(app.contentResolver.openOutputStream(source)).use { it.write(payload) }
+                onCurrentActivity { PickerRequest.launch(it) }
+            }
+            step(Phase.PICKER_RECREATE) {
+                val old = onCurrentActivity { activity ->
+                    request.assertPending(activity)
+                    activity.lifecycle
+                }
+                ui.activityRule.scenario.recreate()
+                onCurrentActivity { activity ->
+                    check(old.currentState == Lifecycle.State.DESTROYED && activity.lifecycle !== old)
+                    check(activity.lifecycle.currentState == Lifecycle.State.RESUMED)
+                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    request.assertPending(activity)
+                }
+                await { state.canImport }
+                check(state.sameImportTarget(original) && state.files == before && copies().isEmpty())
+            }
+            step(Phase.PICKER_IMPORT) {
+                onCurrentActivity { request.deliver(it, source) }
+                await { state.canStart && state.files.any { it.name == name } }
+                check(state.sameImportTarget(original) && state.files.size == before.size + 1)
+                check((state.files - before.toSet()).single().name == name)
+                val copy = copies().single()
+                check(copy.canonicalFile == copy && copy.readBytes().contentEquals(payload))
+            }
+            step(Phase.PICKER_REPLAY) {
+                val imported = state.files
+                onCurrentActivity { activity ->
+                    val next = PickerRequest.launch(activity)
+                    request.replayDuring(activity, source, next)
+                    check(!state.importing)
+                    next.deliver(activity, null) // The new request still receives its own cancellation.
+                }
+                ui.waitForIdle()
+                check(state.canStart && state.files == imported && copies().size == 1)
+            }
+        }
+    }
+
     @Test fun quickTransfer() {
         check(report.createNewFile())
         // Private receipt only. The runner never publishes a PID or raw logs.
@@ -1357,5 +1443,6 @@ class QuickTransferTest {
             checkInboxExport()
         }
         step(Phase.SAF_FOLDER) { checkFolderAccess(app) }
+        checkRecreatedPicker()
     }
 }
