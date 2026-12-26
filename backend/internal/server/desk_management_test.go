@@ -56,7 +56,7 @@ func TestDeskManagementPausedTokens(t *testing.T) {
 			t.Fatalf("web: status=%d tokens=%+v", resp.StatusCode, tokens)
 		}
 		for i, id := range ids {
-			if links[i].ID != id || tokens[i].ID != id || links[i].Valid != tokens[i].Valid {
+			if links[i].ID != id || tokens[i].ID != id || links[i].Valid != tokens[i].Valid || links[i].Path != tokens[i].Path {
 				t.Fatalf("unexpected token at %d: desk=%+v web=%+v", i, links[i], tokens[i])
 			}
 		}
@@ -74,13 +74,18 @@ func TestDeskManagementPausedTokens(t *testing.T) {
 	if !ok {
 		t.Fatal("missing test resource")
 	}
-	visible := create(active, "visible")
+	visible := create(active, "first/visible")
+	other := create(active, "second/visible")
 	create(paused, "hidden-again")
 	removed := active
 	removed.ID = "removed-but-not-paused"
 	missing := create(removed, "unavailable")
-	check(missing, visible)
-	if all, err := st.Tokens(); err != nil || len(all) != 5 {
+	check(missing, other, visible)
+	links, err := rt.DeskLinks()
+	if err != nil || len(links) != 3 || links[1].Path != "second/visible" || links[2].Path != "first/visible" {
+		t.Fatalf("missing relative link targets: %+v %v", links, err)
+	}
+	if all, err := st.Tokens(); err != nil || len(all) != 6 {
 		t.Fatalf("listing changed stored tokens: %d %v", len(all), err)
 	}
 	activity, err := rt.DeskActivity()

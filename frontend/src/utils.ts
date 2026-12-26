@@ -30,6 +30,11 @@ export function formatDate(value?: string) {
   return date.toLocaleString('zh-CN', { hour12: false })
 }
 
+// Only the management record number is public, never a legacy token or URL.
+export function linkNumberSuffix(id?: number | string, separator = ' · ') {
+  return /^[1-9]\d*$/.test(String(id)) ? `${separator}#${id}` : ''
+}
+
 export function joinPath(base: string, name: string) {
   // 前端只拼接相对展示路径；真正的越权校验仍由后端 fsutil 负责。
   return [base.replace(/\/+$/, ''), name.replace(/^\/+/, '')].filter(Boolean).join('/')

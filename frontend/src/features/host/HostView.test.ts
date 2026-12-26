@@ -2692,17 +2692,47 @@ describe('本机控制中心', () => {
       expect(item.get('progress').attributes('value')).toBeUndefined()
     })
 
+    it('同一目录下按相对路径和编号区分下载链接，确认撤销时仍对应所选记录', async () => {
+      state.running = true
+      state.settings.resources[0].allowDownload = true
+      const endpoint = 'links?managementId=generation-1'
+      const path = `报告/${'a'.repeat(100)}  定稿.pdf`
+      const link = { type: 'download', dirId: 'inbox', path, maxUses: 1, uses: 0, expiresAt: null,
+        valid: true, revoked: false, reason: '', token: 'private-token', url: '/share/private-token' }
+      delayed[endpoint] = Promise.resolve(Response.json({ items: [
+        { ...link, id: 11, path: '草稿/定稿.pdf' }, { ...link, id: 12 }, { ...link, id: 13 },
+      ] }))
+      await openDesk()
+      await click('链接')
+      const list = dialog('链接').findAll('li')
+      expect(list.map(entry => entry.get('.hd-link-path').text())).toEqual(['草稿/定稿.pdf', path, path])
+      for (const [index, entry] of list.entries()) {
+        const id = button('撤销链接', entry).attributes('aria-describedby')
+        expect(entry.get(`#${id} strong`).text()).toBe(`收件箱 · 下载 #${11 + index}`)
+        expect(entry.get(`#${id} .hd-link-path`).text()).toBe(index ? path : '草稿/定稿.pdf')
+      }
+      await click('撤销链接', list[1])
+      const confirm = dialog('撤销链接？')
+      const target = button('确认撤销', confirm).attributes('aria-describedby')
+      expect(confirm.get(`#${target} strong`).text()).toBe('收件箱 · 下载 #12')
+      expect(confirm.get(`#${target} .hd-link-path`).text()).toBe(path)
+      expect(dialog('链接').html()).not.toMatch(/private-token|\/home\/inbox/)
+      delayed[endpoint] = Promise.resolve(Response.json({ items: [] }))
+      await click('确认撤销', confirm)
+      expect(payload('revoke?managementId=generation-1')).toEqual({ id: 12 })
+    })
+
     it('仅已撤销的链接隐藏撤销按钮，状态、对象和到期时间可供读屏识别', async () => {
       state.running = true
       const endpoint = 'links?managementId=generation-1'
       const expiresAt = '2026-02-01T12:00:00Z'
-      const link = { type: 'download', dirId: 'notes', maxUses: 2, uses: 1, expiresAt, valid: false, revoked: false }
+      const link = { type: 'download', dirId: 'notes', path: '', maxUses: 2, uses: 1, expiresAt, valid: false, revoked: false }
       delayed[endpoint] = Promise.resolve(Response.json({ items: [
         { ...link, id: 1, reason: '', valid: true, type: 'upload', dirId: 'inbox', expiresAt: null },
         { ...link, id: 2, reason: 'expired' },
         { ...link, id: 3, reason: 'exhausted', uses: 2, expiresAt: null },
-        { ...link, id: 4, reason: 'unknown' },
-        { ...link, id: 5, reason: 'revoked', revoked: true },
+        { ...link, id: 4, reason: 'unknown', path: '/home/private/notes.txt' },
+        { ...link, id: 5, reason: 'revoked', revoked: true, path: 'C:\\private\\notes.txt' },
       ] }))
       await openDesk()
       await click('链接')
@@ -2712,6 +2742,8 @@ describe('本机控制中心', () => {
       expect(list).toHaveLength(statuses.length)
       for (const [i, entry] of list.entries()) {
         expect(entry.text()).toContain(statuses[i])
+        expect(entry.find('.hd-link-path').exists()).toBe(false)
+        expect(entry.text()).not.toContain('private')
         if (i === 4) {
           expect(entry.find('button').exists()).toBe(false)
           continue
@@ -2722,6 +2754,8 @@ describe('本机控制中心', () => {
         expect(description).toContain(i % 2 === 0 ? '无到期时间' : due)
       }
       await click('撤销链接', list[0])
+      expect(dialog('撤销链接？').get('#hd-confirm-target strong').text()).toBe('收件箱 · 收件 #1')
+      expect(dialog('撤销链接？').find('.hd-link-path').exists()).toBe(false)
       expect(dialog('撤销链接？').text()).toContain('正在上传的文件可能无法保存')
       expect(dialog('撤销链接？').text()).not.toContain('下载链接')
       await click('取消', dialog('撤销链接？'))

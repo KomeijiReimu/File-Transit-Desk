@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import FileGlyph from '@/features/files/FileGlyph.vue'
-import { formatBytes, formatDate } from '@/utils'
+import { formatBytes, formatDate, linkNumberSuffix } from '@/utils'
 import HostDialog from './HostDialog.vue'
 import { control, messageFor, SessionError, type AccountList, type AccountRequest, type HostAccount,
   type HostActivity, type HostLink, type HostMessage, type HostState } from './control'
@@ -109,7 +109,10 @@ async function commit() {
 }
 function linkName(link: HostLink) {
   const name = props.state.settings.resources.find(r => r.id === link.dirId)?.name || '原共享内容'
-  return `${name} · ${link.type === 'upload' ? '收件' : '下载'}`
+  return `${name} · ${link.type === 'upload' ? '收件' : '下载'}${linkNumberSuffix(link.id, ' ')}`
+}
+function hasRelativePath({ path }: HostLink) {
+  return path && !/^(?:[\\/]|[a-z]:[\\/]|[a-z]+:\/\/)/i.test(path)
 }
 function expiry(link: HostLink) {
   return link.expiresAt ? `${formatDate(link.expiresAt)} 到期` : '无到期时间'
@@ -207,6 +210,7 @@ void load()
           <li v-for="link in links" :key="link.id">
             <div :id="`hd-link-${link.id}`">
               <strong>{{ linkName(link) }}</strong>
+              <p v-if="hasRelativePath(link)" class="hd-link-path" dir="auto">{{ link.path }}</p>
               <small>{{ linkStatus(link) }} · 已使用 {{ link.uses }}{{ link.maxUses ? ` / ${link.maxUses}` : '' }} 次</small>
               <small>{{ expiry(link) }}</small>
             </div>
@@ -228,7 +232,11 @@ void load()
         <p v-if="operation === 'delete'">删除后无法恢复。该账号会退出登录，已开始的传输可继续。</p>
         <p v-else-if="operation === 'disable' || operation === 'reset'">该账号会退出登录，已开始的传输可继续。</p>
         <template v-if="revoking">
-          <div id="hd-confirm-target"><strong>{{ linkName(revoking) }}</strong><p class="hd-tip">{{ expiry(revoking) }}</p></div>
+          <div id="hd-confirm-target">
+            <strong>{{ linkName(revoking) }}</strong>
+            <p v-if="hasRelativePath(revoking)" class="hd-link-path" dir="auto">{{ revoking.path }}</p>
+            <p class="hd-tip">{{ expiry(revoking) }}</p>
+          </div>
           <p v-if="revoking.type === 'upload'">此链接将无法再接收文件。正在上传的文件可能无法保存。</p>
           <p v-else>原分享链接和此前通过它生成的下载链接都将失效。已开始的下载可继续，但中断后无法续传。</p>
         </template>

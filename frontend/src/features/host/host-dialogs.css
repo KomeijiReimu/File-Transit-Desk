@@ -92,6 +92,7 @@ body:has(.hd-dialog[open]) { overflow: hidden; }
 .hd-records li > div:not(.hd-actions) { min-width: min(100%, 130px); flex: 1; }
 .hd-records .hd-actions { margin: 0; gap: 4px; }
 .hd-records small { display: block; }
+.hd-link-path { margin-block: 4px; font-size: .93rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .hd-messages p { white-space: pre-wrap; }
 .hd-messages .is-mine { color: var(--ft-brand); }
 .hd-management .hd-compose { position: sticky; bottom: -26px; margin-inline: -10px; padding: 12px 10px 18px; background: var(--ft-paper); }

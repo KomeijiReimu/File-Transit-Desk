@@ -188,11 +188,13 @@ describe('分享创建结果', () => {
       const buttons = wrapper.findAll('tbody tr')[row].findAll('button')
       await buttons.find(b => b.text() === action)!.trigger('click')
       const dialog = document.querySelector('.confirm-dialog')!
-      expect(dialog.textContent).toContain('下载 · 资料 · report')
+      expect(dialog.textContent).toContain(`下载 · 资料 · report · #${row ? 13 : 14}`)
       dialog.querySelector<HTMLButtonElement>('.primary-btn')!.click()
       await flushPromises()
     }
     expect(wrapper.get('#created-target').text()).toBe('下载链接已创建：资料 · report')
+    expect(wrapper.get('#token-target-0').text()).toContain('资料 · #14')
+    expect(wrapper.get('#token-target-1').text()).toContain('资料 · #13')
     expect(wrapper.findAll('tbody tr').map(r => r.text().includes('本次创建'))).toEqual([true, false])
     expect(wrapper.findAll('tbody tr').map(r => r.classes().includes('is-receipt'))).toEqual([true, false])
     if (action === '撤销') api.tokens.mockResolvedValueOnce([latest, { ...old, revoked: true }])
@@ -205,6 +207,16 @@ describe('分享创建结果', () => {
     expect(wrapper.text()).not.toContain('本次创建')
     expect(wrapper.find('tbody .is-receipt').exists()).toBe(false)
     if (action === '撤销') expect(wrapper.findAll('tbody tr')[0].text()).toContain('已撤销')
+  })
+
+  it.each([undefined, 'secret-id'])('旧记录没有可用的数字编号时不展示标识或链接明文：%j', async id => {
+    api.tokens.mockResolvedValueOnce([{ id, dirId: 'desk', path: 'report', token: 'private-token', valid: true }])
+    const wrapper = await mountForm()
+    expect(wrapper.get('#token-target-0').text()).not.toMatch(/#|secret-id|private-token/)
+    await wrapper.findAll('tbody button').find(b => b.text() === '撤销')!.trigger('click')
+    const message = document.querySelector('.confirm-dialog')!.textContent
+    expect(message).toContain('下载 · 资料 · report')
+    expect(message).not.toMatch(/#|secret-id|private-token/)
   })
 
   it('新路径被明确拒绝时仍可复制上一条链接，结果不确定时不混用回执', async () => {

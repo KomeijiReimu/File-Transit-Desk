@@ -10,7 +10,7 @@ import GlassSelect from '@/components/GlassSelect.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import { createShare, shareTokenFrom } from '@/services/shareCreation'
 import type { DirectoryInfo, ShareOriginCandidate, TokenInfo } from '@/types'
-import { buildSharePath, buildShareUrl, configuredPublicShareOrigin, copyToClipboard, formatDate } from '@/utils'
+import { buildSharePath, buildShareUrl, configuredPublicShareOrigin, copyToClipboard, formatDate, linkNumberSuffix } from '@/utils'
 import { hasInvalidPathCharacters, isResourcePathText, resourcePathError, resourcePathPasteError } from '@/utils/resourcePath'
 import { isLoopbackAddress } from '@/utils/shareAddress'
 
@@ -88,7 +88,7 @@ function locationName(token: TokenInfo) {
 }
 
 function tokenTarget(token: TokenInfo) {
-  return `${tokenType(token) === 'upload' ? '上传' : '下载'} · ${locationName(token)} · ${token.path || '/'}`
+  return `${tokenType(token) === 'upload' ? '上传' : '下载'} · ${locationName(token)} · ${token.path || '/'}${linkNumberSuffix(token.id)}`
 }
 
 // 同一文件可以有多条分享，不能根据表单当前的路径猜测回执对应哪一条。
@@ -541,7 +541,7 @@ onBeforeUnmount(() => {
         <tbody>
           <tr v-for="(token, index) in tokens" :key="token.id" :class="{ 'is-receipt': matchesReceipt(token) }">
             <td data-label="类型"><span class="pill">{{ tokenType(token) === 'upload' ? '上传' : '下载' }}</span></td>
-            <td :id="`token-target-${index}`" data-label="文件位置">{{ locationName(token) }}<br /><small>{{ token.path || '/' }}</small><span v-if="matchesReceipt(token)" class="pill">{{ receiptLabel }}</span></td>
+            <td :id="`token-target-${index}`" data-label="文件位置">{{ locationName(token) }}{{ linkNumberSuffix(token.id) }}<br /><small>{{ token.path || '/' }}</small><span v-if="matchesReceipt(token)" class="pill">{{ receiptLabel }}</span></td>
             <td data-label="使用">{{ token.uses ?? token.used ?? 0 }}{{ token.maxUses && token.maxUses > 0 ? ` / ${token.maxUses}` : ' 次 · 不限' }}</td>
             <td data-label="到期">{{ formatDate(token.expiresAt) }}</td>
             <td data-label="状态">
@@ -552,12 +552,12 @@ onBeforeUnmount(() => {
             <td data-label="操作">
               <div class="row-actions">
                 <button v-if="canCopyRow(token)" class="mini-btn" type="button" :aria-describedby="`token-target-${index}`" @click="copyRow(token)">
-                  {{ rowCopy?.id === token.id && rowCopy.ok ? '已复制' : '复制链接' }}
+                  {{ rowCopy && rowCopy.id === token.id && rowCopy.ok ? '已复制' : '复制链接' }}
                 </button>
                 <button class="mini-btn" :aria-describedby="`token-target-${index}`" :disabled="!canRevoke(token)" :title="canRevoke(token) ? '让分享链接和已生成的下载链接失效' : '分享已撤销'" @click="requestRevoke(token)">撤销</button>
                 <button class="mini-btn danger" :aria-describedby="`token-target-${index}`" :title="canRevoke(token) ? '删除记录并让链接失效' : '删除历史记录'" @click="requestRemove(token)">{{ deleteLabel(token) }}</button>
               </div>
-              <span v-if="rowCopy?.id === token.id && !rowCopy.ok" class="copy-error">{{ rowCopyError }}</span>
+              <span v-if="rowCopy && rowCopy.id === token.id && !rowCopy.ok" class="copy-error">{{ rowCopyError }}</span>
             </td>
           </tr>
         </tbody>

@@ -231,6 +231,7 @@ type DeskLink struct {
 	ID        int64      `json:"id"`
 	Type      string     `json:"type"`
 	DirID     string     `json:"dirId"`
+	Path      string     `json:"path"`
 	ExpiresAt *time.Time `json:"expiresAt"`
 	MaxUses   int        `json:"maxUses"`
 	Uses      int        `json:"uses"`
@@ -250,7 +251,7 @@ func (r *Runtime) DeskLinks() ([]DeskLink, error) {
 	out := make([]DeskLink, 0, len(tokens))
 	for _, t := range tokens {
 		out = append(out, DeskLink{
-			ID: t.ID, Type: t.Type, DirID: t.DirID, ExpiresAt: t.ExpiresAt,
+			ID: t.ID, Type: t.Type, DirID: t.DirID, Path: t.Path, ExpiresAt: t.ExpiresAt,
 			MaxUses: t.MaxUses, Uses: t.Uses, Valid: t.Valid, Revoked: t.Revoked, Reason: t.Reason,
 		})
 	}

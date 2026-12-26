@@ -132,6 +132,7 @@ export interface HostLink {
   id: number
   type: string
   dirId: string
+  path: string
   expiresAt: string | null
   maxUses: number
   uses: number
