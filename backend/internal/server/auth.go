@@ -105,6 +105,7 @@ func setSessionLocals(c *fiber.Ctx, sess store.Session, binding string) {
 	c.Locals("role", sess.Role)
 	c.Locals("name", sess.Name)
 	c.Locals("authMethod", sess.AuthMethod)
+	c.Locals("accountKey", sess.AccountKey)
 	c.Locals("authVersion", sess.AuthVersion)
 	c.Locals("username", sess.Username)
 	if sess.UserID.Valid {

@@ -43,6 +43,9 @@ func (s *Server) downloadFile(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	if !s.sessionResourceCurrent(c, dir) {
+		return fiber.ErrForbidden
+	}
 	s.bestEffortAudit("download", s.clientIP(c), fmt.Sprintf("目录 %s，文件 %s", dir.ID, displayPath(safePath)))
 	if err := sendDownload(c, full, info); err != nil {
 		return err
@@ -60,7 +63,7 @@ func (s *Server) createDownloadLease(c *fiber.Ctx) error {
 	if err := c.BodyParser(&in); err != nil {
 		return fiber.ErrBadRequest
 	}
-	dir, err := s.dirByID(in.DirID)
+	dir, err := s.accessibleDir(c, in.DirID)
 	if err != nil {
 		return err
 	}
@@ -81,7 +84,7 @@ func (s *Server) createDownloadLease(c *fiber.Ctx) error {
 		return err
 	}
 	_ = full
-	lease, plain, err := s.createLeaseRecord(store.DownloadLease{
+	lease, plain, err := s.createLeaseRecord(c, dir, nil, store.DownloadLease{
 		Source:              "session",
 		SessionID:           sql.NullString{String: sessionID, Valid: true},
 		Role:                fmt.Sprint(c.Locals("role")),
@@ -111,7 +114,7 @@ func (s *Server) downloadByLease(c *fiber.Ctx) error {
 		return fiber.ErrUnauthorized
 	}
 	dir, ok := s.cfg().Dir(lease.DirID)
-	if !ok {
+	if !ok || !allowsLeaseOwner(dir, lease.Source, lease.Role, lease.UserID) {
 		return fiber.ErrForbidden
 	}
 	if !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
@@ -183,7 +186,39 @@ func (s *Server) registerDownloadTransfer(c *fiber.Ctx, source, dirID, path stri
 	c.Context().SetUserValue(downloadCleanupKey, requestCleanup(func() { s.transfers.remove(id) }))
 }
 
-func (s *Server) createLeaseRecord(lease store.DownloadLease) (store.DownloadLease, string, error) {
+// Leases are bearer credentials. The fingerprint binds the membership set at
+// issue time; the store checks account revocation without requiring a cookie.
+func allowsLeaseOwner(dir config.Dir, source, role string, userID sql.NullInt64) bool {
+	return dir.AccountAccess == nil || source == "session" && (role == "admin" || userID.Valid)
+}
+
+// Serialize only final admission and insertion with revoke-before-publish.
+// Path resolution, hashing and audits must stay outside these locks.
+func (s *Server) withLeaseAuthorization(c *fiber.Ctx, dir config.Dir, token *store.Token, issue func() error) error {
+	s.configWriteMu.Lock()
+	defer s.configWriteMu.Unlock()
+	if token == nil {
+		if !s.sessionResourceCurrent(c, dir) {
+			return fiber.ErrForbidden
+		}
+		return issue()
+	}
+	current, ok := s.cfg().Dir(dir.ID)
+	if !ok || current.AccountAccess != nil || !sameResourceAuthorization(dir, current) {
+		return fiber.ErrForbidden
+	}
+	// Explicit link revocation also removes outstanding leases. Do not insert
+	// one after that deletion. A download may have reserved the final use.
+	s.transferGateMu.RLock()
+	defer s.transferGateMu.RUnlock()
+	latest, err := s.store.TokenByHash(token.Hash)
+	if err != nil || latest.ID != token.ID || latest.Revoked || latest.ExpiresAt.Valid && !time.Now().Before(latest.ExpiresAt.Time) {
+		return fiber.ErrForbidden
+	}
+	return issue()
+}
+
+func (s *Server) createLeaseRecord(c *fiber.Ctx, dir config.Dir, token *store.Token, lease store.DownloadLease) (store.DownloadLease, string, error) {
 	plain, hash, err := security.NewToken()
 	if err != nil {
 		return lease, "", err
@@ -195,8 +230,11 @@ func (s *Server) createLeaseRecord(lease store.DownloadLease) (store.DownloadLea
 		lease.ExpiresAt = now.Add(s.downloadLeaseTTL())
 	}
 	lease.CreatedAt = now
-	limits := s.cfg().Abuse.Creation
-	if err := s.store.CreateDownloadLeaseLimited(&lease, limits.MaxOutstandingLeasesTotal, limits.MaxOutstandingLeasesOwner); err != nil {
+	err = s.withLeaseAuthorization(c, dir, token, func() error {
+		limits := s.cfg().Abuse.Creation
+		return s.store.CreateDownloadLeaseLimited(&lease, limits.MaxOutstandingLeasesTotal, limits.MaxOutstandingLeasesOwner)
+	})
+	if err != nil {
 		return lease, "", err
 	}
 	return lease, plain, nil

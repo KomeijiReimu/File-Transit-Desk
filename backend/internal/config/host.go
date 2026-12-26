@@ -67,14 +67,50 @@ func SaveHostProfile(path string, mode, host string, port int, resources []Dir) 
 // token-only client selected quick sharing after an account service was used.
 func (p *HostProfile) SelectLegacy(mode, host string, port int, resources []Dir) {
 	p.TokenOnly = mode == "quick" && p.Visitor != nil && (p.Mode == "server" || p.TokenOnly)
-	p.Mode, p.Host, p.Port, p.Resources = mode, host, port, resources
+	p.Mode, p.Host, p.Port, p.Resources = mode, host, port, CloneDirs(resources)
+}
+
+func (p *HostProfile) normalizeAccountAccess() error {
+	// The active account resources are stored in settings.yaml; host.yaml only
+	// carries account restrictions for the paused service list.
+	public := [][]Dir{p.Resources}
+	if p.Visitor != nil {
+		public = append(public, p.Visitor.Resources, p.Visitor.Paused)
+	}
+	for _, dirs := range public {
+		for _, d := range dirs {
+			if d.AccountAccess != nil {
+				return ErrInvalidConfig
+			}
+		}
+	}
+	p.ServicePaused = CloneDirs(p.ServicePaused)
+	for i := range p.ServicePaused {
+		access, err := NormalizeAccountAccess(p.ServicePaused[i].AccountAccess)
+		if err != nil {
+			return err
+		}
+		p.ServicePaused[i].AccountAccess = access
+	}
+	return nil
 }
 
 func (p HostProfile) Save(path string) error {
 	if p.Mode != "quick" && p.Mode != "server" {
 		return errors.New("请选择访问方式。")
 	}
-	data, err := yaml.Marshal(p)
+	if len(p.ServicePaused) != 0 && !validHostResources(p.ServicePaused) {
+		return ErrInvalidConfig
+	}
+	if err := p.normalizeAccountAccess(); err != nil {
+		return err
+	}
+	var doc yaml.Node
+	if err := doc.Encode(p); err != nil {
+		return err
+	}
+	mergePausedItems(nodeField(&doc, "service_paused"), p.pausedItems)
+	data, err := yaml.Marshal(&doc)
 	if err != nil {
 		return err
 	}
@@ -92,6 +128,8 @@ type HostProfile struct {
 	RemoteAdmin     *bool        `yaml:"remote_admin,omitempty"`
 	AdminLocalOnly  bool         `yaml:"admin_local_only,omitempty"`
 	Visitor         *HostVisitor `yaml:"visitor,omitempty"`
+
+	pausedItems map[string]*yaml.Node
 }
 
 type HostVisitor struct {
@@ -177,9 +215,30 @@ func LoadHostProfile(path string) (HostProfile, error) {
 	if err != nil {
 		return p, err
 	}
+	var doc yaml.Node
 	d := yaml.NewDecoder(bytes.NewReader(data))
+	if d.Decode(&doc) != nil || d.Decode(new(any)) != io.EOF || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return HostProfile{}, ErrInvalidConfig
+	}
+	// Only paused account resources can carry settings.yaml extensions. Keep
+	// strict field checks everywhere else, including the visitor policy.
+	if seq := nodeField(&doc, "service_paused"); seq != nil {
+		var rows []Dir
+		if hasYAMLReference(seq) || seq.Decode(&rows) != nil || checkResourceAccessNodes(seq, true) != nil {
+			return HostProfile{}, ErrInvalidConfig
+		}
+		p.pausedItems = resourceItems(seq)
+		if seq.Encode(rows) != nil {
+			return HostProfile{}, ErrInvalidConfig
+		}
+		data, err = yaml.Marshal(&doc)
+		if err != nil {
+			return HostProfile{}, ErrInvalidConfig
+		}
+	}
+	d = yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
-	if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF || (p.Mode != "quick" && p.Mode != "server") || !validHostAddress(p.Host, p.Port) || !validHostResources(p.Resources) {
+	if d.Decode(&p) != nil || (p.Mode != "quick" && p.Mode != "server") || !validHostAddress(p.Host, p.Port) || !validHostResources(p.Resources) {
 		return HostProfile{}, ErrInvalidConfig
 	}
 	// A generated bootstrap credential must never inherit legacy remote access.
@@ -191,13 +250,15 @@ func LoadHostProfile(path string) (HostProfile, error) {
 			return HostProfile{}, ErrInvalidConfig
 		}
 	}
-	if p.Visitor == nil || p.RemoteAdmin == nil {
-		// Null decodes to nil just like an absent block. Only truly absent
-		// fields get the pre-policy defaults.
-		var fields map[string]yaml.Node
-		if yaml.Unmarshal(data, &fields) != nil || p.Visitor == nil && fields["visitor"].Kind != 0 || p.RemoteAdmin == nil && fields["remote_admin"].Kind != 0 {
-			return HostProfile{}, ErrInvalidConfig
-		}
+	// Null decodes to nil just like an absent block. Only truly absent
+	// fields get the pre-policy defaults.
+	if p.Visitor == nil && nodeField(&doc, "visitor") != nil || p.RemoteAdmin == nil && nodeField(&doc, "remote_admin") != nil {
+		return HostProfile{}, ErrInvalidConfig
+	}
+	visitor := nodeField(&doc, "visitor")
+	if checkResourceAccessNodes(nodeField(&doc, "resources"), false) != nil ||
+		checkResourceAccessNodes(nodeField(visitor, "resources"), false) != nil || checkResourceAccessNodes(nodeField(visitor, "paused"), false) != nil || p.normalizeAccountAccess() != nil {
+		return HostProfile{}, ErrInvalidConfig
 	}
 	if !restorePaused(p.ServicePaused) {
 		return HostProfile{}, ErrInvalidConfig

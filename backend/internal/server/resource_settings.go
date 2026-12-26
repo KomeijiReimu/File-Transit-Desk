@@ -4,24 +4,29 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"filetrans-backend/internal/config"
 	"filetrans-backend/internal/fsutil"
+	"filetrans-backend/internal/security"
 
 	"github.com/gofiber/fiber/v2"
 )
 
 type dirDTO struct {
-	ResourceVersion string `json:"resourceVersion,omitempty"`
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Type            string `json:"type"`
-	Root            string `json:"root,omitempty"`
-	AllowDownload   bool   `json:"allowDownload"`
-	AllowUpload     bool   `json:"allowUpload"`
-	CanDownload     bool   `json:"canDownload"`
-	CanUpload       bool   `json:"canUpload"`
+	AccountAccess   *config.AccountAccess `json:"accountAccess,omitempty"`
+	ResourceVersion string                `json:"resourceVersion,omitempty"`
+	ID              string                `json:"id"`
+	Name            string                `json:"name"`
+	Type            string                `json:"type"`
+	Root            string                `json:"root,omitempty"`
+	AllowDownload   bool                  `json:"allowDownload"`
+	AllowUpload     bool                  `json:"allowUpload"`
+	CanDownload     bool                  `json:"canDownload"`
+	CanUpload       bool                  `json:"canUpload"`
 }
 
 type safeConfigDTO struct {
@@ -63,13 +68,15 @@ type safeConfigDTO struct {
 }
 
 type resourceRequest struct {
-	Disabled      bool   `json:"disabled"`
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Type          string `json:"type"`
-	Path          string `json:"path"`
-	AllowDownload bool   `json:"allowDownload"`
-	AllowUpload   bool   `json:"allowUpload"`
+	AccountAccess   *config.AccountAccess `json:"accountAccess"`
+	ResourceVersion string                `json:"resourceVersion"`
+	Disabled        bool                  `json:"disabled"`
+	ID              string                `json:"id"`
+	Name            string                `json:"name"`
+	Type            string                `json:"type"`
+	Path            string                `json:"path"`
+	AllowDownload   bool                  `json:"allowDownload"`
+	AllowUpload     bool                  `json:"allowUpload"`
 }
 
 type uploadLimitsDTO struct {
@@ -83,11 +90,26 @@ type uploadLimitsDTO struct {
 }
 
 func (s *Server) dirs(c *fiber.Ctx) error {
+	// The visitor can remain on the landing page while the host adds a
+	// share. An unchanged poll should not touch every root or log another
+	// directory read. The binding never survives a visitor runtime restart.
+	watch := s.visitor != nil && c.Query("watch") == "1"
+	s.configMu.RLock()
+	cfg, revision := s.config, s.configRevision
+	s.configMu.RUnlock()
+	c.Set(fiber.HeaderCacheControl, "no-store")
+	version := strconv.FormatUint(revision, 10)
+	if watch && c.Query("since") == version {
+		return c.JSON(fiber.Map{"revision": version})
+	}
 	_ = s.store.Audit("dirs", s.clientIP(c), "查看目录配置")
 	includeRoot := c.Locals("role") == "admin"
-	resources := s.cfg().Resources()
+	resources := cfg.Resources()
 	out := make([]dirDTO, 0, len(resources))
 	for _, dir := range resources {
+		if !s.canAccessResource(c, dir) {
+			continue
+		}
 		fingerprint := s.checkedResourceFingerprint(dir)
 		if fingerprint == "" {
 			continue
@@ -95,6 +117,9 @@ func (s *Server) dirs(c *fiber.Ctx) error {
 		item := dirToDTO(dir, includeRoot)
 		item.ResourceVersion = resourceVersion(fingerprint)
 		out = append(out, item)
+	}
+	if watch {
+		return c.JSON(fiber.Map{"revision": version, "dirs": out})
 	}
 	return c.JSON(out)
 }
@@ -125,15 +150,31 @@ func dirToDTO(dir config.Dir, includeRoot bool) dirDTO {
 	if includeRoot {
 		// 真实根路径只给管理员看，普通用户只拿到逻辑资源 ID 和权限标记。
 		item.Root = dir.Path
+		item.AccountAccess = dir.AccountAccess
 	}
 	return item
+}
+
+// A management draft also depends on the displayed name and the saved path.
+// Keep this separate from upload bindings: renaming must not revoke a lease.
+func editableResource(dir config.Dir) dirDTO {
+	item := dirToDTO(dir, true)
+	item.ResourceVersion = resourceVersion(fingerprintAtPath(dir, dir.Path) + "\x00" + dir.Name)
+	return item
+}
+
+func checkEditVersion(dir config.Dir, version string) error {
+	if version != "" && version != editableResource(dir).ResourceVersion {
+		return newCodedAPIError(fiber.StatusConflict, "resource_changed", "共享设置已更改，请刷新后重新编辑。")
+	}
+	return nil
 }
 
 func (s *Server) safeConfig(c *fiber.Ctx) error {
 	cfg := s.cfg()
 	out := safeConfigDTO{Accounts: cfg.Accounts, Resources: make([]dirDTO, 0, len(cfg.Resources())), ConfigWritable: s.configPath != "" && !cfg.Legacy()}
 	for _, dir := range cfg.Resources() {
-		out.Resources = append(out.Resources, dirToDTO(dir, true))
+		out.Resources = append(out.Resources, editableResource(dir))
 	}
 	out.Storage.UploadMaxMB = cfg.Storage.UploadMaxMB
 	out.Storage.UploadMaxFileMB = cfg.Storage.UploadMaxFileMB
@@ -175,6 +216,16 @@ func (s *Server) createResource(c *fiber.Ctx) error {
 	if err := c.BodyParser(&in); err != nil {
 		return fiber.ErrBadRequest
 	}
+	if strings.TrimSpace(in.ID) == "" {
+		id, _, err := security.NewToken()
+		if err != nil {
+			return err
+		}
+		in.ID = "r-" + id[:16]
+		if strings.TrimSpace(in.Name) == "" {
+			in.Name = filepath.Base(in.Path)
+		}
+	}
 	resource, err := s.resolveResourceRequest(in)
 	if err != nil {
 		return err
@@ -182,12 +233,17 @@ func (s *Server) createResource(c *fiber.Ctx) error {
 	if err := s.updateConfigResources(func(resources []config.Dir) ([]config.Dir, error) {
 		for _, existing := range resources {
 			if existing.ID == resource.ID {
-				return nil, fiber.NewError(fiber.StatusConflict, "资源 ID 已存在。")
+				return nil, fiber.NewError(fiber.StatusConflict, "共享标识已在使用，请换一个或留空自动生成。")
 			}
 		}
 		if !resource.AllowDownload && !resource.AllowUpload {
-			return nil, fiber.NewError(fiber.StatusBadRequest, "新资源至少需要启用下载或上传权限。")
+			return nil, fiber.NewError(fiber.StatusBadRequest, "请至少允许上传或下载。")
 		}
+		access, err := ResolveAccountAccess(nil, in.AccountAccess, s.store.ValidateAccountKeys)
+		if err != nil {
+			return nil, err
+		}
+		resource.AccountAccess = access
 		if err := validateResourcePathWithHook(resource, s.beforeResourceFileOpen); err != nil {
 			return nil, err
 		}
@@ -204,7 +260,7 @@ func (s *Server) createResource(c *fiber.Ctx) error {
 		return err
 	}
 	s.criticalAudit("config_resource_create", s.clientIP(c), fmt.Sprintf("新增%s资源 %s", resourceTypeLabel(resource.Type), resource.ID))
-	return c.JSON(dirToDTO(resource, true))
+	return c.JSON(editableResource(resource))
 }
 
 func (s *Server) updateResource(c *fiber.Ctx) error {
@@ -220,6 +276,17 @@ func (s *Server) updateResource(c *fiber.Ctx) error {
 	if err := s.updateConfigResources(func(resources []config.Dir) ([]config.Dir, error) {
 		for i, existing := range resources {
 			if existing.ID == resource.ID {
+				if err := checkEditVersion(existing, in.ResourceVersion); err != nil {
+					return nil, err
+				}
+				access, err := ResolveAccountAccess(existing.AccountAccess, in.AccountAccess, s.store.ValidateAccountKeys)
+				if err != nil {
+					return nil, err
+				}
+				if in.ResourceVersion == "" && !config.SameAccountAccess(existing.AccountAccess, access) {
+					return nil, newCodedAPIError(fiber.StatusConflict, "resource_changed", "请刷新共享位置后再修改访问范围。")
+				}
+				resource.AccountAccess = access
 				cfg := s.cfg()
 				if err := s.validateProtectedResourcePath(cfg, existing); err != nil {
 					return nil, err
@@ -252,7 +319,7 @@ func (s *Server) updateResource(c *fiber.Ctx) error {
 		return err
 	}
 	s.criticalAudit("config_resource_update", s.clientIP(c), fmt.Sprintf("修改%s资源 %s", resourceTypeLabel(resource.Type), resource.ID))
-	return c.JSON(dirToDTO(resource, true))
+	return c.JSON(editableResource(resource))
 }
 
 func (s *Server) deleteResource(c *fiber.Ctx) error {
@@ -265,6 +332,9 @@ func (s *Server) deleteResource(c *fiber.Ctx) error {
 		found := false
 		for _, existing := range resources {
 			if existing.ID == id {
+				if err := checkEditVersion(existing, c.Query("resourceVersion")); err != nil {
+					return nil, err
+				}
 				found = true
 				continue
 			}
@@ -317,6 +387,18 @@ func ValidateHostPaused(active, paused []config.Dir) error {
 			}
 		}
 	}
+	// A paused entry is still part of the saved selection. Do not allow an
+	// edit of a nested/containing share to silently change its audience or
+	// leave a pause that cannot be resumed with its original permissions.
+	if len(paused) > 0 && len(active) > 0 {
+		if err := validateAccessOverlap(slices.Concat(active, paused)); err != nil {
+			var conflict *codedAPIError
+			if errors.As(err, &conflict) && conflict.code == "account_access_overlap" {
+				return newCodedAPIError(fiber.StatusConflict, conflict.code, "这个位置与已暂停的共享范围重叠。请保留相同的访问范围，或先在本机控制中心移除重叠的共享项。")
+			}
+			return err
+		}
+	}
 	return nil
 }
 
@@ -326,6 +408,9 @@ func (s *Server) updateConfigResources(mutator func([]config.Dir) ([]config.Dir,
 	if err := s.updateConfigWithBeforePublish(func(next *config.Config) error {
 		resources, err := mutator(next.Resources())
 		if err != nil {
+			return err
+		}
+		if err := validateAccessOverlap(resources); err != nil {
 			return err
 		}
 		next.SetResources(resources)

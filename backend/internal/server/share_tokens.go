@@ -113,7 +113,7 @@ func (s *Server) managedTokens() ([]tokenDTO, error) {
 				if !ok {
 					dto.Valid = false
 					dto.Reason = "resource_unavailable"
-				} else if !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
+				} else if !s.matchesPublicBinding(t.ResourceFingerprint, dir) {
 					dto.Valid = false
 					dto.Reason = "resource_binding_invalid"
 				} else if !(t.Type == "download" && dir.AllowDownload || t.Type == "upload" && dir.AllowUpload) {
@@ -136,11 +136,12 @@ func (s *Server) createToken(c *fiber.Ctx) error {
 		return fiber.ErrBadRequest
 	}
 	dirID := firstNonEmpty(in.DirID, in.DirIDSnake)
-	dir, ok := s.cfg().Dir(dirID)
+	cfg := s.cfg()
+	dir, ok := cfg.Dir(dirID)
 	if !ok {
 		return fiber.ErrBadRequest
 	}
-	if !s.resourceRootCurrent(dir) {
+	if dir.AccountAccess != nil || !s.canAccessResource(c, dir) || !s.resourceRootCurrent(dir) {
 		return fiber.ErrForbidden
 	}
 	if in.Type != "download" && in.Type != "upload" {
@@ -181,8 +182,8 @@ func (s *Server) createToken(c *fiber.Ctx) error {
 	if fingerprint == "" {
 		return fiber.ErrForbidden
 	}
-	t := &store.Token{Hash: hash, Type: in.Type, DirID: dirID, Path: safePath, ResourceFingerprint: fingerprint, MaxUses: maxInt(in.MaxUses, in.MaxUsesOld), ExpiresAt: tokenExpiry(s.cfg(), in)}
-	if err := s.store.CreateTokenLimited(t, s.cfg().Abuse.Creation.MaxActiveTokens); err != nil {
+	t := &store.Token{Hash: hash, Type: in.Type, DirID: dirID, Path: safePath, ResourceFingerprint: fingerprint, MaxUses: maxInt(in.MaxUses, in.MaxUsesOld), ExpiresAt: tokenExpiry(cfg, in)}
+	if err := s.insertPublicToken(cfg, t); err != nil {
 		return s.creationStoreError(c, err)
 	}
 	base := "/t/" + url.PathEscape(plain)
@@ -192,6 +193,19 @@ func (s *Server) createToken(c *fiber.Ctx) error {
 	}
 	s.criticalAudit("token_create", s.clientIP(c), fmt.Sprintf("创建%s链接 #%d", tokenTypeLabel(t.Type), t.ID))
 	return c.JSON(fiber.Map{"id": t.ID, "token": plain, "url": publicURL, "infoUrl": base + "/info"})
+}
+
+// Web and host links share the same publication boundary. Path checks run
+// against an immutable snapshot, outside the configuration writer lock.
+func (s *Server) insertPublicToken(checked *config.Config, token *store.Token) error {
+	s.configWriteMu.Lock()
+	defer s.configWriteMu.Unlock()
+	cfg := s.cfg()
+	dir, ok := cfg.Dir(token.DirID)
+	if cfg != checked || !ok || dir.AccountAccess != nil {
+		return fiber.ErrForbidden
+	}
+	return s.store.CreateTokenLimited(token, cfg.Abuse.Creation.MaxActiveTokens)
 }
 
 func ensureUploadTokenTarget(fullPath string) error {

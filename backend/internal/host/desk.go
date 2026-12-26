@@ -36,7 +36,7 @@ func splitResources(current, requested []config.Dir) (active, paused []config.Di
 		previous, exists := old[d.ID]
 		if previous.Disabled || d.Disabled {
 			previous.Disabled = d.Disabled
-			if !exists || previous != d {
+			if !exists || !config.SameDir(previous, d) {
 				return nil, nil, errors.New("共享内容已更改，请重新选择后再暂停或恢复。")
 			}
 			if d.Disabled {
@@ -115,7 +115,7 @@ func (c *Controller) stopForApply(before Settings) error {
 	}
 	if before.Mode == service {
 		after := c.profile(service)
-		if !slices.Equal(before.Resources, after.Resources) || before.UploadMaxMB != after.UploadMaxMB || before.UploadMaxFileMB != after.UploadMaxFileMB ||
+		if !slices.EqualFunc(before.Resources, after.Resources, config.SameDir) || before.UploadMaxMB != after.UploadMaxMB || before.UploadMaxFileMB != after.UploadMaxFileMB ||
 			before.accountPolicy() != after.accountPolicy() || before.TOTPConfigured != after.TOTPConfigured {
 			return errSettingsChanged
 		}

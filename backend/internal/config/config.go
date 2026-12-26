@@ -174,13 +174,14 @@ type ChatConfig struct {
 type Dir struct {
 	// Host controls combine active and paused records for display. The
 	// ordinary service YAML and runtime resource lists contain only active ones.
-	Disabled      bool   `yaml:"-" json:"disabled,omitempty"`
-	ID            string `yaml:"id" json:"id"`
-	Name          string `yaml:"name" json:"name"`
-	Type          string `yaml:"type,omitempty" json:"type"`
-	Path          string `yaml:"path" json:"path"`
-	AllowDownload bool   `yaml:"allow_download" json:"allowDownload"`
-	AllowUpload   bool   `yaml:"allow_upload" json:"allowUpload"`
+	Disabled      bool           `yaml:"-" json:"disabled,omitempty"`
+	ID            string         `yaml:"id" json:"id"`
+	Name          string         `yaml:"name" json:"name"`
+	Type          string         `yaml:"type,omitempty" json:"type"`
+	Path          string         `yaml:"path" json:"path"`
+	AllowDownload bool           `yaml:"allow_download" json:"allowDownload"`
+	AllowUpload   bool           `yaml:"allow_upload" json:"allowUpload"`
+	AccountAccess *AccountAccess `yaml:"account_access,omitempty" json:"accountAccess,omitempty"`
 }
 
 type PreparedSave struct {
@@ -349,6 +350,9 @@ func (c *Config) Clone() *Config {
 		panic("配置克隆失败")
 	}
 	out.source = c.source
+	// Disabled is intentionally absent from YAML, but not from a memory clone.
+	out.Storage.Dirs = CloneDirs(c.Storage.Dirs)
+	out.Storage.Shares = CloneDirs(c.Storage.Shares)
 	return &out
 }
 
@@ -669,6 +673,9 @@ func (c *Config) validate() error {
 	}
 	seenDirs := map[string]struct{}{}
 	for _, dir := range c.Resources() {
+		if _, err := NormalizeAccountAccess(dir.AccountAccess); err != nil {
+			return fmt.Errorf("资源 %s：%w", dir.ID, err)
+		}
 		if strings.TrimSpace(dir.ID) == "" {
 			return fmt.Errorf("storage 资源列表含空 ID")
 		}
@@ -710,6 +717,13 @@ func unsafeTrustedProxyPrefix(prefix netip.Prefix) bool {
 func normalizeResources(values []Dir, defaultType string) []Dir {
 	out := make([]Dir, 0, len(values))
 	for _, dir := range values {
+		if access, err := NormalizeAccountAccess(dir.AccountAccess); err == nil {
+			dir.AccountAccess = access
+		} else {
+			// SetResources has no error result. Keep invalid input isolated and
+			// visible to validate instead of silently widening permissions.
+			dir = CloneDir(dir)
+		}
 		dir.ID = strings.TrimSpace(dir.ID)
 		dir.Name = strings.TrimSpace(dir.Name)
 		dir.Path = strings.TrimSpace(dir.Path)
@@ -867,9 +881,17 @@ func intersectExtensions(left, right []string) string {
 
 func (c *Config) Dir(id string) (Dir, bool) {
 	// 目录 ID 是所有文件、令牌和审计操作的权限边界，禁止用前端传入的真实路径查找。
-	for _, d := range c.Resources() {
-		if d.ID == id {
-			return d, true
+	for _, group := range []struct {
+		dirs     []Dir
+		fallback string
+	}{{c.Storage.Dirs, ResourceDirectory}, {c.Storage.Shares, ResourceFile}} {
+		for _, d := range group.dirs {
+			if d.ID == id {
+				if d.Type == "" {
+					d.Type = group.fallback
+				}
+				return CloneDir(d), true
+			}
 		}
 	}
 	return Dir{}, false
@@ -881,13 +903,13 @@ func (c *Config) Resources() []Dir {
 		if dir.Type == "" {
 			dir.Type = ResourceDirectory
 		}
-		resources = append(resources, dir)
+		resources = append(resources, CloneDir(dir))
 	}
 	for _, share := range c.Storage.Shares {
 		if share.Type == "" {
 			share.Type = ResourceFile
 		}
-		resources = append(resources, share)
+		resources = append(resources, CloneDir(share))
 	}
 	return resources
 }

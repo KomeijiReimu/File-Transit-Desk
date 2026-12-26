@@ -60,11 +60,17 @@ func (c *Controller) withDeskAccounts(id string, use func(*store.Store, string) 
 	if err := c.checkManagementLocked(id, true); err != nil {
 		return err
 	}
+	return c.withDeskAccountsLocked(use)
+}
+
+// Callers already hold c.mu and have checked their management ID or settings
+// revision. A switch from visitor access must never query the visitor DB.
+func (c *Controller) withDeskAccountsLocked(use func(*store.Store, string) error) error {
 	cfg := c.profiles[service]
 	if c.profileErr != nil || c.serviceErr != nil || cfg.Auth.Admin.PasswordHash == "" {
 		return errors.New("请先检查并保存账号登录设置。")
 	}
-	if c.run != nil {
+	if c.run != nil && c.mode == service {
 		return use(c.run.store, cfg.Auth.Admin.Username)
 	}
 	invalid := errors.New("无法打开已保存的账号库，请检查数据目录。")

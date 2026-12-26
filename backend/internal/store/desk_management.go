@@ -26,6 +26,12 @@ func OpenDeskAccounts(path string, retain int) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{DB: db}
+	// Detect schema capabilities once, without running migrations or minting
+	// disposable identifiers for a pre-upgrade database.
+	if err := db.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name='access_key')`).Scan(&s.legacyAccountKeys); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	// Offline handles are short-lived; a periodic counter would never fire.
 	s.SetAuditPolicy(retain, 1)
 	return s, nil

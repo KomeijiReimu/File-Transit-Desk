@@ -91,7 +91,7 @@ func TestDeskLegacyIsolation(t *testing.T) {
 	}
 	_ = c.Close()
 	cli := newHost(t, root)
-	if got := cli.State().Settings; got.Resources[0] != old.Resources[0] || got.Access != "" {
+	if got := cli.State().Settings; !config.SameDir(got.Resources[0], old.Resources[0]) || got.Access != "" {
 		t.Fatal("visitor save modified token-only profile")
 	}
 	accounts, err := cli.Profile(service)
@@ -119,7 +119,7 @@ func TestDeskLegacyIsolation(t *testing.T) {
 		t.Fatalf("account downgrade: %+v", got)
 	}
 	q, err := c.Profile(quick)
-	if err != nil || q.Access != "password" || q.UploadMaxMB != 16 || q.UploadMaxFileMB != 8 || q.Resources[0] != in.Resources[0] {
+	if err != nil || q.Access != "password" || q.UploadMaxMB != 16 || q.UploadMaxFileMB != 8 || !config.SameDir(q.Resources[0], in.Resources[0]) {
 		t.Fatalf("visitor settings lost: %+v %v", q, err)
 	}
 	if err := c.Save(q); err != nil {
@@ -405,7 +405,7 @@ func TestDeskPause(t *testing.T) {
 			c = testDesk(t, root)
 			edit = c.State().Settings
 			n := len(edit.Resources)
-			if n == 0 || edit.Resources[n-1] != paused || mode == service && (n != 2 || edit.Resources[0].ID != "new-id") {
+			if n == 0 || !config.SameDir(edit.Resources[n-1], paused) || mode == service && (n != 2 || edit.Resources[0].ID != "new-id") {
 				t.Fatalf("paused record lost after restart: %+v", edit.Resources)
 			}
 			if err := c.Start(); err != nil {
@@ -424,7 +424,7 @@ func TestDeskPause(t *testing.T) {
 			if err := c.Apply(edit); err != nil {
 				t.Fatal(err)
 			}
-			if d, ok := c.profiles[mode].Dir(active.ID); !ok || d != active {
+			if d, ok := c.profiles[mode].Dir(active.ID); !ok || !config.SameDir(d, active) {
 				t.Fatal("permissions not restored")
 			}
 			if _, err := c.LinkSelected(active, "upload"); err != nil {

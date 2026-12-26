@@ -221,7 +221,9 @@ func (c *Controller) profileSnapshot(mode string) (Settings, bool) {
 		out.RegistrationApprovalRequired = policy.RegistrationApprovalRequired
 		out.TOTPEnabled, out.TOTPConfigured = policy.TOTPEnabled, configured
 		out.RemoteAdmin = c.remoteAdmin()
-		out.Resources = append(out.Resources, c.disk.ServicePaused...)
+		// Config.Resources already detached active selections. Paused entries
+		// belong to the host profile and need the same snapshot isolation.
+		out.Resources = append(out.Resources, config.CloneDirs(c.disk.ServicePaused)...)
 	} else if c.desk {
 		out.Access = "open"
 		if v := c.disk.Visitor; v != nil {
@@ -295,7 +297,11 @@ func (c *Controller) apply(in Settings, restart bool) (err error) {
 	if err != nil {
 		return err
 	}
-	resources, paused, err := splitResources(target.Resources, in.Resources)
+	requested, addedKeys, err := resolveResourceAccess(target, in)
+	if err != nil {
+		return err
+	}
+	resources, paused, err := splitResources(target.Resources, requested)
 	if err != nil {
 		return err
 	}
@@ -344,8 +350,28 @@ func (c *Controller) apply(in Settings, restart bool) (err error) {
 	if err := server.ValidateHostPaused(next.Resources(), paused); err != nil {
 		return err
 	}
+	if err := c.validateNewMembersLocked(addedKeys); err != nil {
+		return err
+	}
 	running := c.run != nil
 	if running {
+		if in.Mode == service && len(paused) != 0 {
+			// Web edits can replace the layered YAML without updating the
+			// controller's original document. Check the same source that will
+			// be reloaded on stop, without publishing either staged copy.
+			preview := next
+			if before.Mode == service {
+				preview, err = config.Load(c.bootstrap())
+				if err != nil {
+					return err
+				}
+				preview.SetResources(resources)
+			}
+			profile := c.disk
+			if err := profile.SetServicePaused(preview, paused); err != nil {
+				return err
+			}
+		}
 		// Filesystem validation may take time. Check again immediately before
 		// draining; stopForApply also catches writes finishing during drain.
 		if in.Revision != "" && c.profile(in.Mode).Revision != in.Revision {
@@ -356,6 +382,12 @@ func (c *Controller) apply(in Settings, restart bool) (err error) {
 		}
 		if err := c.stopForApply(before); err != nil {
 			return err
+		}
+		// An account could have been disabled from the web while draining.
+		if before.Mode == service {
+			if err := c.validateNewMembersLocked(addedKeys); err != nil {
+				return err
+			}
 		}
 		// Account settings can also be edited from the web. Use the freshly
 		// reloaded layered baseline so unrelated changes survive this save.
@@ -500,7 +532,10 @@ func (c *Controller) saveService(in Settings, old, next *config.Config, paused [
 		c.disk.RemoteAdmin = &remote
 	}
 	c.disk.Mode, c.disk.ServiceAutoHost, c.disk.TokenOnly = service, in.AutoHost, false
-	c.disk.ServicePaused = paused
+	if err := c.disk.SetServicePaused(next, paused); err != nil {
+		c.disk = previous
+		return err
+	}
 	if err := c.commitService(next, change); err != nil {
 		c.disk = previous
 		return err

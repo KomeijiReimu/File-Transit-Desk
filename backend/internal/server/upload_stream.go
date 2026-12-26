@@ -151,7 +151,7 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 		if opts.dir.ID == "" {
 			return "", "", fiber.NewError(fiber.StatusBadRequest, "请把 dirId 放在查询参数中，或放在文件字段之前。")
 		}
-		if !opts.dir.AllowUpload {
+		if !opts.dir.AllowUpload || opts.source == "session" && (!s.allowsUploadPath(opts.dir, rel) || !s.sessionResourceCurrent(c, opts.dir)) {
 			return "", "", fiber.ErrForbidden
 		}
 		targetDir, safeRel, err := s.prepareUploadTarget(c, opts.dir, rel)
@@ -200,7 +200,7 @@ func (s *Server) saveStreamingMultipart(c *fiber.Ctx, opts streamUploadOptions) 
 				switch fieldName {
 				case "dirId":
 					if fileCount == 0 && c.Query("dirId") == "" {
-						d, err := s.dirByID(strings.TrimSpace(string(value)))
+						d, err := s.accessibleDir(c, strings.TrimSpace(string(value)))
 						if err != nil {
 							return uploadResponse{}, err
 						}

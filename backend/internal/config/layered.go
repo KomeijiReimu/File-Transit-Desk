@@ -19,6 +19,7 @@ type configSource struct {
 	settingsPath string
 	document     *yaml.Node
 	baseline     *Config
+	resuming     map[string]*yaml.Node
 }
 
 func (c *Config) Legacy() bool { return c.source != nil && c.source.legacy }
@@ -110,6 +111,12 @@ func loadLayered(path string) (*Config, error) {
 		}
 		c.Auth.Admin = bootstrap.Admin
 		src.document = settings
+	}
+	storage := nodeField(src.document, "storage")
+	for _, field := range []string{"dirs", "shares"} {
+		if err := checkResourceAccessNodes(nodeField(storage, field), true); err != nil {
+			return nil, err
+		}
 	}
 	c.normalize()
 	if !src.legacy {
@@ -304,6 +311,15 @@ func settingsForSave(c *Config) ([]byte, error) {
 		}
 	}
 	doc.Content[0] = mergeConfigNode(doc.Content[0], before, after)
+	if len(c.source.resuming) != 0 {
+		storage := nodeField(doc, "storage")
+		for _, key := range []string{"dirs", "shares"} {
+			mergePausedItems(nodeField(storage, key), c.source.resuming)
+		}
+	}
+	if err := syncResourceAccess(doc, c); err != nil {
+		return nil, err
+	}
 	b, err := yaml.Marshal(doc)
 	if err != nil {
 		return nil, err
@@ -374,6 +390,9 @@ func MigrateConfig(path string) error {
 		removeNodeField(auth, "admin")
 	}
 	settings.Content[0] = mergeConfigNode(settings.Content[0], before, after)
+	if err := syncResourceAccess(settings, c); err != nil {
+		return err
+	}
 	settingsBytes, err := yaml.Marshal(settings)
 	if err != nil {
 		return err

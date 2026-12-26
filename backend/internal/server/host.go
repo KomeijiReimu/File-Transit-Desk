@@ -113,7 +113,7 @@ func ValidateHostResources(cfg *config.Config, bootstrap string) error {
 			return err
 		}
 	}
-	return nil
+	return validateAccessOverlap(cfg.Resources())
 }
 
 func ChangedHostResourceIDs(old, next *config.Config) []string {
@@ -229,8 +229,6 @@ func (r *Runtime) HostLink(expected config.Dir, kind string) (string, error) {
 // reject a requested lifetime above policy instead of silently shortening it.
 func (r *Runtime) HostLinkWithLimits(expected config.Dir, kind string, minutes, uses int) (string, error) {
 	s := r.server
-	s.configWriteMu.Lock()
-	defer s.configWriteMu.Unlock()
 	cfg := s.cfg()
 	if minutes < 0 || int64(minutes) > math.MaxInt64/int64(time.Minute) ||
 		cfg.Tokens.MaxTTLSeconds > 0 && int64(minutes) > cfg.Tokens.MaxTTLSeconds/60 ||
@@ -242,8 +240,11 @@ func (r *Runtime) HostLinkWithLimits(expected config.Dir, kind string, minutes, 
 		return "", errors.New("分享次数超出允许范围。")
 	}
 	dir, ok := cfg.Dir(expected.ID)
-	if !ok || dir != expected {
+	if !ok || !config.SameDir(dir, expected) {
 		return "", errors.New("共享内容已更改，请重新选择。")
+	}
+	if dir.AccountAccess != nil {
+		return "", errors.New("已限制访问账号，不能创建公开链接。")
 	}
 	if !(kind == "download" && dir.Type == config.ResourceFile && dir.AllowDownload ||
 		kind == "upload" && dir.Type == config.ResourceDirectory && dir.AllowUpload) {
@@ -252,7 +253,7 @@ func (r *Runtime) HostLinkWithLimits(expected config.Dir, kind string, minutes, 
 	if err := s.validateProtectedResourcePath(cfg, dir); err != nil {
 		return "", err
 	}
-	if err := validateResourcePath(dir); err != nil {
+	if err := validateResourcePathWithHook(dir, s.beforeResourceFileOpen); err != nil {
 		return "", err
 	}
 	if real, err := filepath.EvalSymlinks(dir.Path); err != nil || real != dir.Path {
@@ -264,7 +265,10 @@ func (r *Runtime) HostLinkWithLimits(expected config.Dir, kind string, minutes, 
 	}
 	token := &store.Token{Hash: hash, Type: kind, DirID: dir.ID, ResourceFingerprint: resourceAuthorizationFingerprint(dir),
 		MaxUses: uses, ExpiresAt: tokenExpiry(cfg, tokenRequest{TTLMinutes: int64(minutes)})}
-	if err := s.store.CreateTokenLimited(token, cfg.Abuse.Creation.MaxActiveTokens); err != nil {
+	if err := s.insertPublicToken(cfg, token); err != nil {
+		if errors.Is(err, fiber.ErrForbidden) {
+			return "", errors.New("共享内容已更改，请重新选择。")
+		}
 		return "", err
 	}
 	s.criticalAudit("token_create", "127.0.0.1", "本机创建"+tokenTypeLabel(kind)+"链接")

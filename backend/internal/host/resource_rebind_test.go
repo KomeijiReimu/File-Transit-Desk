@@ -255,7 +255,7 @@ func TestHostSavedPathRebind(t *testing.T) {
 				t.Errorf("saved a new target for an unchanged selection: %s", c.State().Settings.Resources[1].Path)
 			}
 			after := c.State()
-			if after.ManagementID != before.ManagementID || after.Running != before.Running || after.Stopping || !slices.Equal(before.Settings.Resources, after.Settings.Resources) {
+			if after.ManagementID != before.ManagementID || after.Running != before.Running || after.Stopping || !slices.EqualFunc(before.Settings.Resources, after.Settings.Resources, config.SameDir) {
 				t.Error("rejected edit changed the runtime or saved selection")
 			}
 			if got, err := os.ReadFile(file); err != nil || !bytes.Equal(original, got) {

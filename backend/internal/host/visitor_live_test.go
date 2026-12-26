@@ -101,7 +101,7 @@ func TestVisitorLiveResources(t *testing.T) {
 				t.Fatal(err)
 			}
 			c = testDesk(t, root)
-			if saved := c.State().Settings; !slices.Equal(saved.Resources, after.Settings.Resources) || saved.Access != access || !saved.VisitorChat {
+			if saved := c.State().Settings; !slices.EqualFunc(saved.Resources, after.Settings.Resources, config.SameDir) || saved.Access != access || !saved.VisitorChat {
 				t.Fatal("live edits not persisted")
 			}
 			if err := c.Start(); err != nil {
@@ -214,7 +214,7 @@ func TestVisitorLiveSaveFailure(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("uncertain profile continued serving")
 	}
-	if got := c.State(); got.Error == "" || got.Running || !slices.Equal(r.runtime.HostResources(), before.Resources) || c.Start() == nil {
+	if got := c.State(); got.Error == "" || got.Running || !slices.EqualFunc(r.runtime.HostResources(), before.Resources, config.SameDir) || c.Start() == nil {
 		t.Fatal("failed save published resources or cleared the error")
 	}
 }

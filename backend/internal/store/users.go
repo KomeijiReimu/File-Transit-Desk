@@ -13,6 +13,7 @@ var ErrLeaseSessionInvalid = errors.New("租约签发会话无效或已过期")
 
 type AccountUser struct {
 	ID           int64     `json:"id"`
+	AccessKey    string    `json:"accessKey,omitempty"`
 	Username     string    `json:"username"`
 	DisplayName  string    `json:"displayName"`
 	Status       string    `json:"status"`
@@ -30,6 +31,9 @@ auth_version INTEGER NOT NULL DEFAULT 1, created_at DATETIME NOT NULL, updated_a
 	if err != nil {
 		return err
 	}
+	if err := s.migrateAccountKeys(tx); err != nil {
+		return err
+	}
 	for _, table := range []string{"sessions", "download_leases", "upload_leases"} {
 		if err := s.addColumnIfMissing(tx, table, "user_id", "INTEGER"); err != nil {
 			return err
@@ -44,20 +48,28 @@ auth_version INTEGER NOT NULL DEFAULT 1, created_at DATETIME NOT NULL, updated_a
 	return s.addColumnIfMissing(tx, "sessions", "auth_method", "TEXT NOT NULL DEFAULT 'legacy'")
 }
 
-const accountColumns = `id, username, display_name, status, created_at, updated_at, password_hash, auth_version`
+const baseAccountColumns = `id, username, display_name, status, created_at, updated_at, password_hash, auth_version`
+const accountColumns = baseAccountColumns + `, access_key`
+
+func (s *Store) accountColumns() string {
+	if s.legacyAccountKeys {
+		return baseAccountColumns + `, ''`
+	}
+	return accountColumns
+}
 
 func scanAccount(row tokenScanner) (AccountUser, error) {
 	var u AccountUser
-	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Status, &u.CreatedAt, &u.UpdatedAt, &u.PasswordHash, &u.AuthVersion)
+	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Status, &u.CreatedAt, &u.UpdatedAt, &u.PasswordHash, &u.AuthVersion, &u.AccessKey)
 	return u, err
 }
 
 func (s *Store) AccountByUsername(username string) (AccountUser, error) {
-	return scanAccount(s.DB.QueryRow(`SELECT `+accountColumns+` FROM users WHERE username = ?`, username))
+	return scanAccount(s.DB.QueryRow(`SELECT `+s.accountColumns()+` FROM users WHERE username = ?`, username))
 }
 
 func (s *Store) Account(id int64) (AccountUser, error) {
-	return scanAccount(s.DB.QueryRow(`SELECT `+accountColumns+` FROM users WHERE id = ?`, id))
+	return scanAccount(s.DB.QueryRow(`SELECT `+s.accountColumns()+` FROM users WHERE id = ?`, id))
 }
 
 func (s *Store) CreateAccount(username, name, hash, status string) (AccountUser, error) {
@@ -83,7 +95,7 @@ func (s *Store) Accounts(query, status string, page, size int) ([]AccountUser, i
 	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM users`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.DB.Query(`SELECT `+accountColumns+` FROM users`+where+` ORDER BY id DESC LIMIT ? OFFSET ?`, append(args, size, (page-1)*size)...)
+	rows, err := s.DB.Query(`SELECT `+s.accountColumns()+` FROM users`+where+` ORDER BY id DESC LIMIT ? OFFSET ?`, append(args, size, (page-1)*size)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -107,7 +119,7 @@ func (s *Store) UpdateAccount(id int64, name, status *string, hash string, expec
 		return AccountUser{}, err
 	}
 	defer tx.Rollback()
-	u, err := scanAccount(tx.QueryRow(`SELECT `+accountColumns+` FROM users WHERE id = ?`, id))
+	u, err := scanAccount(tx.QueryRow(`SELECT `+s.accountColumns()+` FROM users WHERE id = ?`, id))
 	if err != nil {
 		return u, err
 	}

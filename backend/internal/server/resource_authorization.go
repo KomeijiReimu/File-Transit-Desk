@@ -35,7 +35,8 @@ func changedResourceIDs(oldResources, newResources []config.Dir) []string {
 }
 
 func sameResourceAuthorization(left, right config.Dir) bool {
-	return left.ID == right.ID && left.Type == right.Type && left.Path == right.Path && left.AllowDownload == right.AllowDownload && left.AllowUpload == right.AllowUpload
+	return left.ID == right.ID && left.Type == right.Type && left.Path == right.Path && left.AllowDownload == right.AllowDownload && left.AllowUpload == right.AllowUpload &&
+		config.SameAccountAccess(left.AccountAccess, right.AccountAccess)
 }
 
 func invalidResourcePathTextError() error {
@@ -83,10 +84,10 @@ func resourceFromRequest(in resourceRequest) (config.Dir, error) {
 		resource.Name = resource.ID
 	}
 	if resource.ID == "" || resource.Path == "" {
-		return resource, fiber.NewError(fiber.StatusBadRequest, "资源 ID 和路径不能为空。")
+		return resource, fiber.NewError(fiber.StatusBadRequest, "请填写共享标识和路径。")
 	}
 	if !validAPIResourceID(resource.ID) {
-		return resource, fiber.NewError(fiber.StatusBadRequest, "资源 ID 只能包含字母、数字、短横线和下划线。")
+		return resource, fiber.NewError(fiber.StatusBadRequest, "共享标识只能包含英文字母、数字、短横线和下划线。")
 	}
 	if resource.Type != config.ResourceDirectory && resource.Type != config.ResourceFile {
 		return resource, fiber.NewError(fiber.StatusBadRequest, "资源类型只能是目录或单文件。")
@@ -195,7 +196,8 @@ func (s *Server) resourceRequiresLegacyRestrictions(cfg *config.Config, resource
 }
 
 func validateLegacyResourceUpdate(current, next config.Dir) error {
-	if current.Path != next.Path || current.Type != next.Type || next.AllowDownload && !current.AllowDownload || next.AllowUpload && !current.AllowUpload {
+	widened := current.AccountAccess != nil && (next.AccountAccess == nil || len(addedMembers(current.AccountAccess, next.AccountAccess)) != 0)
+	if widened || current.Path != next.Path || current.Type != next.Type || next.AllowDownload && !current.AllowDownload || next.AllowUpload && !current.AllowUpload {
 		return newCodedAPIError(fiber.StatusForbidden, "resource_path_outside_allowlist", "旧资源只能删除、修改显示名称或收紧权限。")
 	}
 	return nil
@@ -343,6 +345,10 @@ func fingerprintAtPath(dir config.Dir, canonical string) string {
 		strconv.FormatBool(dir.AllowUpload),
 		strconv.FormatBool(dir.AllowDownload),
 	}, "\x00")
+	// Preserve v1 exactly for old resources and their outstanding links.
+	if a := dir.AccountAccess; a != nil {
+		material += "\x00account-access\x00" + a.Mode + "\x00" + strings.Join(a.Members, "\x00")
+	}
 	sum := sha256.Sum256([]byte(material))
 	return hex.EncodeToString(sum[:])
 }
@@ -414,13 +420,13 @@ func resourceTypeLabel(value string) string {
 }
 
 func (s *Server) dirFromQuery(c *fiber.Ctx) (config.Dir, error) {
-	return s.dirByID(c.Query("dirId"))
+	return s.accessibleDir(c, c.Query("dirId"))
 }
 
-func (s *Server) dirByID(dirID string) (config.Dir, error) {
+func (s *Server) accessibleDir(c *fiber.Ctx, dirID string) (config.Dir, error) {
 	dir, ok := s.cfg().Dir(dirID)
-	if !ok {
-		return dir, fiber.ErrNotFound
+	if !ok || !s.canAccessResource(c, dir) {
+		return config.Dir{}, fiber.ErrNotFound
 	}
 	if !s.resourceRootCurrent(dir) {
 		return config.Dir{}, fiber.ErrForbidden

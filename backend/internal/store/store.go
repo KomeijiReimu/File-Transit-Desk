@@ -25,11 +25,12 @@ var ErrOutstandingLeaseLimit = errors.New("outstanding lease limit reached")
 var ErrAuditMaintenance = errors.New("audit maintenance failed")
 
 type Store struct {
-	DB              *sql.DB
-	limitMu         sync.Mutex
-	auditRetain     atomic.Int64
-	auditPruneEvery atomic.Uint64
-	auditWriteCount atomic.Uint64
+	DB                *sql.DB
+	legacyAccountKeys bool // only offline handles opened before the access-key migration
+	limitMu           sync.Mutex
+	auditRetain       atomic.Int64
+	auditPruneEvery   atomic.Uint64
+	auditWriteCount   atomic.Uint64
 	// chatDestructiveMu coordinates destructive chat operations inside one
 	// backend process backed by one SQLite store. It is not a cross-process lock.
 	chatDestructiveMu sync.RWMutex
@@ -54,6 +55,7 @@ type Token struct {
 
 type Session struct {
 	UserID        sql.NullInt64
+	AccountKey    string `json:"-"`
 	AuthVersion   int64
 	AuthMethod    string
 	Username      string
@@ -378,9 +380,13 @@ func (s *Store) CreateSessionWithIdle(id string, expiresAt, idleExpiresAt time.T
 
 func (s *Store) Session(id string) (Session, error) {
 	var sess Session
-	err := s.DB.QueryRow(`SELECT s.id, s.expires_at, s.idle_expires_at, s.last_seen_at, s.created_at, s.role, CASE WHEN s.user_id IS NULL THEN s.name ELSE u.display_name END, s.user_id, s.auth_version, s.auth_method, COALESCE(u.username,'') FROM sessions s LEFT JOIN users u ON s.user_id=u.id WHERE s.id = ? AND (s.user_id IS NULL OR (u.status='active' AND u.auth_version=s.auth_version))`, hashSessionID(id)).Scan(
+	key := `''`
+	if !s.legacyAccountKeys {
+		key = `CASE WHEN s.auth_method='account' AND s.role='user' AND u.id IS NOT NULL AND NOT (` + hostGuestPredicate + `) THEN COALESCE(u.access_key,'') ELSE '' END`
+	}
+	err := s.DB.QueryRow(`SELECT s.id, s.expires_at, s.idle_expires_at, s.last_seen_at, s.created_at, s.role, CASE WHEN s.user_id IS NULL THEN s.name ELSE u.display_name END, s.user_id, s.auth_version, s.auth_method, COALESCE(u.username,''), `+key+` FROM sessions s LEFT JOIN users u ON s.user_id=u.id WHERE s.id = ? AND (s.user_id IS NULL OR (u.status='active' AND u.auth_version=s.auth_version))`, hashSessionID(id)).Scan(
 		&sess.ID, &sess.ExpiresAt, &sess.IdleExpiresAt, &sess.LastSeenAt, &sess.CreatedAt, &sess.Role, &sess.Name,
-		&sess.UserID, &sess.AuthVersion, &sess.AuthMethod, &sess.Username,
+		&sess.UserID, &sess.AuthVersion, &sess.AuthMethod, &sess.Username, &sess.AccountKey,
 	)
 	return sess, err
 }

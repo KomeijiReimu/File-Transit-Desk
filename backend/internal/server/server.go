@@ -34,6 +34,7 @@ type Server struct {
 	configWriteMu  sync.Mutex
 	transferGateMu sync.RWMutex
 	config         *config.Config
+	configRevision uint64 // guarded by configMu; scoped to the current runtime
 	configPath     string
 	store          *store.Store
 	loginLimiter   *loginLimiter
@@ -159,6 +160,12 @@ func NewWithOptions(cfg *config.Config, st *store.Store, configPath string, opti
 	if err != nil {
 		return nil, err
 	}
+	if err := validateAccessOverlap(cfg.Resources()); err != nil {
+		return nil, err
+	}
+	if err := ValidateHostPaused(cfg.Resources(), options.HostPaused); err != nil {
+		return nil, err
+	}
 	if visitor != nil {
 		if err := requireVisitorStore(st); err != nil {
 			return nil, err
@@ -190,7 +197,7 @@ func NewWithOptions(cfg *config.Config, st *store.Store, configPath string, opti
 	s.disableRemoteAdmin = disableRemoteAdmin
 	s.visitor = visitor
 	s.hostPrivateDir = options.HostPrivateDir
-	s.hostPaused = append([]config.Dir(nil), options.HostPaused...)
+	s.hostPaused = config.CloneDirs(options.HostPaused)
 	s.uploadTempWalker = options.uploadTempWalker
 	s.uploadTempKey, err = st.UploadTempKey()
 	if err != nil {
@@ -320,6 +327,7 @@ func (s *Server) replaceConfig(next *config.Config) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 	s.config = next
+	s.configRevision++
 }
 
 func jsonErrorHandler(c *fiber.Ctx, err error) error {

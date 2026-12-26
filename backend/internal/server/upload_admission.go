@@ -22,7 +22,7 @@ func (s *Server) registerUploadTransfer(c *fiber.Ctx, rec *transferRecord, expec
 	s.transferGateMu.RLock()
 	defer s.transferGateMu.RUnlock()
 	currentDir, ok := s.cfg().Dir(rec.DirID)
-	if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(expectedFingerprint, currentDir) {
+	if !ok || !s.matchesUploadBinding(rec.OwnerType, expectedFingerprint, currentDir) {
 		return fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
 	}
 	if !s.transfers.hasBoundUploadPermit(rec.PermitID, rec.DirID, expectedFingerprint) {
@@ -30,6 +30,10 @@ func (s *Server) registerUploadTransfer(c *fiber.Ctx, rec *transferRecord, expec
 	}
 	s.transfers.add(rec)
 	return nil
+}
+
+func (s *Server) matchesUploadBinding(ownerType, fingerprint string, dir config.Dir) bool {
+	return dir.AllowUpload && (ownerType != "token" || dir.AccountAccess == nil) && s.matchesResourceBinding(fingerprint, dir)
 }
 
 func (s *Server) acquireUploadPermit(c *fiber.Ctx, dirID, expectedFingerprint, ownerType, ownerID string) (string, error) {
@@ -51,7 +55,7 @@ func (s *Server) acquireUploadPermit(c *fiber.Ctx, dirID, expectedFingerprint, o
 	}
 	if dirID != "" {
 		currentDir, ok := s.cfg().Dir(dirID)
-		if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(expectedFingerprint, currentDir) {
+		if !ok || !s.matchesUploadBinding(ownerType, expectedFingerprint, currentDir) {
 			return "", fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
 		}
 	}
@@ -66,7 +70,7 @@ func (s *Server) bindUploadPermit(c *fiber.Ctx, permitID string, dir config.Dir,
 	s.transferGateMu.RLock()
 	defer s.transferGateMu.RUnlock()
 	currentDir, ok := s.cfg().Dir(dir.ID)
-	if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(expectedFingerprint, currentDir) {
+	if !ok || !s.canAccessResource(c, currentDir) || !currentDir.AllowUpload || !s.matchesResourceBinding(expectedFingerprint, currentDir) {
 		return fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
 	}
 	if err := s.transfers.bindUploadPermit(permitID, dir.ID, expectedFingerprint, s.cfg().Abuse.Uploads.PerResource); err != nil {
@@ -105,7 +109,7 @@ func (s *Server) commitUploadCandidate(ctx context.Context, permitID, dirID, exp
 		return false, fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
 	}
 	currentDir, ok := s.cfg().Dir(dirID)
-	if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(expectedFingerprint, currentDir) {
+	if !ok || !s.matchesUploadBinding(permit.OwnerType, expectedFingerprint, currentDir) {
 		return false, fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
 	}
 	// Recheck both the selection and pinned file after any durable

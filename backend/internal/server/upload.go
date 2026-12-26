@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -56,7 +57,7 @@ func (s *Server) uploadFiles(c *fiber.Ctx) error {
 	var dir config.Dir
 	var err error
 	if dirID != "" {
-		dir, err = s.dirByID(dirID)
+		dir, err = s.accessibleDir(c, dirID)
 		if err != nil {
 			return err
 		}
@@ -90,7 +91,7 @@ func (s *Server) createUploadLease(c *fiber.Ctx) error {
 	if err := c.BodyParser(&in); err != nil {
 		return fiber.ErrBadRequest
 	}
-	dir, err := s.dirByID(in.DirID)
+	dir, err := s.accessibleDir(c, in.DirID)
 	if err != nil && in.ResourceVersion != "" {
 		return newCodedAPIError(409, "resource_version_changed", "原共享位置已移除，请重新选择上传位置。")
 	}
@@ -132,12 +133,26 @@ func (s *Server) createUploadLease(c *fiber.Ctx) error {
 	now := time.Now()
 	expiresAt := now.Add(time.Duration(s.cfg().Auth.UploadLeaseTTLSeconds) * time.Second)
 	lease := store.UploadLease{Hash: hash, Source: "session", SessionID: sessionID, Role: fmt.Sprint(c.Locals("role")), DirID: dir.ID, Path: safeRel, FileName: name, FileSize: in.FileSize, ResourceFingerprint: fingerprint, ExpiresAt: expiresAt, CreatedAt: now, ClientIP: s.clientIP(c)}
-	resp, err := s.issueUploadLease(c, &lease, in.OperationID, plain, "/api/files/upload-by-lease", "/api/files/upload-raw-by-lease")
+	resp, err := s.issueResourceUploadLease(c, dir, nil, &lease, in.OperationID, plain)
 	if err != nil {
 		return err
 	}
 	s.criticalAudit("upload_lease_create", s.clientIP(c), fmt.Sprintf("目录 %s，路径 %s，文件 %s", dir.ID, displayPath(safeRel), name))
 	return c.JSON(resp)
+}
+
+func (s *Server) issueResourceUploadLease(c *fiber.Ctx, dir config.Dir, token *store.Token, lease *store.UploadLease, operationID, plain string) (uploadLeaseResponse, error) {
+	uploadURL, rawURL := "/api/files/upload-by-lease", "/api/files/upload-raw-by-lease"
+	if token != nil {
+		uploadURL, rawURL = "/t/"+url.PathEscape(c.Params("token"))+"/upload", "/t/upload-raw-by-lease"
+	}
+	var resp uploadLeaseResponse
+	err := s.withLeaseAuthorization(c, dir, token, func() error {
+		var issueErr error
+		resp, issueErr = s.issueUploadLease(c, lease, operationID, plain, uploadURL, rawURL)
+		return issueErr
+	})
+	return resp, err
 }
 
 func (s *Server) uploadByLease(c *fiber.Ctx) error {
@@ -164,7 +179,7 @@ func (s *Server) uploadByLease(c *fiber.Ctx) error {
 		return fiber.ErrUnauthorized
 	}
 	dir, ok := s.cfg().Dir(lease.DirID)
-	if !ok || !s.allowsUploadPath(dir, lease.Path) {
+	if !ok || !s.allowsUploadLease(dir, lease) {
 		return fiber.ErrForbidden
 	}
 	if !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
@@ -190,7 +205,7 @@ func (s *Server) uploadByLease(c *fiber.Ctx) error {
 		return permitErr
 	}
 	dir, ok = s.cfg().Dir(lease.DirID)
-	if !ok || !s.allowsUploadPath(dir, lease.Path) || !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
+	if !ok || !s.allowsUploadLease(dir, lease) || !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
 		return fiber.ErrForbidden
 	}
 	resp, err := s.saveStreamingMultipart(c, streamUploadOptions{dir: dir, rel: lease.Path, source: "upload_lease", ownerType: ownerType, ownerID: ownerID, permitID: permitID, transferID: uploadLeaseTransferID(lease.ID), lease: &lease, fixedFileName: lease.FileName, expectedSize: lease.FileSize, expectedFingerprint: lease.ResourceFingerprint})
@@ -232,7 +247,7 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 		return uploadResponse{}, fiber.ErrUnauthorized
 	}
 	dir, ok := s.cfg().Dir(lease.DirID)
-	if !ok || !s.allowsUploadPath(dir, lease.Path) {
+	if !ok || !s.allowsUploadLease(dir, lease) {
 		return uploadResponse{}, fiber.ErrForbidden
 	}
 	if !s.matchesResourceBinding(lease.ResourceFingerprint, dir) {
@@ -270,7 +285,7 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 		return uploadResponse{}, permitErr
 	}
 	currentDir, ok = s.cfg().Dir(lease.DirID)
-	if !ok || !s.allowsUploadPath(currentDir, lease.Path) || !s.matchesResourceBinding(lease.ResourceFingerprint, currentDir) {
+	if !ok || !s.allowsUploadLease(currentDir, lease) || !s.matchesResourceBinding(lease.ResourceFingerprint, currentDir) {
 		return uploadResponse{}, fiber.ErrForbidden
 	}
 	if wantSource == "public_token" {
@@ -286,7 +301,7 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 			return uploadResponse{}, fiber.ErrForbidden
 		}
 		currentDir, ok = s.cfg().Dir(lease.DirID)
-		if !ok || !currentDir.AllowUpload || reservedToken.DirID != lease.DirID || reservedToken.Path != lease.Path || !s.matchesResourceBinding(lease.ResourceFingerprint, currentDir) || reservedToken.ResourceFingerprint != lease.ResourceFingerprint {
+		if !ok || !currentDir.AllowUpload || reservedToken.DirID != lease.DirID || reservedToken.Path != lease.Path || !s.matchesPublicBinding(lease.ResourceFingerprint, currentDir) || reservedToken.ResourceFingerprint != lease.ResourceFingerprint {
 			return uploadResponse{}, fiber.ErrForbidden
 		}
 	}
@@ -299,6 +314,10 @@ func (s *Server) handleRawUploadByLease(c *fiber.Ctx, wantSource string) (upload
 	// The reservation is exact; never delete a published file to adjust quota.
 	published = true
 	return resp, nil
+}
+
+func (s *Server) allowsUploadLease(dir config.Dir, lease store.UploadLease) bool {
+	return s.allowsUploadPath(dir, lease.Path) && allowsLeaseOwner(dir, lease.Source, lease.Role, lease.UserID)
 }
 
 func uploadLeaseTransferID(id int64) string {

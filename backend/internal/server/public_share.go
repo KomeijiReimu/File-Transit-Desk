@@ -19,6 +19,10 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
+func (s *Server) matchesPublicBinding(stored string, dir config.Dir) bool {
+	return dir.AccountAccess == nil && s.matchesResourceBinding(stored, dir)
+}
+
 func (s *Server) createPublicDownloadLease(c *fiber.Ctx) error {
 	tokenHash := security.HashToken(c.Params("token"))
 	if err := s.checkLeaseCreationRate(c, "public:"+tokenHash, true); err != nil {
@@ -62,7 +66,7 @@ func (s *Server) publicTokenInfo(c *fiber.Ctx) error {
 		if !ok {
 			valid = false
 			reason = "resource_unavailable"
-		} else if !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
+		} else if !s.matchesPublicBinding(t.ResourceFingerprint, dir) {
 			valid = false
 			reason = "resource_binding_invalid"
 		} else if t.Type == "download" && !dir.AllowDownload || t.Type == "upload" && !dir.AllowUpload {
@@ -169,13 +173,13 @@ func (s *Server) createPublicUploadLease(c *fiber.Ctx) error {
 		return err
 	}
 	currentDir, ok := s.cfg().Dir(t.DirID)
-	if !ok || !currentDir.AllowUpload || !s.matchesResourceBinding(t.ResourceFingerprint, currentDir) {
+	if !ok || !currentDir.AllowUpload || !s.matchesPublicBinding(t.ResourceFingerprint, currentDir) {
 		return fiber.ErrForbidden
 	}
 	now := time.Now()
 	expiresAt := publicLeaseExpiry(now, time.Duration(s.cfg().Auth.UploadLeaseTTLSeconds)*time.Second, t.ExpiresAt)
 	lease := store.UploadLease{Hash: hash, Source: "public_token", TokenID: sql.NullInt64{Int64: t.ID, Valid: true}, Role: "public", DirID: currentDir.ID, Path: safeRel, FileName: name, FileSize: in.FileSize, ResourceFingerprint: resourceAuthorizationFingerprint(currentDir), ExpiresAt: expiresAt, CreatedAt: now, ClientIP: s.clientIP(c)}
-	resp, err := s.issueUploadLease(c, &lease, in.OperationID, plain, "/t/"+url.PathEscape(c.Params("token"))+"/upload", "/t/upload-raw-by-lease")
+	resp, err := s.issueResourceUploadLease(c, currentDir, &t, &lease, in.OperationID, plain)
 	if err != nil {
 		return err
 	}
@@ -261,7 +265,7 @@ func (s *Server) createPublicDownloadLeaseRecord(c *fiber.Ctx) (store.DownloadLe
 		return store.DownloadLease{}, "", err
 	}
 	_ = full
-	lease, plain, err := s.createLeaseRecord(store.DownloadLease{
+	lease, plain, err := s.createLeaseRecord(c, reservedDir, &reserved, store.DownloadLease{
 		Source:              "public_token",
 		TokenID:             sql.NullInt64{Int64: reserved.ID, Valid: true},
 		DirID:               dir.ID,
@@ -317,7 +321,7 @@ func (s *Server) publicUpload(c *fiber.Ctx) error {
 		}
 	}()
 	dir, ok := s.cfg().Dir(t.DirID)
-	if !ok || !dir.AllowUpload || !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
+	if !ok || !dir.AllowUpload || !s.matchesPublicBinding(t.ResourceFingerprint, dir) {
 		s.releaseTokenUse(t.ID, contentLength, "public multipart resource recheck")
 		return fiber.ErrForbidden
 	}
@@ -385,7 +389,7 @@ func (s *Server) reservePublicToken(c *fiber.Ctx, tokenType string, uploadBytes 
 		s.releaseTokenUse(t.ID, uploadBytes, "public token missing resource")
 		return t, dir, fiber.ErrForbidden
 	}
-	if !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
+	if !s.matchesPublicBinding(t.ResourceFingerprint, dir) {
 		s.releaseTokenUse(t.ID, uploadBytes, "public token resource fingerprint")
 		return t, dir, fiber.ErrForbidden
 	}
@@ -420,7 +424,7 @@ func (s *Server) lookupPublicToken(c *fiber.Ctx, tokenType string) (store.Token,
 	if !ok {
 		return t, dir, fiber.ErrForbidden
 	}
-	if !s.matchesResourceBinding(t.ResourceFingerprint, dir) {
+	if !s.matchesPublicBinding(t.ResourceFingerprint, dir) {
 		return t, dir, fiber.ErrForbidden
 	}
 	if tokenType == "download" && !dir.AllowDownload {
