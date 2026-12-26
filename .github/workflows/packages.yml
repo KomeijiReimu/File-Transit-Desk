@@ -159,18 +159,22 @@ jobs:
         run: bash packaging/sign-macos.sh app
       - name: Smoke actual binary in clean state (SQLite, upload, download, restart)
         run: '"$PY" scripts/smoke-desktop.py "$EXE"'
-      - name: Exercise the Mac window and management link in a separate WebKit test build
+      - name: Exercise management and release links in a separate Mac WebKit test build
         id: mac_window
         if: matrix.system == 'darwin' && startsWith(github.ref, 'refs/heads/candidate/')
         timeout-minutes: 4
         run: |
           go build -C backend -mod=readonly -trimpath -buildvcs=false -tags 'embedweb macos_smoke' -o "$RUNNER_TEMP/mac-window-smoke" ./cmd/desktop
           python3 -B scripts/smoke-macos.py "$EXE" "$RUNNER_TEMP/mac-window-smoke"
+          test -s "$RUNNER_TEMP/mac-management.png"
+          test -s "$RUNNER_TEMP/mac-release.png"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         if: ${{ !cancelled() && matrix.system == 'darwin' && (steps.mac_window.outcome == 'success' || steps.mac_window.outcome == 'failure') }}
         with:
           name: macos-${{ matrix.arch }}-control-window
-          path: ${{ runner.temp }}/mac-management.png
+          path: |
+            ${{ runner.temp }}/mac-management.png
+            ${{ runner.temp }}/mac-release.png
           if-no-files-found: ${{ steps.mac_window.outcome == 'success' && 'error' || 'warn' }}
           retention-days: 3
       - name: Verify desktop upgrade, private shares and offline rollback

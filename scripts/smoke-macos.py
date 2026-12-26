@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 desktop = runpy.run_path(str(Path(__file__).with_name('smoke-desktop.py')))
-complete = b'Mac window: one handoff, same document and one WebView window across five further samples'
+complete = b'Mac window: both links delivered once, update closed and sharing stopped in the original window'
 
 
 def prepare(exe, root, port):
@@ -36,29 +36,35 @@ def prepare(exe, root, port):
                 proc.kill()
 
 
-def exercise(exe, root, port, screenshot):
-    output = b''
+def exercise(exe, root, port, scratch):
+    output = errors = b''
+    snapshots = []
     try:
         proc = subprocess.run([exe, '-data', root / 'profile'],
-                              cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               env={**os.environ, 'FTD_MAC_SMOKE_ORIGIN': f'http://127.0.0.1:{port}/'},
                               timeout=55, check=False)
-        output = proc.stdout
-        proc.check_returncode()
-        assert output.splitlines().count(complete) == 1
+        output, errors = proc.stdout, proc.stderr
+        if proc.returncode != 0 or output.splitlines().count(complete) != 1:
+            raise RuntimeError('Mac window: missing completion or unclean exit')
     except subprocess.TimeoutExpired as expired:
-        output = expired.stdout or b''
-        raise
+        output, errors = expired.stdout or b'', expired.stderr or b''
+        raise TimeoutError('Mac window: timed out after 55 seconds') from None
     finally:
         for line in output.splitlines():
             if line.startswith(b'Mac window: '):
                 print(line.decode(), flush=True)
-        image = root / 'management.png'
-        if image.is_file() and image.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'):
-            image.rename(screenshot)
-        else:
-            print('Mac window: no management snapshot captured', flush=True)
-    assert screenshot.is_file()
+        for line in errors.splitlines():
+            if line.startswith(b'Mac window check failed: '):
+                print(line.decode(), flush=True)
+        for name in ('management', 'release'):
+            image = root / f'{name}.png'
+            if image.is_file() and image.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'):
+                snapshots.append(image.rename(scratch / f'mac-{name}.png'))
+            else:
+                print(f'Mac window: no {name} snapshot captured', flush=True)
+    if len(snapshots) != 2:
+        raise RuntimeError('Mac window: incomplete snapshot evidence')
 
 
 if __name__ == '__main__':
@@ -67,4 +73,4 @@ if __name__ == '__main__':
         root = Path(work).resolve()
         port = desktop['free_port']()
         prepare(Path(sys.argv[1]).resolve(strict=True), root, port)
-        exercise(Path(sys.argv[2]).resolve(strict=True), root, port, scratch / 'mac-management.png')
+        exercise(Path(sys.argv[2]).resolve(strict=True), root, port, scratch)
