@@ -293,7 +293,7 @@ class QuickTransferTest {
         EXPORT_NOTICE, INBOX_BOUNDS, DISMISS_NOTICE, SETTINGS_REJECT, SHEET_BOUNDS, SHEET_DISMISS, NO_REPLAY,
     }
 
-    private val rejectedPort = "请选择局域网地址或仅本机，端口范围为 1 至 65535。"
+    private val rejectedPort = "请输入 1 到 65535 之间的端口号。"
 
     private fun captureStep(part: CaptureStep) {
         report.appendText("cycle=$cycle phase=$currentPhase captureStep=$part\n")

@@ -136,6 +136,18 @@ func TestMissingPausedCopy(t *testing.T) {
 	}
 }
 
+func TestNetworkValidationFeedback(t *testing.T) {
+	c := openFixture(t, t.TempDir())
+	if err := c.Configure("0.0.0.0", 17878); err == nil || err.Error() != "请选择局域网地址或「仅本机」。" {
+		t.Fatalf("unexpected address feedback: %v", err)
+	}
+	for _, err := range []error{c.Configure("127.0.0.1", 0), c.ConfigureAuto(65536)} {
+		if err == nil || err.Error() != "请输入 1 到 65535 之间的端口号。" {
+			t.Fatalf("unexpected port feedback: %v", err)
+		}
+	}
+}
+
 func TestPrivateDeskPaths(t *testing.T) {
 	root := t.TempDir()
 	if _, err := Open(root); !errors.Is(err, unsafePath) {

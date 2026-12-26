@@ -148,8 +148,11 @@ func (c *Client) validate(s host.Settings) error {
 		return errors.New("请使用免密访问或访问密码。")
 	}
 	ip := net.ParseIP(s.Host)
-	if (!s.AutoHost && !ip.IsPrivate() && s.Host != "127.0.0.1") || s.Port < 1 || s.Port > 65535 {
-		return errors.New("请选择局域网地址或仅本机，端口范围为 1 至 65535。")
+	if !s.AutoHost && !ip.IsPrivate() && s.Host != "127.0.0.1" {
+		return errors.New("请选择局域网地址或「仅本机」。")
+	}
+	if s.Port < 1 || s.Port > 65535 {
+		return errors.New("请输入 1 到 65535 之间的端口号。")
 	}
 	inbox := false
 	for _, r := range s.Resources {
