@@ -9,7 +9,7 @@ enableAutoUnmount(afterEach)
 
 describe('全站传输', () => {
   it.each([
-    ['upload', '上传', '发起方需要重新上传未完成的文件'],
+    ['upload', '上传', '未完成的文件需要重新上传'],
     ['download', '下载', '接收方可能需要重新开始下载'],
   ])('取消 %s 时说明作用对象与后果，仅确认后取消对应任务', async (type, kind, impact) => {
     api.activeTransfers.mockResolvedValue({ transfers: [
@@ -28,8 +28,8 @@ describe('全站传输', () => {
     const dialog = wrapper.get('[role="dialog"]')
     expect(dialog.get('h2').text()).toBe('取消这项传输？')
     expect(dialog.text()).toContain('b.txt')
-    expect(dialog.text()).toContain('取消后')
-    expect(dialog.text()).toContain('立即中断')
+    expect(dialog.text()).toContain(`将尝试停止${kind}`)
+    expect(dialog.text()).not.toContain('立即中断')
     expect(dialog.text()).toContain(impact)
     await dialog.get('.ghost-btn').trigger('click')
     expect(api.cancelTransfer).not.toHaveBeenCalled()

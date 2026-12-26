@@ -92,7 +92,7 @@ onBeforeUnmount(() => {
     </ul>
     <HostDialog v-if="target" title="取消传输？" :pending="!!cancelling" @close="confirming = ''">
       <strong class="hd-path">{{ target.fileName }}</strong>
-      <p>取消后，发送方需要重新上传文件。</p>
+      <p>将尝试停止上传。未完成的文件需要重新上传。</p>
       <p v-if="cancelError || loadError" class="hd-error" role="alert">{{ cancelError || loadError }}</p>
       <div class="hd-actions">
         <button type="button" class="hd-button" data-initial-focus :disabled="!!cancelling" @click="confirming = ''; cancelError = ''">继续传输</button>

@@ -33,8 +33,8 @@ const refreshStatus = computed(() => {
   return `最后更新：${lastSuccessfulAt.value.toLocaleTimeString('zh-CN', { hour12: false })}`
 })
 const cancelDialogMessage = computed(() => pendingCancel.value?.type === 'upload'
-  ? '取消后，上传会立即中断，发起方需要重新上传未完成的文件。'
-  : '取消后，下载会立即中断，接收方可能需要重新开始下载。')
+  ? '将尝试停止上传。未完成的文件需要重新上传。'
+  : '将尝试停止下载。接收方可能需要重新开始下载。')
 
 function progressOf(item: TransferRecord) {
   if (item.bestEffort || item.totalBytes === undefined || item.totalBytes <= 0 || item.transferredBytes === undefined) return undefined

@@ -798,7 +798,7 @@ class QuickTransferTest {
         }
         step(Phase.CONFIRM_CANCEL) {
             ui.onNodeWithText("取消上传？").assertIsDisplayed()
-            ui.onNodeWithText("取消后，发送方需要重新上传文件。").assertIsDisplayed()
+            ui.onNodeWithText("将尝试停止上传。未完成的文件需要重新上传。").assertIsDisplayed()
             check(state.draining && state.transfers.any { it.fileName == pausedName && it.canCancel })
             ui.onNodeWithText("取消上传").assertIsEnabled().performClick()
         }

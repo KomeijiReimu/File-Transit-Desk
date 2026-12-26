@@ -1809,7 +1809,7 @@ describe('本机控制中心', () => {
     expect(nameOf(progress.element)).toBe('传输进度')
     await click('取消传输')
     expect(dialog('取消传输？').text()).toContain('a.txt')
-    expect(dialog('取消传输？').text()).toContain('发送方需要重新上传文件')
+    expect(dialog('取消传输？').text()).toContain('将尝试停止上传。未完成的文件需要重新上传。')
     await click('继续传输', dialog('取消传输？'))
     await click('取消传输')
     expect(requests('cancel')).toHaveLength(0)

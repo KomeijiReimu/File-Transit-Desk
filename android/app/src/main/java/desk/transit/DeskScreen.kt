@@ -154,7 +154,7 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
             }
             owner != null && upload != null -> DeskSheet("取消上传？", dismiss = { cancelId = null }) {
                 if (upload.fileName.isNotBlank()) Hint(upload.fileName)
-                Hint("取消后，发送方需要重新上传文件。")
+                Hint("将尝试停止上传。未完成的文件需要重新上传。")
                 DeskButton("取消上传", Modifier.fillMaxWidth(), style = ButtonStyle.Destructive,
                     enabled = state.canCancelUploads) {
                     cancelId = null
