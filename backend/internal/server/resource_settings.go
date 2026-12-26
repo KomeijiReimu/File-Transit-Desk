@@ -268,7 +268,9 @@ func (s *Server) updateResource(c *fiber.Ctx) error {
 	if err := c.BodyParser(&in); err != nil {
 		return fiber.ErrBadRequest
 	}
-	in.ID = c.Params("id")
+	// Fiber reuses the route buffer after this handler. The live config (and
+	// the fallback display name) must keep the same ID as the saved settings.
+	in.ID = strings.Clone(c.Params("id"))
 	resource, err := s.resolveResourceRequest(in)
 	if err != nil {
 		return err

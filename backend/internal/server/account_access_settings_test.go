@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"filetrans-backend/internal/config"
+
+	"github.com/gofiber/fiber/v2"
 )
 
 func TestResourceAccessManagementAndVisibility(t *testing.T) {
@@ -74,6 +76,58 @@ func TestResourceAccessManagementAndVisibility(t *testing.T) {
 	edit("新名称", open.ResourceVersion, `,"accountAccess":`+string(access), 200)
 	visible("other", 0)
 	visible("member", 1)
+}
+
+func TestResourceUpdateOwnsRouteID(t *testing.T) {
+	rt, dir := accountFilesRuntime(t)
+	other, err := rt.store.AccountByUsername("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := &config.AccountAccess{Mode: "selected", Members: []string{other.AccessKey}}
+	payload, err := json.Marshal(resourceRequest{Path: dir.Path, AllowDownload: true,
+		ResourceVersion: editableResource(dir).ResourceVersion, AccountAccess: access})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Deterministically reuse the path buffer just after the update, without
+	// depending on which pooled context receives the next request.
+	const prefix = "/api/config/resources/"
+	app := fiber.New()
+	app.Put(prefix+":id", func(c *fiber.Ctx) error {
+		if err := rt.server.updateResource(c); err != nil {
+			return err
+		}
+		c.Path(prefix + strings.Repeat("x", len(dir.ID)))
+		return nil
+	})
+	visitorRequest(t, &Runtime{App: app}, "PUT", prefix+dir.ID, string(payload), nil, 200)
+	saved, err := config.Load(rt.server.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for source, cfg := range map[string]*config.Config{"memory": rt.server.cfg(), "disk": saved} {
+		item, ok := cfg.Dir(dir.ID)
+		if !ok || item.Name != dir.ID || !config.SameAccountAccess(item.AccountAccess, access) {
+			t.Fatalf("%s lost the resource ID, default name or member selection after the update", source)
+		}
+	}
+	list := "/api/files/list?dirId=" + dir.ID
+	visitorRequest(t, rt, "GET", list, "", &http.Cookie{Name: "sid", Value: "member"}, 404)
+	newMember := &http.Cookie{Name: "sid", Value: "other"}
+	_, listing := visitorRequest(t, rt, "GET", list, "", newMember, 200)
+	if !strings.Contains(listing, "private.txt") {
+		t.Fatal("new member cannot see the file")
+	}
+	_, data := visitorRequest(t, rt, "POST", "/api/files/download-lease",
+		fmt.Sprintf(`{"dirId":%q,"path":"private.txt"}`, dir.ID), newMember, 200)
+	var lease downloadLeaseResponse
+	if err := json.Unmarshal([]byte(data), &lease); err != nil {
+		t.Fatal(err)
+	}
+	if _, body := visitorRequest(t, rt, "GET", lease.URL, "", nil, 200); body != "private" {
+		t.Fatal("new member downloaded different content")
+	}
 }
 
 func TestMemberReplacementRevokesOnlyThatLocationsLeases(t *testing.T) {

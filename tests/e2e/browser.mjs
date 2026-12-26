@@ -1068,22 +1068,62 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
 
   const phones = [await newPage(browser, phone), await newPage(browser, phone)]
   const sessions = []
+  const visits = report.at(-1).accountVisits = []
   async function visibleTo(index, allowed) {
     const page = phones[index]
+    const visit = { phone: index + 1, allowed, phase: 'locations', responses: [] }
+    visits.push(visit)
+    // Never include a URL, a lease, a resource path or an account identifier.
+    const endpoints = new Map([
+      ['/api/dirs', 'locations'], ['/api/files/list', 'list'],
+      ['/api/files/download-lease', 'issue'], ['/api/files/download-by-lease', 'download'],
+    ])
+    const record = response => {
+      const endpoint = endpoints.get(new URL(response.url()).pathname)
+      if (endpoint) visit.responses.push({ endpoint, method: response.request().method(), status: response.status() })
+    }
+    page.on('response', record)
+    try {
+      await checkVisible(page, index, allowed, visit)
+    } finally {
+      page.off('response', record)
+    }
+  }
+  async function checkVisible(page, index, allowed, visit) {
     const [response] = await Promise.all([page.waitForResponse(`${origin}/api/dirs`), page.goto(`${origin}/files`)])
     assert(response.ok() && await response.request().headerValue('X-Session-Binding') === sessions[index])
     const dirs = await response.json()
     assert(dirs.some(dir => dir.id === dirId) && dirs.every(dir => !dir.root && !dir.accountAccess))
-    assert.equal(dirs.some(dir => dir.id === entry.id), allowed)
+    const location = dirs.find(dir => dir.id === entry.id)
+    visit.listed = !!location
+    assert.equal(visit.listed, allowed)
     const open = button(page, `打开 ${name}`)
     if (!allowed) {
       await text(page.locator('.file-target'), '收件箱').waitFor()
       assert.equal(await open.count(), 0)
+      visit.phase = 'hidden'
       return
     }
-    await tap(open)
-    const [download] = await Promise.all([page.waitForEvent('download'), tap(button(page, `下载 ${item.name}`))])
+    visit.phase = 'open'
+    const [listing] = await Promise.all([page.waitForResponse(`${origin}/api/files/list?*`), tap(open)])
+    visit.listTargetMatched = new URL(listing.url()).searchParams.get('dirId') === entry.id
+    assert(visit.listTargetMatched && listing.ok() && await listing.request().headerValue('X-Session-Binding') === sessions[index])
+    assert((await listing.json()).entries.some(row => row.name === item.name))
+    visit.phase = 'tap'
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.waitForResponse(`${origin}/api/files/download-lease`).then(async issued => {
+        const body = issued.request().postDataJSON()
+        visit.issueTargetMatched = body.dirId === entry.id && body.path === item.name &&
+          !!location.resourceVersion && body.resourceVersion === location.resourceVersion
+        assert(visit.issueTargetMatched && issued.ok() && await issued.request().headerValue('X-Session-Binding') === sessions[index])
+        visit.phase = 'download'
+      }),
+      tap(button(page, `下载 ${item.name}`)).then(() => { if (visit.phase === 'tap') visit.phase = 'issue' }),
+    ])
+    visit.phase = 'bytes'
     assert.deepEqual(await readFile(await download.path()), item.buffer)
+    visit.phase = 'matched'
   }
   try {
     for (const [index, account] of [first, second].entries()) {
