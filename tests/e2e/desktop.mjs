@@ -80,12 +80,12 @@ async function freePort() {
 // The UI must submit the manual binding itself. Reject unsafe saves (which can
 // restart a running service) and verify the persisted endpoint before any start.
 // This guard never rewrites a request or starts a listener on the UI's behalf.
-export async function guardLoopback(page, control, previousPort) {
+export async function guardLoopback(page, control, previousPort, routeScope = page.context()) {
   const port = previousPort ?? await freePort()
   const api = `${control.origin}/control/api`
   const safe = settings => settings.autoHost === false && settings.host === host && settings.port === port
     && ['open', 'password', 'accounts'].includes(settings.access)
-  await page.context().route(url => url.origin === control.origin && /^\/control\/api\/(save|start)$/.test(url.pathname), async route => {
+  await routeScope.route(url => url.origin === control.origin && /^\/control\/api\/(save|start)$/.test(url.pathname), async route => {
     const request = route.request()
     let allowed = false
     try {

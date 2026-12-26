@@ -19,7 +19,28 @@ const data = join(root, 'data')
 const browser = join(root, 'browser')
 const trace = join(root, 'handoffs')
 const events = { pages: 0, document: 0, exchange: 0, state: 0, ready: 0, openerError: false }
-let stage = 'setup', context, desktop, sender
+let stage = 'setup', context, desktop, sender, openedTab
+
+// A Chrome handoff can create a tab without completing a navigation. Report
+// only fixed categories and HTTP status codes, never a URL or page contents.
+async function tabDiagnostics(page) {
+  if (!page || page.isClosed()) return page ? 'closed' : 'missing'
+  const url = new URL(page.url())
+  if (url.href === 'about:blank') return 'blank'
+  if (url.protocol === 'chrome-error:') return 'browser-error'
+  if (url.hostname !== '127.0.0.1' || url.pathname !== '/control') return 'other'
+  return Promise.race([
+    page.evaluate(() => {
+      const requests = performance.getEntriesByType('resource')
+      const status = path => requests.find(r => r.name === location.origin + '/control/api/' + path)?.responseStatus ?? 0
+      return {
+        control: document.readyState, exchange: status('exchange'), state: status('state'),
+        action: !!document.querySelector('.hd-main-action'),
+      }
+    }),
+    delay(1500, 'control-unresponsive', { ref: false }),
+  ])
+}
 try {
   stage = 'dependencies'
   for (const bin of ['/usr/bin/xdg-open', '/usr/bin/google-chrome']) await access(bin, constants.X_OK)
@@ -54,7 +75,14 @@ exit "$rc"
   const anchor = await context.newPage() // closing the control tab must not quit Chrome
   const errors = []
   context.on('weberror', () => errors.push(stage))
-  context.on('page', () => events.pages++)
+  context.on('page', page => { openedTab = page; events.pages++ })
+  context.on('requestfailed', request => {
+    const url = new URL(request.url())
+    if (url.hostname !== '127.0.0.1') return
+    if (url.pathname === '/control') events.failed = 'document'
+    if (url.pathname === '/control/api/exchange') events.failed = 'exchange'
+    if (url.pathname === '/control/api/state') events.failed = 'state'
+  })
   context.on('response', response => {
     const url = new URL(response.url())
     if (url.hostname !== '127.0.0.1') return
@@ -65,8 +93,14 @@ exit "$rc"
   async function launch(reopen) {
     const phase = reopen ? 'reopen' : 'initial'
     stage = `${phase}-dispatch`
+    openedTab = undefined
+    events.failed = null
     events.document = events.exchange = events.state = 0
     const opened = context.waitForEvent('page')
+    const exchanged = context.waitForEvent('response', response => {
+      const url = new URL(response.url())
+      return url.hostname === '127.0.0.1' && url.pathname === '/control/api/exchange'
+    })
     const loaded = context.waitForEvent('response', response => {
       const url = new URL(response.url())
       return url.hostname === '127.0.0.1' && url.pathname === '/control/api/state'
@@ -78,12 +112,14 @@ exit "$rc"
     if (reopen) sender = child
     else desktop = child
     const dispatched = reopen ? once(child, 'exit', { signal: AbortSignal.timeout(10_000) }) : once(child, 'spawn')
-    const [response, page] = await Promise.all([loaded, opened, dispatched.then(([code]) => {
+    const [response, page, exchange] = await Promise.all([loaded, opened, exchanged, dispatched.then(([code]) => {
       if (reopen) assert.equal(code, 0)
       stage = `${phase}-state`
     })])
     stage = `${phase}-profile`
     assert(response.ok() && response.frame().page() === page && page !== anchor && desktop.exitCode === null)
+    assert(exchange.status() === 200 && exchange.request().method() === 'POST' && exchange.frame().page() === page)
+    assert(new URL(exchange.url()).origin === new URL(response.url()).origin)
     const state = await response.json()
     assert(Boolean(state.running) === reopen && !state.stopping && state.settings.access === 'open')
     stage = `${phase}-button`
@@ -109,7 +145,10 @@ exit "$rc"
   const first = await launch(false)
   const original = first.page.url()
   stage = 'start-loopback'
-  const endpoint = await guardLoopback(first.page, new URL(original))
+  // Keep save/start interception on the page making the writes. The second
+  // externally opened tab must start like the first, without a context-wide
+  // network interceptor left behind by the now closed control page.
+  const endpoint = await guardLoopback(first.page, new URL(original), undefined, first.page)
   async function checkReady(point) {
     stage = `ready-${point}`
     const res = await fetch(`${endpoint.origin}/api/health/ready`, { redirect: 'error', signal: AbortSignal.timeout(3000) })
@@ -127,6 +166,7 @@ exit "$rc"
   const next = await launch(true)
   const { page, state } = next
   assert(page.url() === original && !anchor.isClosed() && page !== first.page)
+  await guardLoopback(page, new URL(original), endpoint.port, page)
   assert(state.settings.host === endpoint.host && state.settings.port === endpoint.port && state.settings.autoHost === false)
   assert(state.inbox && state.inbox === first.state.inbox && state.managementId && state.managementId === desk.state.managementId)
   await checkReady('after-reopen')
@@ -155,8 +195,9 @@ exit "$rc"
 } catch (error) {
   // Neither exception bodies nor browser URLs belong in Actions logs.
   const marks = (await readFile(trace, 'utf8').catch(() => '')).split('\n').filter(line => /^(enter|exit=\d{1,3})$/.test(line))
+  const tab = await tabDiagnostics(openedTab).catch(() => 'unavailable')
   console.error(`Linux desktop failed: ${stage}; timeout=${['TimeoutError', 'AbortError'].includes(error.name)}`,
-    { ...events, marks, desktopExit: desktop?.exitCode, senderExit: sender?.exitCode })
+    { ...events, tab, marks, desktopExit: desktop?.exitCode, senderExit: sender?.exitCode })
   process.exitCode = 1
 } finally {
   const cleanup = await Promise.allSettled([closeDesktop(sender), closeDesktop(desktop), context?.close()])
