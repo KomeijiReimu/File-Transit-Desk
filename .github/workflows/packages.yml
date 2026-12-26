@@ -301,9 +301,10 @@ jobs:
               if [[ "$build" == previous ]]; then version=e22af7e5030a; fi
               # Compare the exact records written by packaging/desktop.py. The
               # binary-mode marker in sha256sum's display varies by platform.
-              "$py" -B - "$archive" "$version" <<'PY'
+              "$py" -B - "$archive" "$version" "$exe" <<'PY'
           import hashlib, sys
           from pathlib import Path
+          from zipfile import ZipFile
 
           package = Path(sys.argv[1])
           digest = hashlib.sha256(package.read_bytes()).hexdigest()
@@ -314,10 +315,15 @@ jobs:
               if record.read_bytes() != expected.encode("ascii"):
                   raise SystemExit(f"{record} does not match {version.strip()}")
           print(version, end="")
+          # Git Bash on Windows does not always include unzip.
+          if package.suffix == ".zip":
+              executable = sys.argv[3]
+              with ZipFile(package) as archive:
+                  if archive.namelist().count(executable) != 1:
+                      raise SystemExit(f"Expected exactly one {executable} in {package}")
+                  archive.extract(executable)
           PY
-              if [[ "$RUNNER_OS" == Windows ]]; then
-                unzip -q "$archive" "$exe"
-              else
+              if [[ "$RUNNER_OS" != Windows ]]; then
                 tar -xzf "$archive" "$exe"
               fi
             )
