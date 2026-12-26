@@ -29,7 +29,11 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
@@ -102,6 +106,7 @@ class QuickTransferTest {
         NETWORK, VISITOR_SCREEN, FEEDBACK_SCREEN, FEEDBACK_DISMISS, INBOX_SCREEN, ACTIVITY, FILE_CONTROLS, SHARE_INCOMING, SAF_FOLDER, VISITOR_CHAT,
         LOOPBACK_UI, LOCAL_LINK, DARK_MODE, RESTORE_THEME, IMPORT_PROGRESS, IMPORT_CANCEL, IMPORT_CLEANUP,
         PICKER_BIND, PICKER_STALE, PICKER_SOURCE, PICKER_LAUNCH, PICKER_RECREATE, PICKER_IMPORT, PICKER_REPLAY, PICKER_CLEANUP,
+        CHAT_RECOVERY,
     }
 
     private enum class NetworkStep { BUTTON, LOOPBACK, AUTO, RESTORE, CARD }
@@ -1101,6 +1106,25 @@ class QuickTransferTest {
     }
 
     private fun checkListReads(initial: DeskState) {
+        // A host read failure can leave the previous running flag and records in memory.
+        val loading = DeskState()
+        val unavailable = initial.copy(ready = false, managementId = null, error = "fixture",
+            sessions = listOf(DeskSession("fixture", "visitor", "", "")),
+            events = listOf(DeskEvent("dirs", "", "", "", "")))
+        val restored = unavailable.copy(ready = true, managementId = "current", error = null)
+        for (page in listOf(SettingsPage.Messages, SettingsPage.Activity)) {
+            check(loading.sharedStatusHint(page) == "正在读取共享状态…")
+            check(unavailable.sharedStatusHint(page) == "暂时无法读取共享状态。")
+            check(restored.sharedStatusHint(page) == null)
+        }
+        check(unavailable.sharedStatusHint(SettingsPage.Home) == null)
+        check(loading.recentAccessSummary == "正在读取共享状态…")
+        check(unavailable.recentAccessSummary == "暂时无法读取共享状态。")
+        check(restored.recentAccessSummary == "1 个有效会话" && initial.recentAccessSummary == "0 个有效会话")
+        check(restored.copy(activityError = "fixture").recentAccessSummary == "读取失败")
+        check(DeskState(ready = true).recentAccessSummary == "共享未开启")
+        checkMessageEditor(restored, unavailable)
+
         val failed = scanInbox { throw java.io.IOException() }
         check(failed == null)
         check(scanInbox { throw java.io.UncheckedIOException(java.io.IOException()) } == null)
@@ -1130,6 +1154,37 @@ class QuickTransferTest {
         val recovered = outdated.withMessages("current", emptyList())
         check(recovered.messages.isEmpty() && recovered.messageListHint == "还没有消息。")
         checkMessageReceipts(initial)
+    }
+
+    private fun checkMessageEditor(ready: DeskState, unavailable: DeskState) {
+        val editor = MessageEditor(null).forSnapshot(ready)
+        val submission = MessageSubmission(checkNotNull(editor.generation), "fixture")
+        editor.draft = MessageDraft("unsent")
+        check(editor.forSnapshot(unavailable).forSnapshot(ready).draft.text == "unsent")
+
+        val pending = MessageDraft(submission.body, submission.id)
+        editor.draft = pending
+        val hidden = editor.forSnapshot(unavailable)
+        check(hidden === editor)
+        hidden.finish(submission, submission.id)
+        check(hidden.forSnapshot(ready).draft == MessageDraft())
+        editor.draft = pending
+        editor.forSnapshot(unavailable).finish(submission, null)
+        check(editor.forSnapshot(ready).draft == MessageDraft(submission.body))
+        editor.draft = MessageDraft("edited")
+        editor.forSnapshot(unavailable).finish(submission, submission.id)
+        check(editor.forSnapshot(ready).draft.text == "edited")
+
+        val replaced = hidden.forSnapshot(ready.copy(managementId = "replacement"))
+        check(replaced !== editor && replaced.draft == MessageDraft())
+        replaced.draft = MessageDraft("new draft")
+        replaced.finish(submission, submission.id)
+        check(replaced.draft.text == "new draft")
+        for (closed in listOf(ready.copy(running = false), ready.copy(visitorChat = false))) {
+            val discarded = hidden.forSnapshot(closed)
+            check(discarded.generation == null && discarded.draft == MessageDraft())
+            check(discarded.forSnapshot(ready).draft == MessageDraft())
+        }
     }
 
     private fun checkMessageReceipts(initial: DeskState) {
@@ -1731,6 +1786,107 @@ class QuickTransferTest {
         }
     }
 
+    private enum class RecoveryStep { ATTACH, DRAFT, HIDDEN, RESTORE, SEND, RECEIPT, CLEARED, REPLACE, DISPOSED }
+
+    private fun checkChatRecovery() = step(Phase.CHAT_RECOVERY) {
+        fun mark(part: RecoveryStep) = report.appendText("cycle=$cycle phase=CHAT_RECOVERY recoveryStep=$part\n")
+        mark(RecoveryStep.ATTACH)
+        check(cycle == 5 && state.canStart)
+        ui.onAllNodes(isDialog()).assertCountEquals(0)
+        val ready = DeskState(ready = true, running = true, visitorChat = true, serviceId = "test",
+            managementId = "first", messageRead = MessageRead.Loaded)
+        val unavailable = ready.copy(ready = false, managementId = null, error = "fixture")
+        val screen = mutableStateOf(ready)
+        val receipt = CompletableDeferred<String?>()
+        var sent: MessageSubmission? = null
+        var sends = 0
+        var refreshes = 0
+        // Use the current Activity after the picker recreation. Only the test
+        // dialog is visible; the original Activity's content stays attached.
+        val (parent, host) = onCurrentActivity { activity, _ ->
+            val actions = object : DeskActions by activity {
+                override fun refreshMessages() = Unit
+                override fun refresh() { refreshes++; screen.value = ready }
+                override fun sendMessage(submission: MessageSubmission): CompletableDeferred<String?> {
+                    sends++
+                    sent = submission
+                    return receipt
+                }
+            }
+            checkNotNull(activity.findViewById<ViewGroup>(android.R.id.content)) to ComposeView(activity).apply {
+                id = View.generateViewId()
+                setContent {
+                    DeskTheme { appearance, change ->
+                        SettingsSheet(SettingsPage.Messages, screen.value, actions, appearance, change) {}
+                    }
+                }
+            }
+        }
+        withCleanup({
+            ui.runOnUiThread {
+                parent.removeView(host)
+                host.disposeComposition()
+            }
+            ui.waitForIdle()
+            ui.onAllNodes(isDialog()).assertCountEquals(0)
+        }) {
+            ui.runOnIdle { parent.addView(host, 1, 1) }
+            val viewport = sheet and hasAnyAncestor(hasTestTag("sheet-viewport"))
+            val input = ui.onNode(viewport and hasSetTextAction())
+            val send = ui.onNode(viewport and hasText("发送"))
+            fun draft() = input.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+            fun hide() {
+                ui.runOnIdle { screen.value = unavailable }
+                ui.onNode(viewport and hasText("暂时无法读取共享状态。")).performScrollTo().assertIsDisplayed()
+                ui.onNode(viewport and hasText("当前共享未开放消息。")).assertDoesNotExist()
+                input.assertDoesNotExist()
+                send.assertDoesNotExist()
+            }
+            fun restore() {
+                ui.onNode(viewport and hasText("刷新共享状态")).performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+                input.performScrollTo().assertIsDisplayed()
+            }
+
+            mark(RecoveryStep.DRAFT)
+            val body = "recovery-fixture"
+            input.performScrollTo().assertIsDisplayed().performTextReplacement(body)
+            check(draft() == body)
+            mark(RecoveryStep.HIDDEN)
+            hide()
+            mark(RecoveryStep.RESTORE)
+            restore()
+            check(draft() == body)
+            ui.runOnIdle { check(refreshes == 1 && sends == 0) }
+
+            mark(RecoveryStep.SEND)
+            send.performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+            send.assertIsNotEnabled()
+            check(draft() == body)
+            hide()
+            mark(RecoveryStep.RECEIPT)
+            ui.runOnIdle {
+                val submission = checkNotNull(sent)
+                check(sends == 1 && submission.body == body && submission.generation == ready.messageGeneration)
+                check(receipt.complete(submission.id))
+            }
+            mark(RecoveryStep.CLEARED)
+            restore()
+            check(draft().isEmpty())
+            send.assertIsNotEnabled()
+
+            mark(RecoveryStep.REPLACE)
+            input.performTextReplacement("other-draft")
+            check(draft() == "other-draft")
+            hide()
+            ui.runOnIdle { screen.value = ready.copy(managementId = "second") }
+            input.performScrollTo().assertIsDisplayed()
+            check(draft().isEmpty())
+            send.assertIsNotEnabled()
+            ui.runOnIdle { check(sends == 1 && refreshes == 2) }
+        }
+        mark(RecoveryStep.DISPOSED)
+    }
+
     @Test fun quickTransfer() {
         check(report.createNewFile())
         // Private receipt only. The runner never publishes a PID or raw logs.
@@ -1917,5 +2073,6 @@ class QuickTransferTest {
         }
         step(Phase.SAF_FOLDER) { checkFolderAccess(app) }
         checkRecreatedPicker()
+        checkChatRecovery()
     }
 }

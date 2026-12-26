@@ -32,6 +32,28 @@ internal enum class SettingsPage(val title: String) {
     Messages("消息"),
 }
 
+internal fun DeskState.sharedStatusHint(page: SettingsPage): String? = when {
+    ready || (page != SettingsPage.Messages && page != SettingsPage.Activity) -> null
+    error == null -> "正在读取共享状态…"
+    else -> "暂时无法读取共享状态。"
+}
+
+internal val DeskState.recentAccessSummary: String
+    get() = sharedStatusHint(SettingsPage.Activity) ?: when {
+        !running -> "共享未开启"
+        activityError != null -> "读取失败"
+        else -> "${sessions.size} 个有效会话"
+    }
+
+@Composable
+private fun SharedStatus(state: DeskState, actions: DeskActions, status: String) {
+    Hint(status, error = state.error != null)
+    if (state.error != null) {
+        DeskButton("刷新共享状态", Modifier.fillMaxWidth(), Symbol.Refresh, ButtonStyle.Quiet,
+            enabled = !state.busy, onClick = actions::refresh)
+    }
+}
+
 @Composable
 internal fun SettingsSheet(
     page: SettingsPage, state: DeskState, actions: DeskActions, preference: Appearance,
@@ -87,11 +109,7 @@ internal fun SettingsSheet(
                             else -> state.host
                         }) { navigate(SettingsPage.Network) }
                         HorizontalDivider()
-                        SheetRow(Symbol.User, "最近访问", when {
-                            !state.running -> "共享未开启"
-                            state.activityError != null -> "读取失败"
-                            else -> "${state.sessions.size} 个有效会话"
-                        }) { navigate(SettingsPage.Activity) }
+                        SheetRow(Symbol.User, "最近访问", state.recentAccessSummary) { navigate(SettingsPage.Activity) }
                         HorizontalDivider()
                         SheetRow(Symbol.Sun, "外观", when (preference.dark) {
                             true -> "深色"
@@ -116,7 +134,13 @@ internal fun SettingsSheet(
                 SettingsPage.Network -> NetworkSettings(state, actions, close)
                 SettingsPage.Appearance -> AppearanceSettings(preference, applyAppearance)
                 SettingsPage.Activity -> RecentAccess(state, actions)
-                SettingsPage.Messages -> key(state.messageGeneration) { Messages(state, actions) }
+                SettingsPage.Messages -> {
+                    var retained by remember { mutableStateOf(MessageEditor(null)) }
+                    val editor = retained.forSnapshot(state)
+                    // Use the new editor immediately, but retain only committed compositions.
+                    if (editor !== retained) SideEffect { retained = editor }
+                    key(editor) { Messages(state, actions, editor) }
+                }
                 SettingsPage.Storage -> StorageSettings(state, actions, close) { navigate(SettingsPage.Revoke) }
                 SettingsPage.Revoke -> {
                     Hint("撤销授权后，已导出的文件会保留。下次导出到这个文件夹时，需要重新选择。")
@@ -259,18 +283,35 @@ internal data class MessageDraft(val text: String = "", val pending: String? = n
     }
 }
 
+internal class MessageEditor(val generation: String?) {
+    var draft by mutableStateOf(MessageDraft())
+
+    // A failed snapshot has no authority to end or replace the previous chat.
+    fun forSnapshot(state: DeskState): MessageEditor =
+        if (state.ready && state.messageGeneration != generation) MessageEditor(state.messageGeneration) else this
+
+    fun finish(submission: MessageSubmission, receipt: String?) {
+        draft = draft.finish(submission, receipt, generation)
+    }
+}
+
 @Composable
-private fun Messages(state: DeskState, actions: DeskActions) {
-    val generation = state.messageGeneration
-    if (!state.ready || generation == null) {
+private fun Messages(state: DeskState, actions: DeskActions, editor: MessageEditor) {
+    // Pending receipts outlive the temporary status panel, not the editor or page.
+    val scope = rememberCoroutineScope()
+    val status = state.sharedStatusHint(SettingsPage.Messages)
+    if (status != null) {
+        SharedStatus(state, actions, status)
+        return
+    }
+    val generation = editor.generation
+    if (generation == null) {
         Hint("当前共享未开放消息。")
         return
     }
     val field = LocalField.current
     val list = rememberLazyListState()
     val messages = remember(state.messages) { state.messages.sortedByDescending { it.id } }
-    val scope = rememberCoroutineScope()
-    var draft by remember { mutableStateOf(MessageDraft()) }
     var scrollAfter by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(Unit) { actions.refreshMessages() }
     LaunchedEffect(scrollAfter, messages.firstOrNull()?.id, state.messageRead, state.busy) {
@@ -303,17 +344,17 @@ private fun Messages(state: DeskState, actions: DeskActions) {
     }
     if (LocalSheetNotice.current == null) state.message?.let { Hint(it) }
     // Any edit detaches the previous submission, even if the text is changed back.
-    OutlinedTextField(draft.text, { draft = MessageDraft(it) }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "消息内容" },
+    OutlinedTextField(editor.draft.text, { editor.draft = MessageDraft(it) }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "消息内容" },
         maxLines = 4, shape = FieldShape, placeholder = { Text("输入消息") })
-    DeskButton("发送", Modifier.fillMaxWidth(), enabled = draft.text.isNotBlank() && draft.pending == null && !state.busy) {
-        if (draft.pending != null || draft.text.isBlank()) return@DeskButton
-        val submission = MessageSubmission(generation, draft.text.trim())
-        draft = draft.copy(pending = submission.id)
+    DeskButton("发送", Modifier.fillMaxWidth(), enabled = editor.draft.text.isNotBlank() && editor.draft.pending == null && !state.busy) {
+        if (editor.draft.pending != null || editor.draft.text.isBlank()) return@DeskButton
+        val submission = MessageSubmission(generation, editor.draft.text.trim())
+        editor.draft = editor.draft.copy(pending = submission.id)
         val result = actions.sendMessage(submission)
         // This Compose scope is disposed when the message generation changes.
         scope.launch {
             val receipt = result.await()
-            draft = draft.finish(submission, receipt, generation)
+            editor.finish(submission, receipt)
             if (receipt == submission.id) scrollAfter = messages.firstOrNull()?.id
         }
     }
@@ -326,6 +367,11 @@ private fun localTime(value: String): String = runCatching {
 
 @Composable
 private fun RecentAccess(state: DeskState, actions: DeskActions) {
+    val status = state.sharedStatusHint(SettingsPage.Activity)
+    if (status != null) {
+        SharedStatus(state, actions, status)
+        return
+    }
     if (!state.running || state.stopping) {
         Hint("开启共享后可查看有效会话和最近的访问记录。")
         return
