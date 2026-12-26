@@ -84,7 +84,7 @@ class QuickTransferTest {
         DOWNLOAD, INBOX_UI, STOP_UI, STOP_NOTIFICATION, STOPPED, GOROUTINES,
         PAUSE_OPEN, PAUSE_LEASE, PAUSE_SEND, PAUSE_REGISTER, DRAIN, CONFIRM_CANCEL,
         SHARE_SEND, SHARE_PENDING, SHARE_CONFIRM, SHARE_COPY, SHARE_CLEANUP,
-        EXPORT_PICK, EXPORT_BYTES, EXPORT_CLEANUP,
+        EXPORT_PICK, EXPORT_BYTES, EXPORT_CLEANUP, PENDING_EXPORTS, PENDING_SCREEN, PENDING_SETTINGS, PENDING_CLEAR,
         VISIT, PASSWORD, OPEN_ACCESS, LIMITS, LIVE_FILES, IMMEDIATE_STOP, LEGACY_INBOX,
         NETWORK, VISITOR_SCREEN, INBOX_SCREEN, ACTIVITY, FILE_CONTROLS, SHARE_INCOMING, SAF_FOLDER, VISITOR_CHAT,
         LOOPBACK_UI, LOCAL_LINK, DARK_MODE, RESTORE_THEME,
@@ -226,9 +226,47 @@ class QuickTransferTest {
     private fun serviceGone(): Boolean = checkNotNull(app.getSystemService(ActivityManager::class.java))
         .getRunningServices(Int.MAX_VALUE).none { it.service.className == TransferService::class.java.name }
 
-    private fun await(predicate: () -> Boolean) {
+    private fun await(beforeIdle: () -> Unit = {}, predicate: () -> Boolean) {
         ui.waitUntil(timeoutMillis = 30_000, condition = predicate)
+        beforeIdle()
         ui.waitForIdle()
+    }
+
+    private enum class StopStep { WAIT, IDLE, STARTABLE, UI, STATE, SOCKET, REMOVE }
+
+    private fun stopStep(part: StopStep) = report.appendText("cycle=$cycle phase=STOPPED stopStep=$part\n")
+
+    private fun awaitStopped() {
+        // Preserve await's deadline and short-circuit order. Do not query Android
+        // services before the host and its foreground notification have gone.
+        var lastState: String? = null
+        var lastNotice: Boolean? = null
+        var lastGone: Boolean? = null
+        val prefix = "cycle=$cycle phase=STOPPED"
+        stopStep(StopStep.WAIT)
+        await(beforeIdle = { stopStep(StopStep.IDLE) }) {
+            val snapshot = state
+            val flags = "running=${snapshot.running} stopping=${snapshot.stopping} busy=${snapshot.busy} " +
+                "owned=${snapshot.serviceId != null} canStart=${snapshot.canStart} error=${snapshot.error != null}"
+            if (flags != lastState) {
+                report.appendText("$prefix $flags\n")
+                lastState = flags
+            }
+            if (snapshot.serviceId != null) check(!snapshot.canStart)
+            if (snapshot.running || snapshot.stopping || snapshot.busy || snapshot.serviceId != null) return@await false
+            val notice = foreground != null
+            if (notice != lastNotice) {
+                report.appendText("$prefix notification=$notice\n")
+                lastNotice = notice
+            }
+            if (notice) return@await false
+            val gone = serviceGone()
+            if (gone != lastGone) {
+                report.appendText("$prefix serviceGone=$gone\n")
+                lastGone = gone
+            }
+            gone
+        }
     }
 
     private enum class CaptureStep {
@@ -370,8 +408,16 @@ class QuickTransferTest {
         check(state.files.singleOrNull()?.name == "fixture.txt" && state.sessions.isEmpty() && state.messages.isEmpty())
         when (name) {
             "compose", "visitor" -> check(cycle == 1 && state.running && state.incoming.isEmpty())
-            "inbox" -> check(cycle == 5 && state.canStart && darkPreference() == true &&
-                state.incoming.sorted() == List(5) { "inbound-$it.txt" })
+            "inbox", "pending" -> {
+                check(cycle == 5 && state.canStart && darkPreference() == true &&
+                    state.incoming.sorted() == List(5) { "inbound-$it.txt" })
+                if (name == "pending") {
+                    check(currentPhase == Phase.PENDING_SCREEN && state.pendingExports == pendingNames &&
+                        state.exportFolderIssue == null && !state.storageBusy && state.message == null &&
+                        state.events.isEmpty() && state.transfers.isEmpty() && state.pending == 0)
+                    assertPendingPanel()
+                } else check(state.pendingExports.isEmpty())
+            }
             else -> error("Unexpected capture")
         }
         captureStep(CaptureStep.FRAME)
@@ -380,7 +426,7 @@ class QuickTransferTest {
         try {
             check(appInFront())
             captureStep(CaptureStep.PIXELS)
-            if (name == "inbox") checkDarkPixels(image)
+            if (name == "inbox" || name == "pending") checkDarkPixels(image)
             captureStep(CaptureStep.ENCODE)
             val digest = MessageDigest.getInstance("SHA-256")
             val file = File(app.filesDir, "acceptance-$runId-$name.png")
@@ -824,6 +870,83 @@ class QuickTransferTest {
         }
     }
 
+    private val pendingNames = listOf("inbound-1.txt", "inbound-3.txt")
+    private val sheet = hasAnyAncestor(isDialog())
+
+    private fun assertPendingPanel() {
+        ui.onAllNodes(isDialog()).assertCountEquals(1)
+        ui.onNode(sheet and hasText("未导出的文件（2）")).assertIsDisplayed()
+        // The same names are also present in the inbox behind this dialog.
+        val row = sheet and hasAnyAncestor(hasTestTag("pending-export-list"))
+        ui.onAllNodes(row and SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)).assertCountEquals(2)
+        for (name in pendingNames) ui.onNode(row and hasText(name)).assertIsDisplayed()
+        ui.onNode(sheet and hasText("请先选择导出文件夹。")).assertIsDisplayed()
+        ui.onAllNodesWithTag("retry-exports", useUnmergedTree = true).assertCountEquals(0)
+        ui.onNode(sheet and hasTestTag("pending-export-settings")).assert(hasText("导出文件夹设置"))
+            .assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+        ui.onNode(sheet and hasTestTag("dismiss-pending-exports")).assert(hasText("清除未导出记录"))
+            .assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+    }
+
+    private fun openPendingPanel() {
+        check(state.pendingExports == pendingNames && state.exportFolder == null && !state.storageBusy)
+        val row = hasTestTag("pending-exports")
+        cabinetList().performScrollToNode(row)
+        ui.onNode(row).assert(hasText("2 个文件未导出")).assertIsDisplayed().assertIsEnabled().performClick()
+        assertPendingPanel()
+    }
+
+    private fun closeExportPanel() {
+        ui.onNode(sheet and hasContentDescription("关闭") and hasClickAction())
+            .performScrollTo().assertIsDisplayed().performClick()
+        ui.waitForIdle()
+        ui.onAllNodes(isDialog()).assertCountEquals(0)
+    }
+
+    private fun checkPendingExports() {
+        val original = List(5) { "inbound-$it.txt" }
+        fun checkOriginals() {
+            check(cycle == 5 && state.canStart && darkPreference() == true && state.incoming.sorted() == original)
+            check(state.exportFolder == null && state.exportFolderIssue == null && !state.storageBusy)
+            for (name in original) check(File(app.filesDir, "transit/desk-inbox/$name").readBytes().contentEquals(payload))
+        }
+        step(Phase.PENDING_EXPORTS) {
+            checkOriginals()
+            check(state.pendingExports.isEmpty())
+            desk.exportToFolder(pendingNames)
+            // Let the normal snackbar finish before capturing a separate window.
+            await { !state.storageBusy && state.pendingExports == pendingNames && state.message == null }
+        }
+        withCleanup({
+            // Leave the original theme restoration reachable on a failed assertion.
+            val known = sheet and (hasText("未导出的文件（2）") or hasText("导出文件夹"))
+            if (ui.onAllNodes(known).fetchSemanticsNodes().isNotEmpty()) closeExportPanel()
+        }) {
+            step(Phase.PENDING_SCREEN) {
+                openPendingPanel()
+                screenshot("pending")
+            }
+            step(Phase.PENDING_SETTINGS) {
+                closeExportPanel()
+                openPendingPanel()
+                ui.onNode(sheet and hasTestTag("pending-export-settings")).performClick()
+                ui.onNode(sheet and hasText("导出文件夹")).assertIsDisplayed()
+                // Verify the destination, but never launch the platform tree picker.
+                ui.onNode(sheet and hasText("选择导出文件夹")).assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+                closeExportPanel()
+            }
+            step(Phase.PENDING_CLEAR) {
+                openPendingPanel()
+                ui.onNode(sheet and hasTestTag("dismiss-pending-exports")).performClick()
+                ui.waitForIdle()
+                ui.onAllNodes(isDialog()).assertCountEquals(0)
+                ui.onAllNodesWithTag("pending-exports").assertCountEquals(0)
+                check(state.pendingExports.isEmpty())
+                checkOriginals()
+            }
+        }
+    }
+
     private fun checkInboxExport() {
         val name = "inbound-4.txt" // Only the fifth cycle's successfully verified synthetic upload.
         val destination = step(Phase.EXPORT_PICK) {
@@ -865,6 +988,7 @@ class QuickTransferTest {
                 } finally {
                     instrumentation.removeMonitor(monitor)
                 }
+                checkPendingExports()
                 check(File(app.filesDir, "transit/desk-inbox/$name").readBytes().contentEquals(payload))
                 step(Phase.SHARE_INCOMING) {
                     desk.shareIncoming(name)
@@ -1016,21 +1140,21 @@ class QuickTransferTest {
                     ui.onNodeWithText("立即停止").assertIsEnabled().performClick()
                 }
                 step(Phase.STOPPED) {
-                    await {
-                        val snapshot = state
-                        if (snapshot.serviceId != null) check(!snapshot.canStart)
-                        !snapshot.running && !snapshot.stopping && !snapshot.busy && snapshot.serviceId == null &&
-                            foreground == null && serviceGone()
-                    }
+                    awaitStopped()
+                    stopStep(StopStep.STARTABLE)
                     check(state.canStart)
+                    stopStep(StopStep.UI)
                     ui.onNodeWithText("开启共享").assertIsEnabled()
+                    stopStep(StopStep.STATE)
                     check(state.error == null && state.addresses.isEmpty() && state.active == 0 && state.transfers.isEmpty())
                     check(state.sessions.isEmpty() && state.events.isEmpty() && state.host == "127.0.0.1" && !state.autoHost)
                     if (socket != null) {
+                        stopStep(StopStep.SOCKET)
                         check(socket.isOpen && pausedName !in state.incoming)
                         check(!File(app.filesDir, "transit/desk-inbox/$pausedName").exists())
                     }
                     if (added != null) {
+                        stopStep(StopStep.REMOVE)
                         desk.remove(added.id)
                         await { state.canStart && state.files.size == 1 && added !in state.files }
                         check(File(app.filesDir, "transit/desk-inbox/$name").readBytes().contentEquals(payload))

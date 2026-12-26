@@ -179,6 +179,7 @@ jobs:
             acceptance/compose.png
             acceptance/visitor.png
             acceptance/inbox.png
+            acceptance/pending.png
             acceptance/checks.txt
           if-no-files-found: warn
 
