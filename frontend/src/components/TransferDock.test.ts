@@ -182,6 +182,8 @@ describe('TransferDock', () => {
   it('counts a cancellation separately, with one neutral label and a working inline retry', async () => {
     const { wrapper, first, second } = mountDock('one.txt', 'later.txt')
     try {
+      Object.assign(first, { dirName: '收件箱', path: '' })
+      Object.assign(second, { dirName: '共享', path: '旅行/照片' })
       first.status = 'cancelled'
       first.controller = undefined
       await nextTick()
@@ -189,6 +191,9 @@ describe('TransferDock', () => {
       await wrapper.get('.dock-open').trigger('click')
       const row = wrapper.get('dialog [data-status="cancelled"]')
       expect(row.text().match(/已取消/g)).toHaveLength(1)
+      expect(row.get('small bdi').text()).toBe('收件箱')
+      expect(wrapper.get('dialog [data-status="queued"]').text()).toContain('目标位置：共享/旅行/照片')
+      expect(wrapper.get('dialog').text()).not.toContain('保存到')
       expect(row.find('.field-error').exists()).toBe(false)
       expect(wrapper.text()).not.toContain('失败')
       expect(row.get('button').text()).toBe('重试')

@@ -142,7 +142,7 @@ watchEffect(() => {
               <strong><bdi>{{ item.savedName || item.file.name }}</bdi></strong>
               <small>{{ formatBytes(item.file.size) }} · {{ statusNames[item.status] }}</small>
               <small v-if="item === currentUpload && currentSpeed >= 1">{{ formatSpeed(currentSpeed) }}</small>
-              <small v-if="item.dirName">保存到 {{ item.dirName }}/{{ item.path }}</small>
+              <small v-if="item.dirName">目标位置：<bdi>{{ item.dirName }}{{ item.path ? `/${item.path}` : '' }}</bdi></small>
               <small v-if="item.error" class="field-error">{{ item.error }}</small>
               <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="askCancel" type="button" class="ghost-btn danger">停止本轮上传</button>
               <button v-else-if="isRetryableUpload(item)" class="ghost-btn" type="button" :aria-description="item.file.name" :disabled="active" @click="retry(item)">重试</button>
