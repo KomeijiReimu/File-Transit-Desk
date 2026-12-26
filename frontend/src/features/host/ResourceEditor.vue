@@ -41,6 +41,7 @@ const fallbackName = computed(() => pathError.value ? '' : pathName(path.value))
 const blockedFile = props.resource?.type === 'file' && props.resource.allowDownload === false
 const allowDownload = computed(() => (file.value && !blockedFile) || download.value)
 const allowUpload = computed(() => !file.value && upload.value)
+const uploadOnly = computed(() => accountMode && props.state.settings.access === 'accounts' && allowUpload.value && !allowDownload.value)
 const impact = computed(() => {
   const original = props.resource
   const changed = original && !original.disabled && (original.path !== path.value || original.type !== type.value
@@ -151,7 +152,7 @@ function apply() {
         <label>显示名称
           <input v-model="name" :placeholder="fallbackName || (file ? '默认使用文件名' : '默认使用文件夹名称')" autocomplete="off" />
         </label>
-        <div v-if="!file" class="hd-permissions" role="group" aria-label="共享权限">
+        <div v-if="!file" class="hd-permissions" role="group" aria-label="共享权限" :aria-describedby="uploadOnly ? 'hd-upload-only-hint' : undefined">
           <label><input v-model="download" type="checkbox" />允许浏览和下载</label>
           <label><input v-model="upload" type="checkbox" />允许上传</label>
         </div>
@@ -159,6 +160,7 @@ function apply() {
           <label><input v-model="download" type="checkbox" />允许下载</label>
         </div>
         <p v-else id="hd-file-hint" class="hd-tip">直接共享所选文件供下载，不另存副本。</p>
+        <small v-if="uploadOnly" id="hd-upload-only-hint" role="status">管理员仍可查看文件列表，但不能预览或下载文件。</small>
         <AccountAccessPicker v-if="accountMode && managementId === state.managementId" v-model="accountAccess" :load-page="loadAccessPage"
           :admin-scope-explained="!!resource && !!changedAccess && !blocked" />
       </fieldset>

@@ -151,6 +151,24 @@ describe('ConfigView', () => {
     expect(document.activeElement).toBe(input.element)
   })
 
+  it('仅收件的目录明确管理员仍能查看列表，关闭上传或允许浏览和下载时移除提示', async () => {
+    const data = config()
+    Object.assign(data.resources[0], { canDownload: false, canUpload: true })
+    api.safeConfig.mockResolvedValueOnce(data)
+    const { wrapper, button } = await openSettings()
+    await button('编辑').trigger('click')
+    const permissions = wrapper.get('.permission-fieldset')
+    const [download, upload] = permissions.findAll<HTMLInputElement>('input')
+    expect(permissions.attributes('aria-describedby')).toBe('resource-upload-only-hint')
+    expect(permissions.get('#resource-upload-only-hint').text()).toBe('管理员仍可查看文件列表，但不能预览或下载文件。')
+    await upload.setValue(false)
+    expect(permissions.find('#resource-upload-only-hint').exists()).toBe(false)
+    await upload.setValue(true)
+    expect(permissions.find('#resource-upload-only-hint').exists()).toBe(true)
+    await download.setValue(true)
+    expect(permissions.find('#resource-upload-only-hint').exists()).toBe(false)
+  })
+
   it('旧单文件改名和指定账号都不自动开放下载，主动开启才提示下载权限变化', async () => {
     const data = config()
     Object.assign(data.resources[0], { type: 'file', canDownload: false, allowDownload: false, resourceVersion: 'v1' })
@@ -158,6 +176,7 @@ describe('ConfigView', () => {
     const { wrapper, button } = await openSettings(document.body)
     await button('编辑').trigger('click')
     const download = wrapper.get<HTMLInputElement>('.permission-row input')
+    expect(wrapper.find('#resource-upload-only-hint').exists()).toBe(false)
     expect(download.element.checked).toBe(false)
     expect(warnsOnUnload()).toBe(false)
     await wrapper.get('input[aria-describedby="resource-name-error"]').setValue('登记表')

@@ -1362,6 +1362,15 @@ describe('本机控制中心', () => {
     expect(calls.some(call => call.endpoint.startsWith('accounts?'))).toBe(false)
   })
 
+  it.each(['open', 'password'] as const)('访客模式 %s 的收件目录不提示管理员可查看列表', async access => {
+    state.settings.access = access
+    await openDesk()
+    await click('编辑', row('收件箱'))
+    const form = dialog('编辑共享内容')
+    expect(form.find('#hd-upload-only-hint').exists()).toBe(false)
+    expect(form.text()).not.toContain('管理员仍可查看文件列表')
+  })
+
   describe('账号共享的访问范围', () => {
     const accounts = 'accounts?managementId=generation-1&page=1'
     const accessKey = 'a'.repeat(32)
@@ -1380,6 +1389,11 @@ describe('本机控制中心', () => {
       await (await newDirectory()).setValue('/home/inbox')
       await press(radio('指定账号'))
       const form = dialog('添加共享内容')
+      expect(form.get('[aria-label="共享权限"]').attributes('aria-describedby')).toBe('hd-upload-only-hint')
+      expect(form.get('#hd-upload-only-hint').text()).toBe('管理员仍可查看文件列表，但不能预览或下载文件。')
+      await field('允许浏览和下载').setValue(true)
+      expect(form.find('#hd-upload-only-hint').exists()).toBe(false)
+      await field('允许浏览和下载').setValue(false)
       await form.get('[aria-label="可选账号"] input[type="checkbox"]').setValue(true)
       expect(form.text()).toContain('管理员也在访问范围内。不能创建公开链接。')
       expect(form.text()).not.toContain('可下载')

@@ -78,6 +78,7 @@ const storage = computed(() => configData.value?.storage)
 const tokens = computed(() => configData.value?.tokens)
 const downloads = computed(() => configData.value?.downloads)
 const editing = computed(() => Boolean(editingId.value))
+const uploadOnly = computed(() => form.type === 'directory' && form.allowUpload && !form.allowDownload)
 const previouslyBlockedFile = computed(() => {
   const current = resources.value.find(item => item.id === editingId.value)
   return current?.type === 'file' && !resourceDraft(current).allowDownload
@@ -501,12 +502,13 @@ onBeforeUnmount(() => {
         <AccountAccessPicker :key="editingId ?? ''" v-model="form.accountAccess" :load-page="loadAccessPage" />
         <small v-if="fieldErrors.access" ref="accessErrorRef" class="field-error" role="alert" tabindex="-1">{{ fieldErrors.access }}</small>
         <div class="resource-form-footer">
-        <fieldset ref="permissionGroupRef" class="permission-fieldset" tabindex="-1" :aria-invalid="Boolean(fieldErrors.permissions)" aria-describedby="resource-permission-error">
+        <fieldset ref="permissionGroupRef" class="permission-fieldset" tabindex="-1" :aria-invalid="Boolean(fieldErrors.permissions)" :aria-describedby="uploadOnly ? 'resource-upload-only-hint' : 'resource-permission-error'">
           <legend>访问权限</legend>
           <div class="permission-row">
           <label class="switch-line"><input v-model="form.allowDownload" type="checkbox" :disabled="form.type === 'file' && !previouslyBlockedFile" /> {{ form.type === 'file' ? '允许下载' : '允许浏览和下载' }}</label>
           <label class="switch-line"><input v-model="form.allowUpload" type="checkbox" :disabled="form.type === 'file'" /> 允许上传</label>
           </div>
+          <small v-if="uploadOnly" id="resource-upload-only-hint" role="status">管理员仍可查看文件列表，但不能预览或下载文件。</small>
           <small v-if="fieldErrors.permissions" id="resource-permission-error" class="field-error">{{ fieldErrors.permissions }}</small>
         </fieldset>
         <button class="primary-btn" type="submit" :disabled="!canSave || (editing && !formDirty)">
