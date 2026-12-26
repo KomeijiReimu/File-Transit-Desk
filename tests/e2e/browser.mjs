@@ -69,24 +69,104 @@ function monitor(page) {
   })
 }
 
+// Check the actual PNG before it enters the upload directory. Dialogs sit
+// above Playwright's mask overlay; counts alone cannot establish redaction.
+const cardPath = '.resource-card .resource-head p'
+const rootLabel = '.picker-toolbar [aria-label="选择服务端文件根目录"] .glass-select-text'
+const pathChecks = {
+  'web-account-selection': ['.path-picker-line input', cardPath],
+  'picker-empty': ['#picker-address-input', rootLabel, '.picker-breadcrumbs', '.picker-current-location small:first-of-type', cardPath],
+  'desk-account-selection': ['#hd-path'],
+  'desk-original-audience': ['dialog .hd-path'],
+  'desk-paused-audience': ['dialog .hd-path'],
+}
+
+async function checkPathMasks(page, name, png, underPicker = false) {
+  const selectors = underPicker ? [cardPath] : pathChecks[name]
+  if (!selectors) return
+  const counts = await page.evaluate(async ({ selectors, cardPath, encoded, underPicker }) => {
+    if (devicePixelRatio !== 1 || scrollX || scrollY) throw new Error('Unexpected path screenshot origin')
+    const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0))
+    const image = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
+    const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d', { willReadFrequently: true })
+    ctx.drawImage(image, 0, 0)
+    image.close()
+    const scrim = !underPicker && document.querySelector('.picker-backdrop')?.getBoundingClientRect()
+    return selectors.map(selector => {
+      const fields = document.querySelectorAll(selector)
+      if (!fields.length || (selector === cardPath && fields.length !== document.querySelectorAll('.resource-card').length)) return 0
+      let verified = 0
+      for (const field of fields) {
+        const rect = field.getBoundingClientRect()
+        const clip = field.closest('.picker-current-location')?.getBoundingClientRect()
+        // The fixed, blurred backdrop covers only the top viewport in a
+        // full-page image. Check the exposed card pixels below it, not blur.
+        const below = selector === cardPath && scrim ? scrim.bottom : 0
+        if (below && Math.floor(rect.bottom) - 2 <= Math.ceil(below)) continue
+        const left = Math.ceil(Math.max(0, rect.left, clip?.left ?? 0)) + 2
+        const top = Math.max(Math.ceil(below), Math.ceil(Math.max(rect.top, clip?.top ?? 0)) + 2)
+        const right = Math.floor(Math.min(ctx.canvas.width, rect.right, clip?.right ?? Infinity)) - 2
+        const bottom = Math.floor(Math.min(ctx.canvas.height, rect.bottom, clip?.bottom ?? Infinity)) - 2
+        if (right <= left || bottom <= top) return 0
+        const pixels = ctx.getImageData(left, top, right - left, bottom - top).data
+        if (pixels.some((v, i) => v !== (i % 4 === 3 ? 255 : 115))) return 0
+        verified++
+      }
+      return verified || 'behind-scrim'
+    })
+  }, { selectors, cardPath, underPicker, encoded: png.toString('base64') })
+  const key = underPicker ? 'picker-background' : name
+  report.at(-1).pathMasks = { ...report.at(-1).pathMasks, [key]: counts }
+  assert(counts.every((count, i) => count > 0 ||
+    (!underPicker && name === 'picker-empty' && selectors[i] === cardPath && count === 'behind-scrim')))
+}
+
 async function shot(page, name, { fullPage = true } = {}) {
   await page.evaluate(() => document.fonts.ready)
   const { width, height } = page.viewportSize()
   const scheme = await page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
   await page.locator(`html[data-theme=${scheme}]`).waitFor({ state: 'attached' })
   const demo = name === 'control-qr-fixture'
+  // Capture full pages and fixed dialogs in a single coordinate system.
+  if (pathChecks[name]) {
+    assert(fullPage)
+    await page.evaluate(() => window.scrollTo({ top: 0, left: 0, behavior: 'instant' }))
+  }
   const mask = [page.locator('input[type=password], [autocomplete*=password], input[readonly], textarea[readonly]')]
-  if (!demo) mask.push(page.locator('img[alt*=二维码], .qr, [id*=qr i], [class*=qr i], canvas:not(.ft-optics canvas), .service-address-card, #picker-address-input, .hd-item-copy [title]'))
-  await page.screenshot({
-    path: join(output, `${name}-${width}x${height}-${scheme}.png`), fullPage,
-    // A native modal is above Playwright's mask overlay. Cover test-machine
-    // paths within the dialog itself, preserving the original line breaks.
-    style: `.host-desk .hd-path, .host-desk [aria-label="待分享文件"] p, dialog .hd-path {
+  if (!demo) mask.push(page.locator('img[alt*=二维码], .qr, [id*=qr i], [class*=qr i], canvas:not(.ft-optics canvas), .service-address-card'))
+  const options = {
+    fullPage, maskColor: '#737373',
+    // Hide the text at its source, including cards behind the picker and
+    // editable fields. Do not change values, wrapping or element geometry.
+    style: `.host-desk .hd-path, .host-desk [aria-label="待分享文件"] p, dialog .hd-path,
+      #hd-path, .hd-item-copy [title], .path-picker-line input, ${cardPath},
+      #picker-address-input, .picker-breadcrumbs, .picker-current-location small:first-of-type,
+      ${rootLabel}, .file-share-form select,
+      dialog input[readonly] ${demo ? '' : ', [data-testid="host-address"], .hd-address-select select'} {
       color: transparent !important; -webkit-text-fill-color: transparent !important;
-      text-shadow: none !important; background: #737373 !important;
+      text-shadow: none !important; background: #737373 !important; box-shadow: none !important;
+      transition: none !important; border-radius: 0 !important; border-color: #737373 !important;
+    }
+    .picker-breadcrumbs button, ${rootLabel} > * {
+      visibility: hidden !important;
+    }
+    .picker-breadcrumbs::-webkit-scrollbar, .picker-breadcrumbs::-webkit-scrollbar-thumb,
+    .picker-breadcrumbs::-webkit-scrollbar-track, #hd-path::selection, #picker-address-input::selection {
+      background: #737373 !important; color: transparent !important;
     }`,
     animations: demo ? 'allow' : 'disabled', caret: 'hide', mask,
-  })
+  }
+  const png = await page.screenshot(options)
+  await checkPathMasks(page, name, png)
+  if (name === 'picker-empty') {
+    // The saved image includes a translucent blur. Verify every source card
+    // separately without compositing the fixed picker. Never save this pass.
+    const background = await page.screenshot({
+      ...options, style: options.style + '\n.picker-backdrop { opacity: 0 !important; transition: none !important }',
+    })
+    await checkPathMasks(page, name, background, true)
+  }
+  await writeFile(join(output, `${name}-${width}x${height}-${scheme}.png`), png)
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
 }
 
