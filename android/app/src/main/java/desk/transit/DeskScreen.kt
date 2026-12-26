@@ -61,6 +61,7 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
         var settings by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
         var addFiles by remember { mutableStateOf(false) }
         var exportFiles by remember { mutableStateOf(false) }
+        var reviewExports by remember(state.pendingExports.isNotEmpty()) { mutableStateOf(false) }
         var tab by rememberSaveable { mutableStateOf(Folder.Files) }
         var selection by remember { mutableStateOf<FileSelection?>(null) }
         // A confirmation from an earlier listener must never control its replacement.
@@ -91,7 +92,7 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                 add = { addFiles = true }, export = {
                     if (state.exportFolder == null || state.exportFolderIssue != null) settings = SettingsPage.Storage
                     else exportFiles = true
-                }, cancel = { cancelId = it }, stacked = stacked) {
+                }, reviewExports = { reviewExports = true }, cancel = { cancelId = it }, stacked = stacked) {
                 DeskHeader(openSettings)
                 connection()
                 Spacer(Modifier.height(16.dp))
@@ -181,6 +182,10 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
             state.importFolder != null -> ImportSelection(state, actions)
             addFiles -> AddFiles(state, actions) { addFiles = false }
             exportFiles -> ExportSelection(state, actions) { exportFiles = false }
+            reviewExports -> PendingExports(state, actions, dismiss = { reviewExports = false }, settings = {
+                reviewExports = false
+                settings = SettingsPage.Storage
+            })
             page != null -> SettingsSheet(page, state, actions, appearance, applyAppearance) { settings = it }
             file != null -> FileSheet(file, state, actions, publish = {
                 selection = null

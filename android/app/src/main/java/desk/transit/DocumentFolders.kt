@@ -14,6 +14,7 @@ import android.system.OsConstants
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CancellationException
 
 data class FolderFile(val id: String, val name: String, val size: Long?)
 
@@ -56,29 +57,77 @@ internal fun exportName(original: String, used: Set<String>): String {
     throw StorageIssue("文件名过长，请使用另存为。")
 }
 
-internal fun exportBatch(names: List<String>, copy: (String) -> Unit): String {
-    require(names.size in 1..100 && names.distinct().size == names.size)
-    var done = 0
-    var reason = "请检查文件和导出位置。"
+internal const val EXPORT_LIMIT = 100
+internal const val INCOMPLETE_EXPORT = "保存位置可能留有不完整文件，请检查后重试。"
+internal data class ExportResult(
+    val summary: String, val unfinished: List<String>, val uncertain: Set<String> = emptySet(),
+)
+
+private class UnconfirmedDocument(val original: Exception) : IOException(original)
+
+// Only a fresh child in this tree is eligible for rollback. A failed create
+// can still have side effects, but it gives us no safe target to delete.
+internal fun writeNewDocument(
+    tree: Uri, ids: MutableSet<String>, create: () -> Uri?, delete: (Uri) -> Boolean, write: (Uri) -> Unit,
+) {
+    val uri = try {
+        val target = checkNotNull(create())
+        check(target.scheme == ContentResolver.SCHEME_CONTENT && target.authority == tree.authority &&
+            DocumentsContract.isTreeUri(target) &&
+            DocumentsContract.getTreeDocumentId(target) == DocumentsContract.getTreeDocumentId(tree))
+        val id = DocumentsContract.getDocumentId(target)
+        check(id.isNotBlank() && id != DocumentsContract.getTreeDocumentId(tree) &&
+            target == DocumentsContract.buildDocumentUriUsingTree(tree, id) && ids.add(id))
+        target
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        throw UnconfirmedDocument(e)
+    }
+    try {
+        write(uri)
+    } catch (e: Exception) {
+        val removed = runCatching { delete(uri) }.getOrDefault(false)
+        if (removed || e is CancellationException) throw e
+        throw UnconfirmedDocument(e)
+    }
+}
+
+private fun exportFailure(total: Int, unfinished: List<String>, error: Exception, uncertain: Set<String> = emptySet()): ExportResult {
+    if (error is CancellationException) throw error
+    val reason = when {
+        error.outOfSpace() -> "导出位置空间不足。"
+        error is SecurityException -> "请重新授权导出文件夹。"
+        error is StorageIssue -> error.message
+        else -> null
+    } ?: if (uncertain.isNotEmpty()) "" else "请检查文件和导出位置。"
+    val warning = if (uncertain.isNotEmpty()) INCOMPLETE_EXPORT else ""
+    return ExportResult("已导出 ${total - unfinished.size} 个，剩余 ${unfinished.size} 个未导出。$reason$warning", unfinished, uncertain)
+}
+
+internal fun exportBatch(names: List<String>, copy: (String) -> Unit): ExportResult {
+    require(names.size in 1..EXPORT_LIMIT)
+    // Keep the source names, not the collision-adjusted destination names.
+    // Remove only confirmed writes, including a successful provider close.
+    val unfinished = names.toMutableSet()
+    require(unfinished.size == names.size)
+    var failure: Exception? = null
+    val uncertain = mutableSetOf<String>()
     for (name in names) {
         try {
             copy(name)
-            done++
+            unfinished.remove(name)
         } catch (e: Exception) {
-            if (e is java.util.concurrent.CancellationException) throw e
-            if (e.outOfSpace()) {
-                reason = "导出位置空间不足。"
-                break
-            }
-            if (e is SecurityException) {
-                reason = "请重新授权导出文件夹。"
-                break
-            }
-            if (e is StorageIssue) reason = e.message ?: reason
+            if (e is CancellationException) throw e
+            if (e is UnconfirmedDocument) uncertain.add(name)
+            val cause = (e as? UnconfirmedDocument)?.original ?: e
+            val abort = cause.outOfSpace() || cause is SecurityException
+            if (abort || failure == null || cause is StorageIssue) failure = cause
+            if (abort) break
         }
     }
-    return if (done == names.size) "已导出 $done 个文件。"
-        else "已导出 $done 个，剩余 ${names.size - done} 个未导出。$reason"
+    return if (failure == null) ExportResult("已导出 ${names.size} 个文件。", emptyList())
+        else exportFailure(names.size, unfinished.toList(), failure, uncertain)
 }
 
 private const val READ = Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -243,33 +292,36 @@ internal class DocumentFolders(context: Context) {
         return count > IMPORT_LIMIT
     }
 
-    fun export(names: List<String>, storage: PrivateFiles): String {
-        val tree = saved ?: throw StorageIssue("请先选择导出文件夹。")
-        if (held(tree) != (READ or WRITE)) throw StorageIssue(RESELECT)
-        folderName(tree, true)
+    fun export(names: List<String>, storage: PrivateFiles, isCurrent: (String) -> Boolean = { true }): ExportResult {
+        require(names.size in 1..EXPORT_LIMIT && names.distinct().size == names.size)
         val used = mutableSetOf<String>()
         val ids = mutableSetOf<String>()
-        children(tree, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME)) { rows ->
-            while (rows.moveToNext()) {
-                if (ids.size >= EXPORT_SCAN_LIMIT) throw StorageIssue("文件夹中的项目太多，请换一个位置或使用另存为。")
-                check(ids.add(checkNotNull(rows.getString(0))))
-                used.add(checkNotNull(rows.getString(1)).lowercase(Locale.ROOT))
+        val tree = try {
+            val target = saved ?: throw StorageIssue("请先选择导出文件夹。")
+            if (held(target) != (READ or WRITE)) throw StorageIssue(RESELECT)
+            folderName(target, true)
+            children(target, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME)) { rows ->
+                while (rows.moveToNext()) {
+                    if (ids.size >= EXPORT_SCAN_LIMIT) throw StorageIssue("文件夹中的项目太多，请换一个位置或使用另存为。")
+                    check(ids.add(checkNotNull(rows.getString(0))))
+                    used.add(checkNotNull(rows.getString(1)).lowercase(Locale.ROOT))
+                }
             }
+            target
+        } catch (e: Exception) {
+            return exportFailure(names.size, names.toList(), e)
         }
         return exportBatch(names) { name ->
+            if (!isCurrent(name)) throw StorageIssue("收件箱已更新，请重新选择文件。")
             val filename = exportName(name.substringAfterLast('/').replace(unsafeName, "_"), used)
-            val uri = checkNotNull(DocumentsContract.createDocument(resolver, root(tree), "application/octet-stream", filename))
-            check(uri.authority == tree.authority && DocumentsContract.isTreeUri(uri) &&
-                DocumentsContract.getTreeDocumentId(uri) == DocumentsContract.getTreeDocumentId(tree) &&
-                DocumentsContract.getDocumentId(uri) != DocumentsContract.getTreeDocumentId(tree) &&
-                ids.add(DocumentsContract.getDocumentId(uri)))
-            used.add(filename.lowercase(Locale.ROOT))
-            try {
-                storage.export(name, uri)
-            } catch (e: Exception) {
-                // Delete only an explicitly created document with a new ID.
-                runCatching { DocumentsContract.deleteDocument(resolver, uri) }
-                throw e
+            val parent = root(tree)
+            writeNewDocument(tree, ids,
+                create = { DocumentsContract.createDocument(resolver, parent, "application/octet-stream", filename) },
+                delete = { DocumentsContract.deleteDocument(resolver, it) },
+            ) { uri ->
+                used.add(filename.lowercase(Locale.ROOT))
+                if (!isCurrent(name)) throw StorageIssue("收件箱已更新，请重新选择文件。")
+                storage.export(name, uri) { isCurrent(name) }
             }
         }
     }

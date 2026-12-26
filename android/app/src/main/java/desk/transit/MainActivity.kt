@@ -28,7 +28,7 @@ class TileStartActivity : MainActivity()
 open class MainActivity : ComponentActivity(), DeskActions {
     private val desk get() = (application as DeskApplication).desk
     private var pending by mutableStateOf<List<Uri>>(emptyList())
-    private var exportName: String? = null
+    private var exportToken: String? = null
     private var requestedHost: String? = null
     private var requestedPort = 0
     private var networkOwner: String? = null
@@ -58,9 +58,13 @@ open class MainActivity : ComponentActivity(), DeskActions {
         if (result.resultCode == RESULT_OK && data != null) data.data?.let { desk.rememberFolder(it, data.flags) }
     }
     private val saver = registerForActivityResult(CreateDocument("application/octet-stream")) { uri ->
-        val name = exportName
-        exportName = null
-        if (uri != null && name != null) desk.export(name, uri)
+        val token = exportToken
+        exportToken = null
+        when {
+            uri == null -> token?.let { desk.cancelSaveAs(it) }
+            token != null -> desk.export(token, uri)
+            else -> desk.message("无法确认原文件，目标文件可能不完整。请检查保存位置后重新选择。")
+        }
     }
     private val permissionRequest = registerForActivityResult(RequestMultiplePermissions()) {
         val host = requestedHost ?: return@registerForActivityResult
@@ -85,7 +89,7 @@ open class MainActivity : ComponentActivity(), DeskActions {
         enableEdgeToEdge()
         if (savedInstanceState != null) {
             pickerWaiting = savedInstanceState.getBoolean("pickerWaiting")
-            exportName = savedInstanceState.getString("exportName")
+            exportToken = savedInstanceState.getString("exportToken")
             requestedHost = savedInstanceState.getString("requestedHost")
             requestedPort = savedInstanceState.getInt("requestedPort")
             networkOwner = savedInstanceState.getString("networkOwner")
@@ -110,7 +114,7 @@ open class MainActivity : ComponentActivity(), DeskActions {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("pickerWaiting", pickerWaiting)
-        outState.putString("exportName", exportName)
+        outState.putString("exportToken", exportToken)
         outState.putString("requestedHost", requestedHost)
         outState.putInt("requestedPort", requestedPort)
         outState.putString("networkOwner", networkOwner)
@@ -121,6 +125,11 @@ open class MainActivity : ComponentActivity(), DeskActions {
     override fun onResume() {
         super.onResume()
         desk.refresh()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) exportToken?.let { desk.cancelSaveAs(it) }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -239,11 +248,25 @@ open class MainActivity : ComponentActivity(), DeskActions {
     override fun chooseExportFolder() = chooseTree(true)
     override fun forgetExportFolder() = desk.forgetExportFolder()
     override fun exportToFolder(names: List<String>) = desk.exportToFolder(names)
+    override fun dismissPendingExports() = desk.dismissPendingExports()
     override fun importSelected(ids: List<String>) = desk.importSelected(ids)
     override fun dismissFolder() = desk.dismissFolder()
     override fun export(name: String) {
-        exportName = name
-        runCatching { saver.launch(name.substringAfterLast('/')) }.onFailure { desk.message("无法选择保存位置。") }
+        if (exportToken != null || desk.state.value.storageBusy) {
+            desk.message("正在处理文件，请稍后再试。")
+            return
+        }
+        val token = desk.selectSaveAs(name)
+        if (token == null) {
+            desk.message("暂时无法另存为，请刷新收件箱后重试。")
+            return
+        }
+        exportToken = token
+        runCatching { saver.launch(name.substringAfterLast('/')) }.onFailure {
+            exportToken = null
+            desk.cancelSaveAs(token)
+            desk.message("无法选择保存位置。")
+        }
     }
     override fun remove(id: String) = desk.remove(id)
     override fun toggle(id: String, enabled: Boolean) = desk.toggle(id, enabled)

@@ -72,11 +72,14 @@ internal class PrivateFiles(context: Context, private val root: File) {
         return source
     }
 
-    fun export(name: String, destination: Uri) {
+    fun export(name: String, destination: Uri, isCurrent: () -> Boolean = { true }) {
         require(destination.scheme == ContentResolver.SCHEME_CONTENT)
         val file = inboxSource(name)
         val bytes = Files.size(file)
         Files.newInputStream(file, NOFOLLOW_LINKS).use { input ->
+            // Pin the source before opening (and potentially truncating) the
+            // destination. Never reopen a replacement by name after provider I/O.
+            if (!isCurrent()) throw StorageIssue("收件箱已更新，请重新选择文件。")
             val descriptor = checkNotNull(resolver.openFileDescriptor(destination, "wt"))
             ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
                 // Only a local, seekable descriptor can give a meaningful free
@@ -88,6 +91,7 @@ internal class PrivateFiles(context: Context, private val root: File) {
                         throw NoSpace()
                     }
                 }
+                if (!isCurrent()) throw StorageIssue("收件箱已更新，请重新选择文件。")
                 check(input.copyTo(output, 128 * 1024) == bytes)
                 output.flush()
                 if (local) check(descriptor.statSize == bytes)

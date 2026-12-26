@@ -13,7 +13,10 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 
 // In-process fixture only: no exported component or real document grant.
 private class FixtureProvider(private val sample: File) : ContentProvider() {
@@ -73,10 +76,19 @@ internal fun checkFolderAccess(app: Context) {
             override fun getSharedPreferences(name: String?, mode: Int) = settings
         }
         check(settings.edit().putString("tree", uri.toString()).putString("name", "Fixture").commit())
-        val invalid = DocumentFolders(restarted).status()
+        val restored = DocumentFolders(restarted)
+        val invalid = restored.status()
         check(invalid.name == "Fixture" && invalid.issue != null)
-        DocumentFolders(restarted).forget()
+        val names = listOf("sample.txt", "旧收件箱/sample.txt")
+        val storage = PrivateFiles(context, root)
+        val revoked = restored.export(names, storage)
+        check(revoked.unfinished == names && checkNotNull(invalid.issue) in revoked.summary)
+        val pending = DeskState(incoming = names, exporting = names).finishExports(revoked)
+        check(pending.pendingExports == names && pending.exporting.isEmpty())
+        restored.forget()
         check(DocumentFolders(restarted).status() == FolderStatus())
+        val missing = restored.export(names, storage)
+        check(missing.unfinished == names && "请先选择导出文件夹" in missing.summary)
         val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
         check(runCatching { folders.remember(uri, read or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }.exceptionOrNull() is StorageIssue)
         check(runCatching { folders.select(uri, read) }.exceptionOrNull() is StorageIssue)
@@ -110,11 +122,195 @@ internal fun checkFolderAccess(app: Context) {
     }
     check(exportName("Copy.TXT", setOf("copy.txt", "copy (1).txt")) == "Copy (2).TXT")
     check(exportName("报告", setOf("报告")) == "报告 (1)")
-    var attempts = 0
-    val summary = exportBatch(listOf("one", "two", "three", "four")) {
-        attempts++
-        if (it == "two") throw java.io.IOException()
-        if (it == "three") throw NoSpace()
+    checkExportRecovery()
+    checkDocumentCleanup()
+    checkStorageSerialization()
+}
+
+private fun checkDocumentCleanup() {
+    val tree = DocumentsContract.buildTreeDocumentUri("desk.transit.fixture", "parent")
+    fun child(id: String) = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+    val names = listOf("one.txt", "two.txt", "three.txt")
+    val warning = "保存位置可能留有不完整文件，请检查后重试。"
+    for (failure in listOf(NoSpace(), SecurityException())) {
+        val attempts = mutableListOf<String>()
+        val deleted = mutableListOf<Uri>()
+        val result = exportBatch(names) { name ->
+            attempts.add(name)
+            writeNewDocument(tree, mutableSetOf(), create = { child(name) }, delete = {
+                deleted.add(it)
+                if (failure is NoSpace) throw SecurityException()
+                false
+            }) { throw failure }
+        }
+        check(attempts == names.take(1) && deleted == listOf(child(names.first())))
+        check(result.unfinished == names && warning in result.summary)
+        check(result.uncertain == setOf(names.first())) // Never mark the unattempted tail.
+        check(if (failure is NoSpace) "空间不足" in result.summary else "重新授权" in result.summary)
     }
-    check(attempts == 3 && "已导出 1 个" in summary && "3 个未导出" in summary && "空间不足" in summary)
+
+    val existing = mutableSetOf("prior")
+    val targets = listOf(null, child("prior"), child("parent"), Uri.parse("content://elsewhere/document/1"))
+    for (target in targets) {
+        var touched = false
+        val result = exportBatch(names.take(1)) {
+            writeNewDocument(tree, existing, create = { target }, delete = { touched = true; true }) { touched = true }
+        }
+        check(!touched && result.unfinished == names.take(1) && warning in result.summary)
+    }
+    val deleted = mutableListOf<Uri>()
+    val partial = exportBatch(names) { name ->
+        writeNewDocument(tree, existing, create = { child(name) }, delete = { deleted.add(it) }) {
+            if (name == names.first()) throw StorageIssue("无法读取文件。")
+        }
+    }
+    check(deleted == listOf(child(names.first())) && partial.unfinished == names.take(1))
+    check("无法读取文件。" in partial.summary && warning !in partial.summary && partial.uncertain.isEmpty())
+    val uncertain = exportBatch(names) { name ->
+        if (name == names.first()) writeNewDocument(tree, existing, create = { throw java.io.IOException() },
+            delete = { deleted.add(it) }) {}
+        if (name == names.last()) throw NoSpace()
+    }
+    check(deleted.size == 1 && uncertain.unfinished == listOf(names.first(), names.last()))
+    check(warning in uncertain.summary && "空间不足" in uncertain.summary)
+    check(uncertain.uncertain == setOf(names.first()))
+    val pending = DeskState(incoming = names, exporting = names).finishExports(uncertain)
+    val retry = pending.copy(exporting = pending.pendingExports)
+        .finishExports(exportBatch(pending.pendingExports) { throw SecurityException() })
+    check(retry.uncertainExports == setOf(names.first()) && warning in retry.message.orEmpty())
+    check(retry.withInbox(null).uncertainExports == retry.uncertainExports)
+    check(retry.withInbox(names.drop(1)).withInbox(names).uncertainExports.isEmpty())
+    check(retry.clearExports().uncertainExports.isEmpty() && retry.clearExports().pendingExports.isEmpty())
+    val success = retry.copy(exporting = names.take(1)).finishExports(exportBatch(names.take(1)) {})
+    check(success.uncertainExports.isEmpty() && success.pendingExports == listOf(names.last()))
+}
+
+private fun checkStorageSerialization() = runBlocking {
+    val names = listOf("one.txt", "two.txt")
+    val state = MutableStateFlow(DeskState(ready = true, incoming = names, pendingExports = names,
+        uncertainExports = names.toSet()))
+    val work = StorageWork(this, state)
+    fun choose() = checkNotNull(work.selectSaveAs(names.first()))
+    val selected = choose()
+    val rejected = exportBatch(names) { throw SecurityException() }
+    val order = mutableListOf<String>()
+    // Hold the provider lock so that a picker result arrives after the batch
+    // reserved its slot but before it could write or publish any failures.
+    work.mutex.lock()
+    val save = try {
+        work.folder(names, refresh = { order.add("refresh") }) {
+            order.add("batch")
+            state.update { it.finishExports(rejected) }
+        }
+        val queued = work.saveAs(selected) { order.add("save") }
+        yield()
+        check(state.value.storageBusy && !queued.isCompleted && order.isEmpty())
+        queued
+    } finally {
+        work.mutex.unlock()
+    }
+    save.join()
+    check(order == listOf("batch", "refresh", "save"))
+    check(state.value.pendingExports == names.drop(1) && !state.value.storageBusy)
+    check(state.value.uncertainExports == setOf(names.last()) && state.value.saveSources.isEmpty())
+    check(state.value.message == "已导出 one.txt。")
+
+    // A new request immediately after the acknowledgement must be accepted.
+    val next = work.folder(names, refresh = {}) { state.update { it.finishExports(rejected) } }
+    check(state.value.storageBusy)
+    checkNotNull(next).join()
+    check(!state.value.storageBusy && state.value.pendingExports.toSet() == names.toSet())
+    val failedSave = work.saveAs(choose()) { throw NoSpace() }
+    check(state.value.storageBusy)
+    check(work.folder(names, refresh = {}) { order.add("overlap") } == null)
+    failedSave.join()
+    check(!state.value.storageBusy && state.value.pendingExports.toSet() == names.toSet())
+    check("目标文件可能不完整" in state.value.message.orEmpty())
+
+    // A later upload with the same name has its own failed export. Neither a
+    // picker callback nor an already queued write may take over that record.
+    fun replaceSource() {
+        state.update { it.withInbox(names.drop(1)) }
+        state.update { it.withInbox(names).copy(pendingExports = names, uncertainExports = names.toSet()) }
+    }
+    fun checkReplacement() {
+        check(!state.value.storageBusy && state.value.saveSources.isEmpty())
+        check(state.value.pendingExports == names && state.value.uncertainExports == names.toSet())
+    }
+    var writes = 0
+    val stalePicker = choose()
+    replaceSource()
+    work.saveAs(stalePicker) { writes++ }.join()
+    check(writes == 0)
+    checkReplacement()
+
+    val waiting = choose()
+    work.mutex.lock()
+    val queued = try {
+        checkNotNull(work.folder(names, refresh = {}) { state.update { it.finishExports(rejected) } })
+        val job = work.saveAs(waiting) { writes++ }
+        yield()
+        check(state.value.storageBusy && !job.isCompleted)
+        replaceSource()
+        job
+    } finally {
+        work.mutex.unlock()
+    }
+    queued.join()
+    check(writes == 0)
+    checkReplacement()
+
+    // Invalidation after the source was opened still forbids clearing the new record.
+    work.saveAs(choose()) { replaceSource() }.join()
+    checkReplacement()
+    val unrelated = choose()
+    state.update { it.withInbox(names.take(1)).withInbox(names) }
+    work.saveAs(unrelated) { writes++ }.join()
+    check(writes == 1 && state.value.pendingExports.isEmpty() && state.value.uncertainExports.isEmpty())
+}
+
+private fun checkExportRecovery() {
+    val names = listOf("one.txt", "旧收件箱/one.txt", "two.txt", "收件箱/sub/two.txt", "three.txt")
+    val failed = listOf(names[1], names[3])
+    val attempts = mutableListOf<String>()
+    val partial = exportBatch(names) {
+        attempts.add(it)
+        if (it in failed) throw java.io.IOException()
+    }
+    check(attempts == names && partial.unfinished == failed && "已导出 3 个" in partial.summary)
+    val initial = DeskState(incoming = names, exporting = names).finishExports(partial)
+    check(initial.pendingExports == failed && initial.message == partial.summary)
+
+    val other = listOf(names.first())
+    val unrelated = initial.copy(exporting = other).finishExports(exportBatch(other) {})
+    check(unrelated.pendingExports == failed)
+    attempts.clear()
+    val retry = exportBatch(unrelated.pendingExports) { attempts.add(it) }
+    check(attempts == failed && retry.unfinished.isEmpty())
+    check(unrelated.copy(exporting = failed).finishExports(retry).pendingExports.isEmpty())
+
+    for (abort in listOf(NoSpace(), SecurityException())) {
+        attempts.clear()
+        val stopped = exportBatch(names) {
+            attempts.add(it)
+            if (it == names[0]) throw java.io.IOException()
+            if (it == names[2]) throw abort
+        }
+        check(attempts == names.take(3) && stopped.unfinished == names - names[1])
+        check("已导出 1 个" in stopped.summary && "4 个未导出" in stopped.summary)
+        check(if (abort is NoSpace) "空间不足" in stopped.summary else "重新授权" in stopped.summary)
+    }
+
+    // A temporary scan failure does not clear retries. A confirmed removal
+    // invalidates even an in-flight retry if a new file reuses the old name.
+    check(initial.withInbox(null).pendingExports == failed)
+    val refreshed = initial.copy(exporting = failed).withInbox(names - failed.first()).withInbox(names)
+    check(refreshed.pendingExports == failed.drop(1) && refreshed.exporting == failed.drop(1))
+    val rejected = exportBatch(failed) { throw SecurityException() }
+    check(refreshed.finishExports(rejected).pendingExports == failed.drop(1))
+
+    val full = List(EXPORT_LIMIT) { "old-$it.txt" }
+    val overflow = DeskState(incoming = full + other, pendingExports = full, exporting = other)
+        .finishExports(exportBatch(other) { throw NoSpace() })
+    check(overflow.pendingExports == full && overflow.message.orEmpty().contains("列表已满"))
 }

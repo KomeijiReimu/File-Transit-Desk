@@ -200,7 +200,7 @@ internal fun FileSheet(
         }
         when (page) {
             FilePage.Details -> if (shared == null) {
-                DeskButton("另存为", Modifier.fillMaxWidth(), Symbol.Download, enabled = state.ready && !state.busy) {
+                DeskButton("另存为", Modifier.fillMaxWidth(), Symbol.Download, enabled = state.ready && !state.busy && !state.storageBusy) {
                     dismiss(); actions.export(name)
                 }
                 if (state.exportFolder != null) {

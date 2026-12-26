@@ -16,6 +16,7 @@ import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -76,6 +77,11 @@ data class DeskState(
     val message: String? = null,
     val link: String? = null,
     val pending: Int = 0,
+    val pendingExports: List<String> = emptyList(),
+    val uncertainExports: Set<String> = emptySet(),
+    internal val exporting: List<String> = emptyList(),
+    // Picker token -> original relative name, retained only in this process.
+    internal val saveSources: Map<String, String> = emptyMap(),
 ) {
     // A stopped Go listener does not mean Android has destroyed its service yet.
     val busy get() = changing || starting
@@ -94,6 +100,34 @@ data class DeskState(
 
     internal fun releaseIfStopped(owner: String): DeskState =
         if (serviceId == owner && ready && !running && !draining) copy(serviceId = null, starting = false) else this
+
+    // A failed scan is not an empty inbox. Once a successful scan drops a name,
+    // a later file with that name must not inherit a retry or an in-flight job.
+    internal fun withInbox(names: List<String>?): DeskState = if (names == null) this else copy(
+        incoming = names,
+        pendingExports = pendingExports.filter { it in names },
+        uncertainExports = uncertainExports.filterTo(mutableSetOf()) { it in names },
+        exporting = exporting.filter { it in names },
+        saveSources = saveSources.filterValues { it in names },
+    )
+
+    internal fun clearExports() = copy(pendingExports = emptyList(), uncertainExports = emptySet())
+
+    internal fun finishExports(result: ExportResult): DeskState {
+        val pending = pendingExports.toMutableSet()
+        for (name in exporting) {
+            if (name in result.unfinished) pending.add(name) else pending.remove(name)
+        }
+        // One in-memory pickerful, never persisted or retried automatically.
+        val extra = pending.size - EXPORT_LIMIT
+        val notice = if (extra > 0) " 待重试列表已满，另有 $extra 个文件需重新选择。" else ""
+        val kept = pending.take(EXPORT_LIMIT)
+        val uncertain = (uncertainExports + result.uncertain.intersect(exporting)).intersect(kept)
+        // A failed preflight cannot disprove an earlier incomplete write.
+        val warning = if (result.uncertain.isEmpty() && exporting.any { it in uncertain }) INCOMPLETE_EXPORT else ""
+        return copy(pendingExports = kept, uncertainExports = uncertain, exporting = emptyList(),
+            message = result.summary + warning + notice)
+    }
 }
 
 interface DeskActions {
@@ -118,6 +152,7 @@ interface DeskActions {
     fun chooseExportFolder()
     fun forgetExportFolder()
     fun exportToFolder(names: List<String>)
+    fun dismissPendingExports() {}
     fun remove(id: String)
     fun export(name: String)
     fun link(id: String)
@@ -164,16 +199,111 @@ private fun Application.interfaces(): List<String> = runCatching {
 private fun sameIP(a: String, b: String) = a == b || (':' in a && ':' in b &&
     runCatching { InetAddress.getByName(a) == InetAddress.getByName(b) }.getOrDefault(false))
 
+// Reserve synchronously before dispatching provider I/O. A picker result can
+// arrive while an earlier batch owns the slot but hasn't acquired the mutex yet.
+internal class StorageWork(private val scope: CoroutineScope, private val current: MutableStateFlow<DeskState>) {
+    val mutex = Mutex()
+
+    private fun reserve(exports: List<String>, waitForSlot: Boolean = false): Boolean {
+        while (true) {
+            val state = current.value
+            if (state.storageBusy) {
+                if (waitForSlot) return false
+                if (current.compareAndSet(state, state.copy(message = "正在处理文件，请稍后再试。"))) return false
+                continue
+            }
+            if (!state.incoming.containsAll(exports)) {
+                current.update { it.copy(message = "收件箱已更新，请重新选择文件。") }
+                return false
+            }
+            if (current.compareAndSet(state, state.copy(storageBusy = true, exporting = exports))) return true
+        }
+    }
+
+    fun folder(exports: List<String>, refresh: () -> Unit, action: () -> Unit): Job? {
+        if (!reserve(exports)) return null
+        return scope.launch {
+            try {
+                mutex.withLock {
+                    try {
+                        action()
+                    } finally {
+                        refresh()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = (e as? StorageIssue)?.message ?: "文件夹操作失败，请重试。"
+                current.update { it.copy(message = reason) }
+            } finally {
+                current.update { it.copy(storageBusy = false, exporting = emptyList()) }
+            }
+        }
+    }
+
+    fun selectSaveAs(name: String): String? {
+        val token = UUID.randomUUID().toString()
+        while (true) {
+            val state = current.value
+            if (state.storageBusy || !state.ready || name !in state.incoming || state.saveSources.size >= EXPORT_LIMIT) return null
+            if (current.compareAndSet(state, state.copy(saveSources = state.saveSources + (token to name)))) return token
+        }
+    }
+
+    fun cancelSaveAs(token: String) = current.update { it.copy(saveSources = it.saveSources - token) }
+
+    fun saveAs(token: String, write: (String) -> Unit): Job {
+        val reserved = reserve(emptyList(), waitForSlot = true)
+        return scope.launch {
+            // Unlike a disabled button, a returned URI may already be a real
+            // document. Wait for the preceding job; never discard or delete it.
+            if (!reserved) {
+                do {
+                    current.first { !it.storageBusy }
+                } while (!reserve(emptyList(), waitForSlot = true))
+            }
+            var saved = false
+            var failure: String? = null
+            try {
+                mutex.withLock {
+                    val name = current.value.saveSources[token] ?: return@launch
+                    write(name)
+                }
+                saved = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = if (e.outOfSpace()) "保存位置空间不足。" else "另存为失败。"
+                failure = "${reason}目标文件可能不完整，请检查后重试。"
+            } finally {
+                // The success notice must never be visible before the next
+                // export is allowed to reserve the slot.
+                current.update { state ->
+                    val name = state.saveSources[token]
+                    val released = state.copy(storageBusy = false, saveSources = state.saveSources - token)
+                    when {
+                        name == null -> released.copy(message = "无法确认原文件，目标文件可能不完整。请检查保存位置后重新选择。")
+                        saved -> released.copy(message = "已导出 $name。", pendingExports = state.pendingExports - name,
+                            uncertainExports = state.uncertainExports - name)
+                        else -> released.copy(message = failure ?: state.message)
+                    }
+                }
+            }
+        }
+    }
+}
+
 class Desk(private val app: Application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val operations = Mutex()
     private val client: Client by lazy { Mobile.open(app.filesDir.canonicalPath) }
     private val storage by lazy { PrivateFiles(app, File(app.filesDir.canonicalFile, "transit")) }
     private val folders by lazy { DocumentFolders(app) }
-    private val folderOperations = Mutex()
     @Volatile private var selection: FolderSelection? = null
     private val network by lazy { app.getSharedPreferences("network", Context.MODE_PRIVATE) }
     private val current = MutableStateFlow(DeskState())
+    private val storageWork = StorageWork(scope, current)
     val state = current.asStateFlow()
 
     fun message(text: String?) = current.update { it.copy(message = text) }
@@ -250,7 +380,7 @@ class Desk(private val app: Application) {
         }
         val incoming = scanInbox { storage.listInbox() }
         current.update {
-            it.copy(
+            it.withInbox(incoming).copy(
                 ready = true, running = running, draining = stopping, active = root.optInt("active"),
                 starting = it.starting && !running && !stopping,
                 message = if (issue != null) "正在停止共享。$issue" else it.message,
@@ -266,7 +396,7 @@ class Desk(private val app: Application) {
                 messages = if (generation != null && generation == it.messageGeneration) it.messages else emptyList(),
                 uploadMaxMB = settings.getInt("uploadMaxMB"), uploadMaxFileMB = settings.getInt("uploadMaxFileMB"),
                 interfaces = available, addresses = if (running) root.optJSONArray("addresses").strings() else emptyList(),
-                incoming = incoming ?: it.incoming, files = files,
+                files = files,
                 sessions = sessions, events = events,
                 activityError = root.optString("activityError").takeIf { text -> running && text.isNotBlank() },
                 error = root.optString("error").takeUnless { text -> text.isBlank() || text == "null" }
@@ -299,7 +429,7 @@ class Desk(private val app: Application) {
 
     fun refresh() {
         scope.launch { poll() }
-        scope.launch { folderOperations.withLock { refreshFolder() } }
+        scope.launch { storageWork.mutex.withLock { refreshFolder() } }
     }
 
     private fun refreshFolder() {
@@ -309,31 +439,8 @@ class Desk(private val app: Application) {
 
     // A document provider can be remote or temporarily unavailable. Never
     // hold the host operations mutex while calling it, including at startup.
-    private fun folderWork(action: () -> Unit) {
-        while (true) {
-            val state = current.value
-            if (state.storageBusy) return
-            if (current.compareAndSet(state, state.copy(storageBusy = true))) break
-        }
-        scope.launch {
-            try {
-                folderOperations.withLock {
-                    try {
-                        action()
-                    } finally {
-                        refreshFolder()
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: StorageIssue) {
-                message(e.message)
-            } catch (_: Exception) {
-                message("文件夹操作失败，请重试。")
-            } finally {
-                current.update { it.copy(storageBusy = false) }
-            }
-        }
+    private fun folderWork(exports: List<String> = emptyList(), action: () -> Unit) {
+        storageWork.folder(exports, ::refreshFolder, action)
     }
 
     fun rememberFolder(uri: Uri, flags: Int) = folderWork {
@@ -347,12 +454,19 @@ class Desk(private val app: Application) {
     }
 
     fun exportToFolder(names: List<String>) {
-        val requested = names.distinct()
-        if (requested.size !in 1..100 || !current.value.incoming.containsAll(requested)) {
-            message("请从收件箱选择 1 至 100 个文件。")
+        if (names.size !in 1..EXPORT_LIMIT) {
+            message("请从收件箱选择 1 至 $EXPORT_LIMIT 个文件。")
             return
         }
-        folderWork { message(folders.export(requested, storage)) }
+        val requested = names.distinct()
+        folderWork(requested) {
+            val result = folders.export(requested, storage) { it in current.value.exporting }
+            current.update { it.finishExports(result) }
+        }
+    }
+
+    fun dismissPendingExports() {
+        current.update { it.clearExports() }
     }
 
     fun selectFolder(uri: Uri, flags: Int) = folderWork {
@@ -378,7 +492,7 @@ class Desk(private val app: Application) {
         // re-list, so the selection cannot be applied to a replacement service.
         val started = importFiles {
             try {
-                folderOperations.withLock { folders.selected(pending, requested) }
+                storageWork.mutex.withLock { folders.selected(pending, requested) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: StorageIssue) {
@@ -580,15 +694,12 @@ class Desk(private val app: Application) {
         message("已更新上传限制。")
     }
 
-    fun export(name: String, uri: Uri) {
-        // A slow or remote document provider must not block Stop or status updates.
-        scope.launch {
-            try {
-                storage.export(name, uri)
-                message("已导出 $name。")
-            } catch (e: Exception) {
-                message(if (e.outOfSpace()) "导出位置空间不足，请选择其他位置。" else "导出失败，请检查文件和保存位置后重试。")
-            }
+    fun selectSaveAs(name: String) = storageWork.selectSaveAs(name)
+    fun cancelSaveAs(token: String) = storageWork.cancelSaveAs(token)
+
+    fun export(token: String, uri: Uri) {
+        storageWork.saveAs(token) { name ->
+            storage.export(name, uri) { current.value.saveSources[token] == name }
         }
     }
 

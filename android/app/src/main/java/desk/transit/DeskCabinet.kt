@@ -59,7 +59,8 @@ internal data class FileSelection(val name: String, val sharedId: String? = null
 @Composable
 internal fun Cabinet(
     state: DeskState, actions: DeskActions, tab: Folder, selectTab: (Folder) -> Unit,
-    selectFile: (FileSelection) -> Unit, add: () -> Unit, export: () -> Unit, cancel: (String) -> Unit, stacked: Boolean,
+    selectFile: (FileSelection) -> Unit, add: () -> Unit, export: () -> Unit, reviewExports: () -> Unit,
+    cancel: (String) -> Unit, stacked: Boolean,
     introduction: @Composable () -> Unit,
 ) {
     val field = LocalField.current
@@ -102,6 +103,24 @@ internal fun Cabinet(
                             color = field.colors.primary, style = MaterialTheme.typography.labelMedium)
                         if (field.motion) LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
+                }
+            }
+        }
+        if (tab == Folder.Inbox && state.pendingExports.isNotEmpty()) {
+            item("pending-exports") {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 17.dp, vertical = 6.dp)
+                    .testTag("pending-exports").clip(FieldShape).background(field.tinted)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+                    .clickable(role = Role.Button, onClickLabel = "查看未导出的文件") {
+                        focus.clearFocus()
+                        reviewExports()
+                    }.heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Glyph(Symbol.Download, field.colors.primary, 19.dp)
+                    Text("${state.pendingExports.size} 个文件未导出", Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelLarge)
+                    Text("查看", color = field.colors.primary, style = MaterialTheme.typography.labelMedium)
+                    Glyph(Symbol.Next, field.colors.primary, 16.dp)
                 }
             }
         }
@@ -319,7 +338,9 @@ private fun FileRow(
                 }
             }
             if (inbox) {
-                Tool("导出：$name", Symbol.Download, state.ready && !state.busy, colors.primary) { actions.export(name) }
+                Tool("导出：$name", Symbol.Download, state.ready && !state.busy && !state.storageBusy, colors.primary) {
+                    actions.export(name)
+                }
             } else {
                 DeskSwitch("共享：$name", checked = !item.disabled, enabled = state.canEdit) { enabled ->
                     if (!enabled && state.running) details(true) else actions.toggle(item.id, enabled)
