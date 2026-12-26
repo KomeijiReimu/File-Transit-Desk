@@ -106,15 +106,17 @@ jobs:
       - name: Build native desktop with embedded Web
         id: desktop_build
         run: |
-          # Keep the newer Apple Silicon SDK from choosing the runner OS as
-          # the deployment target. Go 1.26 supports macOS 12 and later.
-          if [[ "$SYSTEM/$ARCH" == darwin/arm64 ]]; then
+          # Neither Mac architecture should inherit the runner's OS version.
+          if [[ "$SYSTEM" == darwin ]]; then
             export MACOSX_DEPLOYMENT_TARGET=12.0
           fi
           "$PY" packaging/desktop.py build
-      - name: Record the deployment target and SDK of the linked app
+      - name: Verify the linked Mac deployment target and record the SDK
         if: matrix.system == 'darwin'
-        run: xcrun vtool -show-build "$EXE"
+        run: |
+          linked=$(xcrun vtool -show-build "$EXE")
+          printf '%s\n' "$linked"
+          [[ $(awk '$1 == "minos" {print $2}' <<< "$linked") == 12.0 ]]
       - name: Check native staging, no-replace publication and host recovery
         working-directory: backend
         run: |
