@@ -179,8 +179,13 @@ async function desk(page) {
     assert(saved.managementId === live.managementId && saved.settings.access === 'open')
     assert.deepEqual(advertised(saved), [address])
     await resource(page, outgoing.name).waitFor()
-    await page.getByText('已添加 1 个文件副本。在手机的共享首页点文件旁的「下载」。', { exact: true }).waitFor()
+    const hint = page.getByText('已添加 1 个文件副本。在手机的共享首页点文件旁的「下载」。', { exact: true })
+    await hint.waitFor()
     await publish('imported')
+    // Do not delay the peer's discovery clock or capture the private control
+    // address, QR code or local paths. Only the confirmed notice is in scope.
+    await mkdir('artifacts', { recursive: true })
+    await hint.screenshot({ path: 'artifacts/lan-desktop-download-hint.png', animations: 'disabled' })
 
     stage = 'enable-chat'
     assert(await receive('downloaded') === 'ok')

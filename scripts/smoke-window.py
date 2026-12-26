@@ -567,6 +567,32 @@ def check_no_auth_setup(page):
             'Unexpected account or password setup.')
 
 
+def capture_first_location(page, origin, dialog, output, evidence):
+    # Only this fresh, isolated setup dialog. Never export storage paths or a
+    # surrounding desktop; first-run.png separately records the resulting home.
+    paths = dialog.locator('.hd-choice span > small')
+    require(page.url == origin + '/control' and paths.count() == 2
+            and not dialog.locator('textarea, [role=alert], input:not([type=radio])').count(),
+            'Unexpected content on first storage selection.')
+    page.wait_for_function('''() => document.fonts.status === 'loaded' &&
+        document.querySelector('dialog[open]')?.getAnimations().every(a => a.playState !== 'running')''',
+                           timeout=5000)
+    proceed = dialog.get_by_role('button', name='继续', exact=True)
+    require(proceed.evaluate(r'''button => {
+        const panel = button.closest('dialog');
+        const copy = panel.cloneNode(true);
+        copy.querySelectorAll('.hd-choice span > small').forEach(node => node.remove());
+        if (/[\\/]|key=|bearer /i.test(copy.textContent)) return false;
+        const r = button.getBoundingClientRect();
+        return panel.scrollTop === 0 && panel.scrollWidth <= panel.clientWidth + 1 &&
+            r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight && !button.disabled &&
+            button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }'''), 'Unexpected first-screen text or layout on storage selection.')
+    dialog.screenshot(path=output / 'first-location.png', animations='disabled', timeout=5000,
+                      mask=[paths], mask_color='#737373')
+    evidence['firstLocation'] = {'portableSelected': True, 'pathsMasked': 2, 'continueHit': True}
+
+
 def check_storage_move(page, origin, source, destination, marker, evidence):
     # Drive the normal settings dialog, not the headless upgrade API. No shared listener.
     result = evidence['storageMove'] = {}
@@ -691,6 +717,7 @@ def exercise_first_run(exe, root, output, playwright, evidence):
                 require(Path(portable.locator('..').locator('small').inner_text()) == data,
                         'Portable destination is not next to the isolated executable.')
                 check_no_auth_setup(page)
+                capture_first_location(page, origin, dialog, output, evidence)
                 dialog.get_by_role('button', name='继续', exact=True).click(timeout=5000)
                 dialog.wait_for(state='hidden', timeout=15000)
             # On cold restart do not dismiss anything. The saved location must open directly.
