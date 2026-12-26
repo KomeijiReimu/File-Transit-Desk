@@ -65,7 +65,7 @@ onBeforeUnmount(() => {
   <HostDialog title="传输" :pending="!!cancelling && !waitingForExit" @close="emit('close')">
     <div v-if="waitingForExit || stopping" class="hd-row hd-draining">
       <span data-testid="host-draining" role="status">{{ stopStatus }}</span>
-      <button type="button" class="hd-inline hd-cancel" :disabled="pending" @click="emit('interrupt')">立即停止</button>
+      <button type="button" class="hd-inline hd-cancel" :disabled="pending" @click="emit('interrupt')">{{ waitingForExit ? '立即停止并退出' : '立即停止共享' }}</button>
     </div>
     <p v-if="loadError || cancelError || error" class="hd-error" role="alert">{{ loadError || cancelError || error }}</p>
     <p v-else-if="!items" class="hd-tip" role="status">正在读取传输列表…</p>
@@ -79,14 +79,12 @@ onBeforeUnmount(() => {
           <span v-if="transfer.total > 0 && !transfer.bestEffort" aria-hidden="true">{{ Math.min(100, Math.floor(100 * transfer.bytes / transfer.total)) }}%</span>
         </div>
         <progress :value="transfer.total > 0 && !transfer.bestEffort ? transfer.bytes : undefined" :max="transfer.total > 0 ? transfer.total : undefined" aria-label="传输进度" :aria-describedby="`hd-task-${index}`" />
-        <div class="hd-row">
+        <div class="hd-row hd-transfer-meta">
           <small v-if="transfer.bestEffort">正在发送<template v-if="transfer.total > 0"> · 本次传输 {{ formatBytes(transfer.total) }}</template></small>
           <small v-else>{{ transfer.direction === 'upload' ? '接收' : '发送' }} · {{ formatBytes(transfer.bytes) }}<template v-if="transfer.total > 0"> / {{ formatBytes(transfer.total) }}</template>
             <template v-if="transfer.averageBps && transfer.averageBps > 0"><br />平均 {{ formatSpeed(transfer.averageBps) }}<template v-if="transfer.total > transfer.bytes"> · 预计还需 {{ formatDuration((transfer.total - transfer.bytes) / transfer.averageBps) }}</template></template>
           </small>
-          <div v-if="transfer.cancellable" class="hd-row">
-            <button type="button" class="hd-inline hd-cancel" :aria-describedby="`hd-task-${index}`" :disabled="!!cancelling || !!loadError" @click="cancel(transfer.id)">取消传输</button>
-          </div>
+          <button v-if="transfer.cancellable" type="button" class="hd-inline hd-cancel" :aria-describedby="`hd-task-${index}`" :disabled="!!cancelling || !!loadError" @click="cancel(transfer.id)">取消此项传输</button>
         </div>
       </li>
     </ul>

@@ -227,7 +227,7 @@ async function closeTransfers() {
             </div>
             <div v-if="(waitingForExit || locked) && panel !== 'transfers'" class="hd-row hd-draining">
               <span data-testid="host-draining" role="status">{{ stopStatus }}</span>
-              <button class="hd-inline hd-cancel" type="button" :disabled="interruptDisabled" @click="stop(true)">立即停止</button>
+              <button class="hd-inline hd-cancel" type="button" :disabled="interruptDisabled" @click="stop(true)">{{ waitingForExit ? '立即停止并退出' : '立即停止共享' }}</button>
             </div>
             <div class="hd-toolbar">
               <label class="hd-search"><HostIcon name="search" :size="17" /><input v-model="query" type="search" placeholder="名称或路径" aria-label="搜索名称或路径" /></label>

@@ -370,6 +370,32 @@ async function loseStopReply(page, result) {
   }
 }
 
+// A global stop and a single-file cancellation share this dialog. Check the
+// actual targets at the small width too, not just the names in the wide shot.
+async function narrowTransferActions(page, panel, globalAction, name) {
+  const previous = page.viewportSize()
+  try {
+    await page.setViewportSize({ width: 320, height: 568 })
+    await shot(page, name, { fullPage: false })
+    assert(await panel.evaluate(el => el.scrollTop === 0 && el.scrollWidth <= el.clientWidth + 1))
+    const targets = []
+    for (const action of [button(panel, globalAction), button(panel.getByTestId('host-transfer'), '取消此项传输')]) {
+      const target = await action.evaluate(el => {
+        const rect = el.getBoundingClientRect()
+        const visible = !el.disabled && el.scrollWidth <= el.clientWidth + 1
+          && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight
+          && el.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))
+        return { label: el.textContent, width: rect.width, height: rect.height, visible }
+      })
+      assert(target.visible && target.width >= 44 && target.height >= 44)
+      targets.push(target)
+    }
+    report.at(-1).narrowTransferActions = { ...page.viewportSize(), targets }
+  } finally {
+    await page.setViewportSize(previous)
+  }
+}
+
 async function escalateStop(page, panel, progress, upload, inbox, fileSize, before, loseReply) {
   const api = new URL('/control/api/', page.url()).href
   const result = report.at(-1).stopEscalation = {}
@@ -412,7 +438,7 @@ async function escalateStop(page, panel, progress, upload, inbox, fileSize, befo
   }, { times: 1 })
   const [recheck] = await Promise.all([
     page.waitForRequest(req => dropped && req.url() === api + 'state'),
-    button(panel, '立即停止').click(),
+    button(panel, '立即停止共享').click(),
   ])
   const fresh = await recheck.response()
   assert(fresh?.ok())
@@ -421,9 +447,10 @@ async function escalateStop(page, panel, progress, upload, inbox, fileSize, befo
   await panel.getByRole('alert').filter({ hasText: /^未能确认立即停止。请重试。$/ }).waitFor()
   await panel.getByTestId('host-draining').filter({ hasText: /^正在等待传输完成$/ }).waitFor()
   await progress.waitFor()
-  assert(await button(panel, '立即停止').isEnabled())
+  assert(await button(panel, '立即停止共享').isEnabled())
   assert(!upload.destroyed)
   await shot(page, 'control-stop-retry')
+  await narrowTransferActions(page, panel, '立即停止共享', 'control-stop-retry')
   result.waitingAfterLostCommand = true
   result.retryAfterReadback = true
 
@@ -433,10 +460,10 @@ async function escalateStop(page, panel, progress, upload, inbox, fileSize, befo
   const hold = async route => { await gate.promise; await route.continue() }
   await page.route(force, hold)
   try {
-    const [request] = await Promise.all([page.waitForRequest(force), button(panel, '立即停止').click()])
+    const [request] = await Promise.all([page.waitForRequest(force), button(panel, '立即停止共享').click()])
     assert.equal(request.method(), 'POST')
     await panel.getByTestId('host-draining').filter({ hasText: /^正在停止共享$/ }).waitFor()
-    assert(await button(panel, '立即停止').isDisabled())
+    assert(await button(panel, '立即停止共享').isDisabled())
     assert.equal(await text(page, '正在等待传输完成').count(), 0)
     await shot(page, 'control-interrupting')
     assert(!upload.destroyed)
@@ -485,6 +512,8 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
     const transfer = panel.getByTestId('host-transfer').filter({ hasText: fileName })
     const progress = transfer.locator('progress[value]:not([value="0"])')
     await progress.waitFor()
+    const cancelFile = button(transfer, '取消此项传输')
+    assert.equal(await cancelFile.evaluate(el => document.getElementById(el.getAttribute('aria-describedby'))?.textContent), fileName)
     if (stopFault) {
       await escalateStop(page, panel, progress, upload, inbox, fileSize, before, stopFault === 'reply')
       await closed
@@ -516,7 +545,7 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
       await page.route(force, route => route.abort('connectionfailed'), { times: 1 })
       const [lost] = await Promise.all([
         page.waitForEvent('requestfailed', request => request.url() === force && request.method() === 'POST'),
-        button(panel, '立即停止').click(),
+        button(panel, '立即停止并退出').click(),
       ])
       assert(lost.failure())
       const unknown = page.getByTestId('host-draining').filter({ hasText: /^暂时无法确认停止进度$/ })
@@ -524,20 +553,22 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
       const retry = panel.getByRole('alert').filter({ hasText: /^未能确认立即停止。请重试。$/ })
       await retry.waitFor()
       assert.equal(await page.getByText(/无法连接本机程序/).count(), 0)
-      assert(!quitSettled && !upload.destroyed && await button(panel, '立即停止').isEnabled())
+      assert(!quitSettled && !upload.destroyed && await button(panel, '立即停止并退出').isEnabled())
       await shot(page, 'control-quit-uncertain')
+      await narrowTransferActions(page, panel, '立即停止并退出', 'control-quit-uncertain')
       await button(panel, '关闭').click()
       await unknown.waitFor()
+      await button(page, '立即停止并退出').waitFor()
       await button(page, '传输').click()
       await panel.getByTestId('host-draining').filter({ hasText: /^暂时无法确认停止进度$/ }).waitFor()
       await retry.waitFor()
-      assert(await button(panel, '立即停止').isEnabled())
+      assert(await button(panel, '立即停止并退出').isEnabled())
       await progress.waitFor()
       report.at(-1).quitInterrupt = { requestDropped: true, unknownAfterReopen: true, retryEnabled: true, retryNotice: true }
     } else {
       await shot(page, 'control-transfer-active')
     }
-    await button(transfer, '取消传输').click()
+    await cancelFile.click()
     const cancelUrl = new URL('/control/api/cancel', page.url()).href
     assert(!upload.destroyed && !quitSettled)
     const [pendingAtCancel, response] = await Promise.all([
