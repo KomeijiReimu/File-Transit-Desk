@@ -160,23 +160,34 @@ async function capturePaths(page, name, options, underPicker = false) {
       })
     }, { raw: raw.toString('base64'), regions })
     // Decode exactly the bytes destined for disk, including all boundary pixels.
-    const counts = await page.evaluate(async ({ encoded, regions }) => {
+    const { counts, digests } = await page.evaluate(async ({ encoded, regions, underPicker }) => {
       const image = await createImageBitmap(new Blob([Uint8Array.from(atob(encoded), c => c.charCodeAt(0))], { type: 'image/png' }))
       const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d', { willReadFrequently: true })
       ctx.drawImage(image, 0, 0)
       image.close()
-      return regions.map(group => {
+      const hashes = []
+      const counts = regions.map(group => {
         const visible = group.filter(Boolean)
         for (const [x, y, right, bottom] of visible) {
           const pixels = ctx.getImageData(x, y, right - x, bottom - y).data
           if (pixels.some((v, i) => v !== (i % 4 === 3 ? 255 : 115))) return 0
+          // Pin each already-verified RGBA rectangle in pathRegions order so
+          // an independent reviewer can compare it without the full raw PNG.
+          if (underPicker) hashes.push(crypto.subtle.digest('SHA-256', pixels))
         }
         return visible.length || 'behind-scrim'
       })
-    }, { encoded, regions })
+      const digests = (await Promise.all(hashes)).map(buffer =>
+        Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, '0')).join(''))
+      return { counts, digests }
+    }, { encoded, regions, underPicker })
     record.pathMasks = { ...record.pathMasks, [key]: counts }
     assert(counts.every((count, i) => count > 0 ||
       (!underPicker && name === 'picker-empty' && pathChecks[name][i] === cardPath && count === 'behind-scrim')))
+    if (underPicker) {
+      assert.equal(digests.length, regions.flat().length)
+      record.pickerBackgroundRgbaSha256 = digests
+    }
     return Buffer.from(encoded, 'base64')
   } finally {
     await sheet.evaluate(el => el.remove())
