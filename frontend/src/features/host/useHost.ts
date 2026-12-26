@@ -19,8 +19,8 @@ type Saved = { state: HostState; added: SaveResult['added'] }
 const drainDelays = [60, 120, 250, 500]
 const staleForm = '设置已更改，请关闭后重新打开再保存。'
 const unconfirmedLink = '未能确认临时链接是否已创建。请先到主界面底部的「链接」中查看，以免重复创建。'
-const retryStop = '未能确认立即停止。请重试。'
-const retryQuit = '未能确认退出。请重试。'
+const retryStop = '无法确认停止请求是否生效，请重试。'
+const retryQuit = '无法确认退出请求是否生效，请重试。'
 
 function isWaiting(current?: HostState) {
   return current?.stopping && current.active > 0 && current.waitingForTransfers === true
