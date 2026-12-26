@@ -229,6 +229,11 @@ export interface FileEntry {
   selectable?: boolean
 }
 
+export interface OfficePreview {
+  pages: { title: string; text?: string; rows?: string[][] }[]
+  truncated: boolean
+}
+
 export interface ListFilesResponse {
   dir?: DirectoryInfo | string
   path?: string

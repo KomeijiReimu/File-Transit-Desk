@@ -11,6 +11,8 @@ const viewMocks = vi.hoisted(() => ({
   dirs: vi.fn(),
   watchDirs: vi.fn(),
   listFiles: vi.fn(),
+  thumbnail: vi.fn(),
+  previewDocument: vi.fn(),
   createDownloadLease: vi.fn(),
   createToken: vi.fn(),
   shareOrigins: vi.fn(),
@@ -38,6 +40,8 @@ vi.mock('@/api', () => {
       dirs: viewMocks.dirs,
       watchDirs: viewMocks.watchDirs,
       listFiles: viewMocks.listFiles,
+      thumbnail: viewMocks.thumbnail,
+      previewDocument: viewMocks.previewDocument,
       createDownloadLease: viewMocks.createDownloadLease,
       createToken: viewMocks.createToken,
       shareOrigins: viewMocks.shareOrigins,
@@ -100,6 +104,8 @@ describe('FilesView file actions', () => {
     viewMocks.shareOrigins.mockReset().mockResolvedValue([{ origin: 'https://desk.test', label: '测试地址' }])
     viewMocks.createToken.mockReset().mockResolvedValue({ token: 'token-one' })
     viewMocks.watchDirs.mockReset().mockResolvedValue({ revision: 'unchanged' })
+    viewMocks.thumbnail.mockReset()
+    viewMocks.previewDocument.mockReset()
     viewMocks.dirs.mockReset().mockResolvedValue([{
       id: 'shared',
       name: 'Shared',
@@ -162,10 +168,183 @@ describe('FilesView file actions', () => {
     const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
     await download.trigger('click')
     await flushPromises()
-    expect(viewMocks.createDownloadLease).toHaveBeenCalledWith('shared', longName)
+    expect(viewMocks.createDownloadLease).toHaveBeenCalledWith('shared', longName, undefined)
     expect(assign).toHaveBeenCalledWith(expect.stringContaining('/t/download'))
     assign.mockRestore()
     wrapper.unmount()
+  })
+
+  describe('direct single-file downloads on the locations page', () => {
+    const inbox = { id: 'inbox', name: '收件箱', canUpload: true, canDownload: false }
+    const file = { id: 'photo', type: 'file', name: 'original.jpg', label: '合影.jpg', resourceVersion: 'v1', canDownload: true }
+    const action = '[aria-label="下载 合影.jpg"]'
+    const other = { ...file, id: 'second', name: 'other.jpg', label: '风景.jpg' }
+    const secondAction = '[aria-label="下载 风景.jpg"]'
+
+    beforeEach(() => {
+      viewMocks.authState!.user.authMethod = 'visitor'
+      viewMocks.dirs.mockResolvedValue([inbox, file])
+    })
+
+    it('downloads the versioned file in place, keeping the receiver and the original open action', async () => {
+      const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+      viewMocks.dirs.mockResolvedValue([inbox, file,
+        { ...file, id: 'unversioned', label: '旧文件', resourceVersion: undefined },
+        { ...file, id: 'folder', label: '相册', type: 'directory' },
+        { ...file, id: 'denied', label: '私密', allowDownload: false },
+      ])
+      const wrapper = await mountView()
+      expect(wrapper.findAll('.file-download')).toHaveLength(1)
+      expect(wrapper.get('.file-location-heading').text()).toBe('共享内容')
+      expect(wrapper.get(action).classes()).toContain('file-download')
+      await wrapper.get(action).trigger('click')
+      await flushPromises()
+      expect(viewMocks.createDownloadLease).toHaveBeenCalledWith('photo', '', 'v1')
+      expect(assign).toHaveBeenCalledWith(expect.stringContaining('/t/download'))
+      expect(viewMocks.push).not.toHaveBeenCalled()
+      expect(viewMocks.listFiles).not.toHaveBeenCalled()
+      expect(wrapper.get('.file-destination h2').text()).toBe(inbox.name)
+      expect(wrapper.find('.file-send').exists()).toBe(true)
+      await wrapper.get('[aria-label="打开 合影.jpg"]').trigger('click')
+      await flushPromises()
+      expect(viewMocks.listFiles).toHaveBeenCalledWith('photo', '', 1, 100)
+      expect(wrapper.find('.file-send').exists()).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('keeps the last file downloadable on the home page after the inbox is removed', async () => {
+      const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+      viewMocks.watchDirs.mockResolvedValueOnce({ revision: 'only-photo', dirs: [file] })
+      const wrapper = await mountView()
+      try {
+        await wrapper.get('[aria-label="刷新共享位置"]').trigger('click')
+        await flushPromises()
+        expect(wrapper.find('.file-send').exists()).toBe(false)
+        await wrapper.get(action).trigger('click')
+        await flushPromises()
+        expect(viewMocks.createDownloadLease.mock.calls).toEqual([['photo', '', 'v1']])
+        expect(assign).toHaveBeenCalledOnce()
+        expect(viewMocks.listFiles).not.toHaveBeenCalled()
+        expect(viewMocks.push).not.toHaveBeenCalled()
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it('locks all direct buttons synchronously and keeps the pending target through an unrelated poll', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+      const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+      let finish!: (response: unknown) => void
+      viewMocks.dirs.mockResolvedValue([inbox, file, other])
+      viewMocks.createDownloadLease.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      viewMocks.watchDirs.mockResolvedValueOnce({ revision: 'new', dirs: [other, { ...file, description: '更新说明' }, { ...inbox, name: '新收件箱' }] })
+      const wrapper = await mountView()
+      try {
+        // 两次点击都发生在 Vue 更新 disabled 之前，第二次必须在函数入口被拒绝。
+        wrapper.get<HTMLButtonElement>(action).element.click()
+        wrapper.get<HTMLButtonElement>(secondAction).element.click()
+        await flushPromises()
+        expect(viewMocks.createDownloadLease.mock.calls).toEqual([['photo', '', 'v1']])
+        const checkPending = () => {
+          expect(wrapper.get(action).attributes('disabled')).toBeDefined()
+          expect(wrapper.get(secondAction).attributes('disabled')).toBeDefined()
+          expect(wrapper.get(action).find('.loader').exists()).toBe(true)
+          expect(wrapper.get(secondAction).find('.loader').exists()).toBe(false)
+          expect(wrapper.get('[aria-label="打开 风景.jpg"]').attributes('disabled')).toBeUndefined()
+        }
+        checkPending()
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(viewMocks.watchDirs).toHaveBeenCalledOnce()
+        expect(wrapper.get('.file-destination h2').text()).toBe('新收件箱')
+        checkPending()
+        finish({ url: '/first' })
+        await flushPromises()
+        expect(assign).toHaveBeenCalledWith(expect.stringContaining('/first'))
+        expect(wrapper.find('.file-location-download:disabled, .file-location-download .loader').exists()).toBe(false)
+        await wrapper.get(secondAction).trigger('click')
+        await flushPromises()
+        expect(viewMocks.createDownloadLease).toHaveBeenLastCalledWith('second', '', 'v1')
+        expect(assign).toHaveBeenCalledTimes(2)
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it.each(['replaced', 'denied', 'removed'])('unlocks immediately when a refresh finds the pending file %s and isolates its late reply', async reason => {
+      const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+      let stale!: (response: unknown) => void
+      let current!: (response: unknown) => void
+      viewMocks.dirs.mockResolvedValue([inbox, file, other])
+      viewMocks.createDownloadLease.mockReturnValueOnce(new Promise(resolve => { stale = resolve }))
+        .mockReturnValueOnce(new Promise(resolve => { current = resolve }))
+      const replacement = reason === 'replaced' ? { ...file, resourceVersion: 'v2' } : { ...file, canDownload: false }
+      viewMocks.watchDirs.mockResolvedValueOnce({ revision: 'new', dirs: reason === 'removed' ? [inbox, other] : [inbox, other, replacement] })
+      const wrapper = await mountView()
+      await wrapper.get(action).trigger('click')
+      expect(wrapper.get(secondAction).attributes('disabled')).toBeDefined()
+      await wrapper.get('[aria-label="刷新共享位置"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get(secondAction).attributes('disabled')).toBeUndefined()
+      await wrapper.get(secondAction).trigger('click')
+      stale({ url: '/stale' })
+      await flushPromises()
+      expect(assign).not.toHaveBeenCalled()
+      expect(wrapper.get(secondAction).find('.loader').exists()).toBe(true)
+      expect(wrapper.get(secondAction).attributes('disabled')).toBeDefined()
+      current({ url: '/second' })
+      await flushPromises()
+      expect(assign).toHaveBeenCalledOnce()
+      expect(assign).toHaveBeenCalledWith(expect.stringContaining('/second'))
+      expect(wrapper.get(secondAction).attributes('disabled')).toBeUndefined()
+      wrapper.unmount()
+    })
+
+    it('shows an error and allows retry without opening a directory', async () => {
+      const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+      viewMocks.createDownloadLease.mockRejectedValueOnce(new Error('offline'))
+      const wrapper = await mountView()
+      await wrapper.get(action).trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[role=alert]').text()).toContain('下载链接创建失败')
+      expect(wrapper.get(action).attributes('disabled')).toBeUndefined()
+      await wrapper.get(action).trigger('click')
+      await flushPromises()
+      expect(assign).toHaveBeenCalledOnce()
+      expect(wrapper.find('[role=alert]').exists()).toBe(false)
+      wrapper.unmount()
+    })
+
+    it.each(['replaced', 'removed', 'permission', 'session', 'directory', 'route', 'unmount'])('ignores a late lease after %s', async reason => {
+      const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+      let finish!: (response: unknown) => void
+      viewMocks.createDownloadLease.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      const wrapper = await mountView()
+      await wrapper.get(action).trigger('click')
+      expect(wrapper.get(action).attributes('disabled')).toBeDefined()
+      if (reason === 'unmount') wrapper.unmount()
+      else if (reason === 'route') viewMocks.route.name = 'upload'
+      else if (reason === 'directory') await wrapper.get('[aria-label="打开 合影.jpg"]').trigger('click')
+      else if (reason === 'session') setCurrentSessionBinding('second')
+      else {
+        const replacement = reason === 'permission' ? { ...file, canDownload: false } : { ...file, resourceVersion: 'v2' }
+        viewMocks.watchDirs.mockResolvedValueOnce({ revision: 'updated', dirs: reason === 'removed' ? [inbox] : [inbox, replacement] })
+        await wrapper.get('[aria-label="刷新共享位置"]').trigger('click')
+        await flushPromises()
+        if (reason === 'replaced') expect(wrapper.get(action).attributes('disabled')).toBeUndefined()
+        else expect(wrapper.find(action).exists()).toBe(false)
+      }
+      finish({ url: '/stale' })
+      await flushPromises()
+      expect(assign).not.toHaveBeenCalled()
+      if (reason === 'replaced') {
+        await wrapper.get(action).trigger('click')
+        await flushPromises()
+        expect(viewMocks.createDownloadLease).toHaveBeenLastCalledWith('photo', '', 'v2')
+        expect(assign).toHaveBeenCalledOnce()
+      }
+      if (reason !== 'unmount') wrapper.unmount()
+    })
   })
 
   it('keeps downloads but hides all anonymous links for an account-restricted location', async () => {
@@ -253,7 +432,7 @@ describe('FilesView file actions', () => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     await wrapper.get('.file-selection button').trigger('click')
     await flushPromises()
-    expect(viewMocks.createDownloadLease.mock.calls).toEqual([['shared', 'a10.txt'], ['shared', 'a2.TXT']])
+    expect(viewMocks.createDownloadLease.mock.calls).toEqual([['shared', 'a10.txt', undefined], ['shared', 'a2.TXT', undefined]])
     expect(click).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
@@ -620,7 +799,8 @@ describe('FilesView file actions', () => {
       await wrapper.get('.file-selection input').setValue(true)
       await vi.advanceTimersByTimeAsync(5000)
       expect(wrapper.text()).not.toContain(outgoing.name)
-      expect(wrapper.find('.file-selection, .file-download').exists()).toBe(false)
+      expect(wrapper.find('.file-selection, [aria-label="下载 行程.txt"]').exists()).toBe(false)
+      expect(wrapper.get('.file-location-download').attributes('aria-label')).toBe('下载 新文件.txt')
       expect(viewMocks.push).not.toHaveBeenCalled()
       expect(viewMocks.listFiles).toHaveBeenCalledOnce()
       await wrapper.get('[aria-label="打开 新文件.txt"]').trigger('click')
@@ -697,7 +877,7 @@ describe('FilesView file actions', () => {
     await wrapper.get('input[type=search]').setValue('行程')
     await wrapper.get('[aria-label="预览 行程.txt"]').trigger('click')
     await flushPromises()
-    expect(viewMocks.createDownloadLease).toHaveBeenCalledWith('a', '')
+    expect(viewMocks.createDownloadLease).toHaveBeenCalledWith('a', '', undefined)
     expect(wrapper.get('dialog pre').text()).toBe(text)
     expect(wrapper.find('dialog pre b').exists()).toBe(false)
     await wrapper.get('dialog [aria-label="关闭"]').trigger('click')
@@ -714,6 +894,174 @@ describe('FilesView file actions', () => {
     await input.trigger('change')
     expect(takeStagedFiles('d', '', 'revision')).toEqual(files)
     expect(viewMocks.push).toHaveBeenLastCalledWith({ name: 'upload', query: { dir: 'd', path: '' } })
+    wrapper.unmount()
+  })
+
+  describe('grid thumbnail eligibility', () => {
+    const dir = { id: 'shared', name: '相册', type: 'directory', resourceVersion: 'album-1', canDownload: true }
+    const jpeg = btoa('\xff\xd8\xff\xe0\x01\xff\xd9')
+    const photo = { name: '合影.JPEG', size: 1024, type: 'file' }
+    const observed = new Set<Element>()
+    let intersect: (nodes: Element[], visible: boolean) => void
+    beforeEach(() => {
+      observed.clear()
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+      vi.stubGlobal('IntersectionObserver', class {
+        constructor(callback: (items: Partial<IntersectionObserverEntry>[]) => void) {
+          intersect = (nodes, visible) => callback(nodes.map(target => ({ target, isIntersecting: visible, intersectionRatio: visible ? 1 : 0 })))
+        }
+        observe(el: Element) { observed.add(el) }
+        unobserve(el: Element) { observed.delete(el) }
+        disconnect() { observed.clear() }
+      })
+      viewMocks.dirs.mockResolvedValue([dir])
+      viewMocks.listFiles.mockResolvedValue({ entries: [photo], canDownload: true })
+      viewMocks.thumbnail.mockResolvedValue({ jpeg })
+    })
+
+    it('requests only eligible intersecting grid images, never original downloads or documents', async () => {
+      viewMocks.route.query = { dirId: 'shared', path: '冬季' }
+      viewMocks.listFiles.mockResolvedValue({ entries: [
+        photo, { name: '日落.png', size: 8 * 1024 * 1024 }, { name: '雪.gif', size: 2 },
+        { name: 'unknown.jpg' }, { name: '0.jpg', size: 0 }, { name: 'large.jpg', size: 8 * 1024 * 1024 + 1 },
+        { name: 'web.webp', size: 2 }, { name: 'x.svg', size: 2 }, { name: 'plan.docx', size: 200 },
+        { name: 'folder.jpg', size: 10, isDir: true }, { name: 'link.jpg', size: 2, symlink: true },
+        { name: 'private.png', size: 20, downloadable: false }, { name: 'offline.gif', size: 20, metadataKnown: false },
+      ] })
+      const wrapper = await mountView(document.body)
+      expect(observed.size).toBe(0)
+      await wrapper.get('[aria-label="切换到网格视图"]').trigger('click')
+      expect(observed.size).toBe(3)
+      expect(viewMocks.thumbnail).not.toHaveBeenCalled()
+      const first = wrapper.get('.file-thumbnail-box').element
+      intersect([first], true)
+      await flushPromises()
+      expect(viewMocks.thumbnail).toHaveBeenCalledOnce()
+      expect(viewMocks.thumbnail).toHaveBeenCalledWith('shared', '冬季/合影.JPEG', 'album-1', expect.any(AbortSignal))
+      expect(wrapper.get('img.file-thumbnail').attributes('src')).toBe(`data:image/jpeg;base64,${jpeg}`)
+      await wrapper.get('img.file-thumbnail').trigger('error')
+      expect(wrapper.find('img.file-thumbnail').exists()).toBe(false)
+      expect(wrapper.find('.file-thumbnail-box .file-glyph').exists()).toBe(true)
+      intersect([first], false)
+      intersect([first], true)
+      await flushPromises()
+      expect(wrapper.find('img.file-thumbnail').exists()).toBe(true)
+      intersect([first], false)
+      await flushPromises()
+      expect(wrapper.find('img.file-thumbnail').exists()).toBe(false)
+      expect(viewMocks.previewDocument).not.toHaveBeenCalled()
+      expect(viewMocks.createDownloadLease).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('uses the empty path for a single file and never reads the undownloadable or unversioned items', async () => {
+      localStorage.setItem('ft-file-layout', 'grid')
+      viewMocks.dirs.mockResolvedValue([{ ...dir, type: 'file' }])
+      const wrapper = await mountView()
+      intersect([...observed], true)
+      await flushPromises()
+      expect(viewMocks.thumbnail).toHaveBeenCalledWith('shared', '', 'album-1', expect.any(AbortSignal))
+      wrapper.unmount()
+      viewMocks.authState!.admin = true
+      for (const item of [{ ...dir, canDownload: false }, { ...dir, resourceVersion: undefined }]) {
+        viewMocks.dirs.mockResolvedValue([item])
+        const restricted = await mountView()
+        expect(restricted.get('.file-name').text()).toBe(photo.name)
+        expect(observed.size).toBe(0)
+        expect(restricted.find('.file-thumbnail-box').exists()).toBe(false)
+        restricted.unmount()
+      }
+      expect(viewMocks.thumbnail).toHaveBeenCalledOnce()
+    })
+
+    it.each(['list', 'search', 'session', 'permission', 'route', 'version', 'unmount'])('aborts stale thumbnails on %s', async reason => {
+      localStorage.setItem('ft-file-layout', 'grid')
+      viewMocks.authState!.user.authMethod = 'visitor'
+      viewMocks.listFiles.mockResolvedValueOnce({ entries: [photo], hasMore: true, canDownload: true })
+        .mockResolvedValueOnce({ entries: [], canDownload: false })
+      let resolve!: (response: unknown) => void
+      viewMocks.thumbnail.mockReturnValueOnce(new Promise(done => { resolve = done }))
+      const wrapper = await mountView(document.body)
+      intersect([...observed], true)
+      const signal = viewMocks.thumbnail.mock.calls[0][3] as AbortSignal
+      if (reason === 'list') await wrapper.get('[aria-label="切换到列表视图"]').trigger('click')
+      if (reason === 'search') await wrapper.get('input[type=search]').setValue('其他')
+      if (reason === 'session') viewMocks.authState!.user.sessionBinding = 'next'
+      if (reason === 'permission') await wrapper.get('.load-more-actions button').trigger('click')
+      if (reason === 'route') viewMocks.route.name = 'upload'
+      if (reason === 'version') {
+        viewMocks.watchDirs.mockResolvedValueOnce({ revision: 'new', dirs: [{ ...dir, resourceVersion: 'album-2' }] })
+        await wrapper.get('[aria-label="刷新共享位置"]').trigger('click')
+      }
+      if (reason === 'unmount') wrapper.unmount()
+      await flushPromises()
+      expect(signal.aborted).toBe(true)
+      expect(observed.size).toBe(0)
+      resolve({ jpeg })
+      await flushPromises()
+      expect(document.querySelector('img.file-thumbnail')).toBeNull()
+      if (reason !== 'unmount') wrapper.unmount()
+    })
+  })
+
+  it('opens a read-only spreadsheet only on demand and downloads the original with the current version', async () => {
+    viewMocks.dirs.mockResolvedValue([{ id: 'shared', name: '项目', resourceVersion: 'report-1' }])
+    viewMocks.listFiles.mockResolvedValue({ entries: [{ name: '明细.xlsx', size: 1024 }, { name: '其他.pdf', size: 42 }] })
+    viewMocks.previewDocument.mockResolvedValue({ truncated: true, pages: [
+      { title: '采购', rows: [['<a href="/">金额</a>', '2026'], [], ['=1+2']] },
+      { title: '运费', rows: [['地区', '金额'], ['华东', '10.00']] },
+    ] })
+    const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+    const wrapper = await mountView()
+    await wrapper.get('[aria-label="切换到网格视图"]').trigger('click')
+    expect(wrapper.find('[aria-label="预览 其他.pdf"]').exists()).toBe(false)
+    expect(viewMocks.previewDocument).not.toHaveBeenCalled()
+    await wrapper.get('[aria-label="预览 明细.xlsx"]').trigger('click')
+    await flushPromises()
+    expect(viewMocks.previewDocument).toHaveBeenCalledWith('shared', '明细.xlsx', 'report-1', expect.any(AbortSignal))
+    expect(viewMocks.createDownloadLease).not.toHaveBeenCalled()
+    expect(wrapper.get('dialog h2').text()).toBe('文件预览')
+    expect(wrapper.get('.document-cut').text()).toContain('部分内容')
+    expect(wrapper.get('dialog table td').text()).toBe('<a href="/">金额</a>')
+    expect(wrapper.get('dialog table').text()).toContain('=1+2')
+    expect(wrapper.find('dialog a, dialog iframe, dialog audio').exists()).toBe(false)
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    expect(wrapper.get('.document-title').text()).toBe('运费')
+    expect(wrapper.get('dialog table').text()).toContain('10.00')
+    expect(wrapper.get('[aria-label="下一页"]').attributes('aria-disabled')).toBe('true')
+    await wrapper.get('[aria-label="上一页"]').trigger('click')
+    expect(wrapper.get('.document-title').text()).toBe('采购')
+    expect(viewMocks.previewDocument).toHaveBeenCalledOnce()
+    const download = wrapper.get('dialog .primary-btn')
+    expect(download.text()).toBe('下载文件')
+    await download.trigger('click')
+    await flushPromises()
+    expect(viewMocks.createDownloadLease).toHaveBeenCalledWith('shared', '明细.xlsx', 'report-1')
+    expect(assign).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('uses extracted text and slide titles and leaves close/download available on error', async () => {
+    viewMocks.dirs.mockResolvedValue([{ id: 'shared', name: '项目', resourceVersion: 'v2' }])
+    viewMocks.listFiles.mockResolvedValue({ entries: [{ name: '简介.pptx', size: 200 }, { name: '计划.docx', size: 14 }] })
+    viewMocks.previewDocument.mockResolvedValueOnce({ truncated: false, pages: [
+      { title: '幻灯片 1', text: '<b>计划</b>\nhttps://example.org' }, { title: '幻灯片 3', text: '结束' },
+    ] }).mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await mountView()
+    await wrapper.get('[aria-label="预览 简介.pptx"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('dialog pre').text()).toContain('<b>计划</b>')
+    expect(wrapper.find('dialog pre b, dialog a, .document-cut').exists()).toBe(false)
+    await wrapper.get('[aria-label="下一页"]').trigger('click')
+    expect(wrapper.get('.document-title').text()).toBe('幻灯片 3')
+    expect(wrapper.get('dialog pre').text()).toBe('结束')
+    await wrapper.get('dialog [aria-label="关闭"]').trigger('click')
+    await wrapper.get('[aria-label="预览 计划.docx"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('dialog [role=alert]').text()).toContain('无法预览')
+    expect(wrapper.get('dialog .primary-btn').text()).toBe('下载文件')
+    await wrapper.get('dialog [aria-label="关闭"]').trigger('click')
+    expect(wrapper.find('dialog').exists()).toBe(false)
     wrapper.unmount()
   })
 

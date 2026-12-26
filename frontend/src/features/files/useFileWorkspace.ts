@@ -2,7 +2,7 @@ import { onScopeDispose, readonly, shallowRef, watch } from 'vue'
 import { api } from '@/api'
 import { authState } from '@/auth'
 import { currentSessionBinding } from '@/authEpoch'
-import type { FileEntry } from '@/types'
+import type { FileEntry, OfficePreview } from '@/types'
 import { joinPath } from '@/utils'
 import { loadPreview, previewKind, type PreviewKind } from './preview'
 import { useWorkspaceListing, type FileWorkspaceOptions } from './workspace'
@@ -13,6 +13,7 @@ export type FilePreview = { name: string } & (
   | { status: 'error'; kind: PreviewKind; message: string }
   | { status: 'ready'; kind: 'text'; text: string }
   | { status: 'ready'; kind: 'image'; src: string }
+  | { status: 'ready'; kind: 'document'; document: OfficePreview }
   | { status: 'ready'; kind: 'audio' | 'video' }
 )
 
@@ -29,9 +30,10 @@ export function useFileWorkspace(options: FileWorkspaceOptions) {
   function canPreview(entry: FileEntry) {
     const dir = options.resource.value
     const binding = authState.user?.sessionBinding
+    const kind = previewKind(entry)
     return !disposed && authState.authenticated && !!binding && binding === currentSessionBinding()
       && !!dir?.id && dir.canDownload !== false && dir.allowDownload !== false
-      && options.canDownload.value === true && previewKind(entry) !== null
+      && options.canDownload.value === true && kind !== null && (kind !== 'document' || !!dir.resourceVersion)
   }
 
   function detach(player: HTMLMediaElement | null) {
@@ -85,7 +87,15 @@ export function useFileWorkspace(options: FileWorkspaceOptions) {
     preview.value = { status: 'loading', name, kind }
     try {
       const path = dir.type === 'file' ? '' : entry.path || joinPath(options.path.value, name)
-      const lease = await api.createDownloadLease(dir.id, path)
+      if (kind === 'document') {
+        if (!dir.resourceVersion) return previewFailed()
+        const document = await api.previewDocument(dir.id, path, dir.resourceVersion, controller.signal)
+        if (!current()) return
+        if (!Array.isArray(document?.pages) || !document.pages.length) return previewFailed()
+        preview.value = { status: 'ready', name, kind, document }
+        return
+      }
+      const lease = await api.createDownloadLease(dir.id, path, dir.resourceVersion)
       if (!current()) return
       const content = await loadPreview(kind, lease.url, controller.signal)
       if (!current()) return

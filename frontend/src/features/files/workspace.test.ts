@@ -3,11 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { authState } from '@/auth'
 import { setCurrentSessionBinding } from '@/authEpoch'
 import type { DirectoryInfo, FileEntry } from '@/types'
-import { IMAGE_LIMIT, TEXT_LIMIT, loadPreview, previewKind } from './preview'
+import { DOCUMENT_LIMIT, IMAGE_LIMIT, TEXT_LIMIT, loadPreview, previewKind } from './preview'
 import { useFileWorkspace } from './useFileWorkspace'
 
 const lease = vi.hoisted(() => vi.fn())
-vi.mock('@/api', () => ({ api: { createDownloadLease: lease } }))
+const previewDocument = vi.hoisted(() => vi.fn())
+vi.mock('@/api', () => ({ api: { createDownloadLease: lease, previewDocument } }))
 vi.mock('@/auth', async () => {
   const { reactive } = await import('vue')
   return { authState: reactive({ authenticated: true, user: null }) }
@@ -33,6 +34,7 @@ beforeEach(() => {
   authState.user = { authenticated: true, sessionBinding: 'first' }
   setCurrentSessionBinding('first')
   lease.mockReset().mockResolvedValue({ url })
+  previewDocument.mockReset()
   fetchPreview.mockReset()
   vi.stubGlobal('fetch', fetchPreview)
   localStorage.clear()
@@ -103,10 +105,46 @@ describe('file workspace listing', () => {
 })
 
 describe('explicit preview', () => {
+  it.each(['docx', 'XLSX', 'pptx'])('requests only derived content for a selected %s document', async ext => {
+    const name = `计划.${ext}`
+    const ws = setup([{ name, size: DOCUMENT_LIMIT }])
+    const doc = { pages: [{ title: '计划', text: '<script>示例</script>' }], truncated: false }
+    previewDocument.mockResolvedValue(doc)
+    expect(previewDocument).not.toHaveBeenCalled()
+    await ws.openPreview(ws.entries.value[0])
+    expect(previewDocument).toHaveBeenCalledWith('shared', `private/folder/${name}`, 'v1', expect.any(AbortSignal))
+    expect(ws.preview.value).toEqual({ name, status: 'ready', kind: 'document', document: doc })
+    expect(lease).not.toHaveBeenCalled()
+    expect(fetchPreview).not.toHaveBeenCalled()
+    ws.resource.value.resourceVersion = 'v2'
+    expect(ws.preview.value).toBeNull()
+  })
+
+  it('cancels document extraction on loss of access and ignores a late response', async () => {
+    const ws = setup([{ name: '明细.xlsx', size: 1024 }])
+    ws.resource.value.type = 'file'
+    let finish!: (value: unknown) => void
+    previewDocument.mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const pending = ws.openPreview(ws.entries.value[0])
+    expect(previewDocument).toHaveBeenCalledWith('shared', '', 'v1', expect.any(AbortSignal))
+    ws.canDownload.value = false
+    expect(previewDocument.mock.calls[0][3].aborted).toBe(true)
+    finish({ pages: [{ title: '价格', rows: [['1']] }], truncated: false })
+    await pending
+    expect(ws.preview.value).toBeNull()
+    await ws.openPreview(ws.entries.value[0])
+    ws.canDownload.value = true
+    delete ws.resource.value.resourceVersion
+    await ws.openPreview(ws.entries.value[0])
+    expect(previewDocument).toHaveBeenCalledTimes(1)
+    expect(lease).not.toHaveBeenCalled()
+  })
+
   it('rejects active formats, unknown metadata and oversized files before requesting a lease', async () => {
     const ws = setup([
       ...['a.svg', 'a.html', 'a.pdf', 'a.xhtml', 'a.m3u8', 'a.js'].map((name) => ({ name, size: 40 })),
       { name: 'a.txt', size: TEXT_LIMIT + 1 }, { name: 'a.jpg', size: IMAGE_LIMIT + 1 },
+      { name: 'a.docx', size: DOCUMENT_LIMIT + 1 }, { name: 'a.xlsm', size: 200 },
       { name: 'a.txt' }, { name: 'a.txt', size: 1, metadataKnown: false },
       { name: 'a.png', size: 1, selectable: false }, { name: 'a.mp4', size: 1, downloadable: false },
       { name: 'a.png', size: 1, symlink: true }, { name: 'a.webm', size: 1, type: 'dir' },
@@ -135,7 +173,7 @@ describe('explicit preview', () => {
     setCurrentSessionBinding('first')
     fetchPreview.mockResolvedValueOnce(new Response('<b>hello</b>'))
     await ws.openPreview(entry)
-    expect(lease).toHaveBeenCalledWith('shared', 'private/folder/notes.txt')
+    expect(lease).toHaveBeenCalledWith('shared', 'private/folder/notes.txt', 'v1')
     expect(fetchPreview).toHaveBeenCalledWith(url, expect.objectContaining({
       credentials: 'omit', redirect: 'error', cache: 'no-store', headers: { Range: `bytes=0-${TEXT_LIMIT}` },
     }))
@@ -171,7 +209,7 @@ describe('explicit preview', () => {
       expect(ws.preview.value).toMatchObject({ status: 'ready', kind: 'image', src: expect.stringMatching(/^blob:/) })
     }
     await show()
-    expect(lease).toHaveBeenCalledWith('shared', '')
+    expect(lease).toHaveBeenCalledWith('shared', '', 'v1')
     ws.resource.value.resourceVersion = 'v2'
     expect(ws.preview.value).toBeNull()
     await show()

@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { useId } from 'vue'
+import { computed, useId } from 'vue'
 import FileGlyph from './FileGlyph.vue'
+import FileThumbnail from './FileThumbnail.vue'
 import FileToolIcon from './FileToolIcon.vue'
+import type { ThumbnailTarget } from './thumbnail'
 
-defineProps<{
+const props = defineProps<{
   name: string
   directory?: boolean
   caption: string
@@ -13,9 +15,11 @@ defineProps<{
   selectable?: boolean
   selecting?: boolean
   checked?: boolean
+  thumbnail?: ThumbnailTarget
 }>()
 defineEmits<{ open: []; press: [event: PointerEvent] }>()
 const captionId = useId()
+const ending = computed(() => props.directory ? '' : props.name.match(/(?:[_-]\d{2,4})?\.[a-z0-9]{1,5}$/i)?.[0] ?? '')
 </script>
 
 <template>
@@ -27,9 +31,13 @@ const captionId = useId()
         :aria-label="selectable && selecting ? name : action" :aria-pressed="selectable && selecting ? checked : undefined"
         :aria-describedby="action ? captionId : undefined" @pointerdown="selectable && $emit('press', $event)"
         @click="action && $emit('open')">
-        <FileGlyph :name="name" :directory="directory" />
+        <span class="file-visual" aria-hidden="true">
+          <FileThumbnail v-if="thumbnail" :key="JSON.stringify([thumbnail.dirId, thumbnail.path, thumbnail.resourceVersion])"
+            :target="thumbnail" :name="name" />
+          <FileGlyph v-else :name="name" :directory="directory" />
+        </span>
         <span class="file-copy">
-          <bdi class="file-name">{{ name }}</bdi>
+          <bdi class="file-name"><span>{{ name.slice(0, name.length - ending.length) }}</span><span v-if="ending">{{ ending }}</span></bdi>
           <small :id="captionId">{{ caption }}<span v-if="modified" class="file-time"> · {{ modified }}</span></small>
         </span>
         <FileToolIcon v-if="forward" class="file-forward" name="chevron" />

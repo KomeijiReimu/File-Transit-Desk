@@ -2,8 +2,9 @@ import type { FileEntry } from '@/types'
 
 export const TEXT_LIMIT = 128 * 1024
 export const IMAGE_LIMIT = 8 * 1024 * 1024
+export const DOCUMENT_LIMIT = 4 * 1024 * 1024
 
-export type PreviewKind = 'text' | 'image' | 'audio' | 'video'
+export type PreviewKind = 'text' | 'image' | 'audio' | 'video' | 'document'
 export type PreviewContent =
   | { kind: 'text'; text: string }
   | { kind: 'image'; blob: Blob }
@@ -17,6 +18,7 @@ export function previewKind(entry: FileEntry): PreviewKind | null {
   if (size == null || !Number.isSafeInteger(size) || size <= 0) return null
   if (/\.(txt|log|md|csv|tsv|json|yaml|yml|ini|toml)$/i.test(entry.name)) return size <= TEXT_LIMIT ? 'text' : null
   if (/\.(png|jpe?g|gif|webp)$/i.test(entry.name)) return size <= IMAGE_LIMIT ? 'image' : null
+  if (/\.(docx|xlsx|pptx)$/i.test(entry.name)) return size <= DOCUMENT_LIMIT ? 'document' : null
   if (/\.(mp3|wav|m4a|ogg|oga|flac|opus)$/i.test(entry.name)) return 'audio'
   if (/\.(mp4|webm|ogv|m4v)$/i.test(entry.name)) return 'video'
   return null
@@ -55,7 +57,7 @@ async function readLimited(response: Response, limit: number, signal: AbortSigna
 }
 
 /** 仅接受登录态接口返回的相对票据路径，使用同源 /api 代理，禁止跳转及携带 Cookie。 */
-export async function loadPreview(kind: PreviewKind, url: string, signal: AbortSignal): Promise<PreviewContent> {
+export async function loadPreview(kind: Exclude<PreviewKind, 'document'>, url: string, signal: AbortSignal): Promise<PreviewContent> {
   if (!/^\/api\/files\/download-by-lease\?lease=[a-zA-Z0-9_%.-]+$/.test(url)) throw new Error('invalid lease')
   const media = kind === 'audio' || kind === 'video'
   const limit = kind === 'text' ? TEXT_LIMIT : IMAGE_LIMIT

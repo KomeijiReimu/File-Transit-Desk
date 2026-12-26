@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, api } from '@/api'
 import { authState, isAdmin } from '@/auth'
@@ -9,11 +9,14 @@ import EmptyState from '@/components/EmptyState.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import WorkspaceTabs from '@/components/WorkspaceTabs.vue'
 import FileGlyph from '@/features/files/FileGlyph.vue'
+import DocumentPreview from '@/features/files/DocumentPreview.vue'
 import FileRow from '@/features/files/FileRow.vue'
 import FileSheet from '@/features/files/FileSheet.vue'
 import FileSharePanel from '@/features/files/FileSharePanel.vue'
 import FileToolIcon from '@/features/files/FileToolIcon.vue'
 import { filterAndSort, sortLabels } from '@/features/files/listing'
+import { previewKind } from '@/features/files/preview'
+import type { ThumbnailTarget } from '@/features/files/thumbnail'
 import { useFileWorkspace } from '@/features/files/useFileWorkspace'
 import '@/features/files/browser.css'
 import { stageFiles } from '@/services/transferIntake'
@@ -32,6 +35,7 @@ const listError = ref('')
 const appendError = ref('')
 const actionError = ref('')
 const downloadingPath = ref('')
+const directDownload = shallowRef<{ id: string; resourceVersion: string }>()
 const responseCanUpload = ref<boolean | null>(null)
 const responseCanDownload = ref<boolean | null>(null)
 const selecting = ref(false)
@@ -335,6 +339,22 @@ function entryCanDownload(entry: FileEntry) {
   return canDownload.value && entryIsKnownFile(entry) && entry.metadataKnown !== false && entry.downloadable !== false && entry.selectable !== false
 }
 
+function thumbnailTarget(entry: FileEntry): ThumbnailTarget | undefined {
+  const dir = selectedDir.value
+  if (!dir?.resourceVersion || !dir.id || layout.value !== 'grid' || route.name !== 'files' || !sameSession()
+    || !entryCanDownload(entry) || previewKind(entry) !== 'image' || !/\.(jpe?g|png|gif)$/i.test(entry.name)) return
+  const { id: dirId, resourceVersion } = dir
+  const path = dir.type === 'file' ? '' : entryPath(entry)
+  const location = locationId
+  return {
+    dirId, resourceVersion, path,
+    current: () => !disposed && location === locationId && route.name === 'files' && layout.value === 'grid' && sameSession()
+      && selectedDir.value?.id === dirId && selectedDir.value.resourceVersion === resourceVersion
+      && path === (selectedDir.value.type === 'file' ? '' : entryPath(entry))
+      && entryCanDownload(entry) && visibleEntries.value.includes(entry),
+  }
+}
+
 function entryAction(entry: FileEntry) {
   if (entryIsSafeDir(entry)) return `打开 ${entry.name}`
   if (entryCanDownload(entry)) return `${canPreview(entry) ? '预览' : '查看详情'} ${displayName(entry)}`
@@ -522,6 +542,7 @@ function changeLocation(dirId: string, path: string) {
   share.value = null
   dragging.value = false
   downloadingPath.value = ''
+  directDownload.value = undefined
   entries.value = []
   liveMessage.value = ''
   listError.value = appendError.value = actionError.value = ''
@@ -691,17 +712,54 @@ function resourcePermissionLabel(dir: DirectoryInfo) {
   return '不可上传或下载'
 }
 
+function canDownloadLocation(dir: DirectoryInfo) {
+  // 访客停留在首页时，其他位置可能被移除，剩下的文件仍然可以直接下载。
+  return dir.type === 'file' && !!dir.id && !!dir.resourceVersion && permitsDownload(dir)
+}
+
+// 轮询可能重建目录对象或改变排序。只按签票所用的资源和权限判断目标是否仍有效。
+function hasDownloadTarget(id: string, resourceVersion: string) {
+  return dirs.value.some(dir => dir.id === id && dir.resourceVersion === resourceVersion && canDownloadLocation(dir))
+}
+
+// 共享位置中的单个文件与当前收件目标无关，不能借用收件箱的路径或版本。
+async function downloadLocation(dir: DirectoryInfo) {
+  const { id, resourceVersion } = dir
+  if (directDownload.value || !resourceVersion || !canDownloadLocation(dir)) return
+  const location = locationId
+  const valid = () => !disposed && sameSession() && route.name === 'files' && location === locationId
+    && !selectedDirId.value && !currentPath.value && !loading.value && hasDownloadTarget(id, resourceVersion)
+  if (!valid()) return
+  const request = { id, resourceVersion }
+  directDownload.value = request
+  actionError.value = ''
+  try {
+    const lease = await api.createDownloadLease(id, '', resourceVersion)
+    if (directDownload.value === request && valid()) window.location.assign(buildTransferUrl(lease.url))
+  } catch (err) {
+    if (directDownload.value !== request || !valid()) return
+    actionError.value = err instanceof ApiError ? err.message : '下载链接创建失败，请稍后重试。'
+    await nextTick()
+    if (directDownload.value === request && valid()) actionErrorRef.value?.focus()
+  } finally {
+    if (directDownload.value === request) directDownload.value = undefined
+  }
+}
+
 async function startDownload(files: FileEntry[]) {
-  if (loading.value || !selectedDirId.value || downloadingPath.value || !files.length) return
+  const dir = selectedDir.value
+  if (loading.value || !dir || downloadingPath.value || !files.length) return
   const id = locationId
-  const active = () => id === locationId && binding === currentSessionBinding()
+  const version = dir.resourceVersion
+  const active = () => !disposed && id === locationId && route.name === 'files' && sameSession()
+    && selectedDir.value?.id === dir.id && selectedDir.value.resourceVersion === version
   actionError.value = ''
   try {
     for (const entry of files) {
       if (!active() || !entryCanDownload(entry)) return
       const path = entryPath(entry)
       downloadingPath.value = path
-      const lease = await api.createDownloadLease(selectedDirId.value, path)
+      const lease = await api.createDownloadLease(dir.id, path, version)
       if (!active() || !entryCanDownload(entry)) return
       const url = buildTransferUrl(lease.url)
       if (files.length === 1) window.location.assign(url)
@@ -724,6 +782,13 @@ async function startDownload(files: FileEntry[]) {
 }
 
 watch(() => route.query, restoreLocation)
+watch(dirs, () => {
+  const pending = directDownload.value
+  if (pending && !hasDownloadTarget(pending.id, pending.resourceVersion)) directDownload.value = undefined
+}, { flush: 'sync' })
+watch([() => route.name, () => authState.authenticated, () => authState.user?.sessionBinding], () => {
+  directDownload.value = undefined
+}, { flush: 'sync' })
 watch(watchReady, ready => ready ? scheduleSync() : stopSync(), { flush: 'sync' })
 watch(isAdmin, admin => {
   if (admin || !selectedDir.value || canDownload.value) return
@@ -807,8 +872,9 @@ onBeforeUnmount(() => {
             <FileToolIcon name="back" /><span>返回上级</span>
           </button>
         </div>
-        <nav v-if="currentPath" class="file-crumbs" aria-label="当前位置">
-          <button v-for="crumb in crumbs" :key="crumb.path" type="button" :aria-current="crumb.path === currentPath ? 'location' : undefined"
+        <nav v-if="currentPath" :key="currentPath" class="file-crumbs" aria-label="当前位置">
+          <button v-for="(crumb, index) in crumbs" :key="crumb.path" type="button" :style="{ '--crumb-order': -index }"
+            :aria-current="crumb.path === currentPath ? 'location' : undefined"
             :title="crumb.name" :disabled="loading" @click="navigateToPath(crumb.path)">{{ crumb.name }}</button>
         </nav>
       </div>
@@ -821,6 +887,7 @@ onBeforeUnmount(() => {
         <button v-if="visitor" class="ghost-btn" type="button" @click="refreshDirectories(true)">刷新共享位置</button>
       </template>
       <div v-else ref="listCard" class="file-collection" :aria-busy="loadingMore">
+        <h3 v-if="!selectedDir && recipient && locations.length" class="file-location-heading">共享内容</h3>
         <div v-if="actionError" ref="actionErrorRef" class="alert error state-error" role="alert" tabindex="-1">
           <span>{{ actionError }}</span>
           <button class="ghost-btn" type="button" @click="dismissActionError">关闭提示</button>
@@ -863,11 +930,18 @@ onBeforeUnmount(() => {
             <thead class="visually-hidden"><tr><th scope="col">名称与文件信息</th><th scope="col">操作</th></tr></thead>
             <tbody v-if="!selectedDir">
               <FileRow v-for="dir in visibleLocations" :key="dir.id" :name="dir.label || dir.name" :directory="dir.type !== 'file'"
-                :action="`打开 ${dir.label || dir.name}`" :caption="resourcePermissionLabel(dir)" forward @open="navigateToPath('', dir.id)" />
+                :action="`打开 ${dir.label || dir.name}`" :caption="resourcePermissionLabel(dir)" :forward="!canDownloadLocation(dir)" @open="navigateToPath('', dir.id)">
+                <button v-if="canDownloadLocation(dir)" :key="dir.resourceVersion" type="button" class="file-tool file-download file-location-download"
+                  :aria-label="`下载 ${dir.label || dir.name}`" :disabled="!!directDownload" :aria-busy="directDownload?.id === dir.id" @click="downloadLocation(dir)">
+                  <span v-if="directDownload?.id === dir.id" class="loader" aria-hidden="true" />
+                  <FileToolIcon v-else name="download" /><span class="file-action-name">下载</span>
+                </button>
+              </FileRow>
             </tbody>
             <tbody v-else>
               <FileRow v-for="entry in visibleEntries" :key="entryPath(entry)" :name="displayName(entry)" :directory="entryIsDir(entry)"
                 :action="entryAction(entry)" :forward="entryIsSafeDir(entry)" :caption="entryCaption(entry)"
+                :thumbnail="thumbnailTarget(entry)"
                 :selectable="entryCanDownload(entry)" :selecting="selecting" :checked="checked.has(entryPath(entry))"
                 :modified="entry.metadataKnown !== false && (entry.modifiedAt || entry.mtime) ? formatDate(entry.modifiedAt || entry.mtime) : undefined"
                 @press="startPress(entry, $event)" @open="inspectEntry(entry)">
@@ -913,8 +987,9 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <FileSheet v-if="details" class="file-preview" :title="preview ? '文件预览' : '文件详情'" @close="closeDetails">
-      <div class="file-preview-caption">
+    <FileSheet v-if="details" class="file-preview" :class="{ 'file-document': preview?.status === 'ready' && preview.kind === 'document' }"
+      :title="preview ? '文件预览' : '文件详情'" @close="closeDetails">
+      <div v-if="preview?.status !== 'ready' || preview.kind !== 'document'" class="file-preview-caption">
         <FileGlyph :name="details.name" />
         <div><strong>{{ displayName(details) }}</strong><small>{{ entryCaption(details) }}
           <template v-if="details.modifiedAt || details.mtime"> · {{ formatDate(details.modifiedAt || details.mtime) }}</template>
@@ -924,6 +999,7 @@ onBeforeUnmount(() => {
       <p v-else-if="preview?.status === 'error'" role="alert">{{ preview.message }}</p>
       <template v-else-if="preview?.status === 'ready'">
         <pre v-if="preview.kind === 'text'" tabindex="0">{{ preview.text }}</pre>
+        <DocumentPreview v-else-if="preview.kind === 'document'" :source="preview.document" :name="displayName(details)" />
         <img v-else-if="preview.kind === 'image'" :src="preview.src" :alt="displayName(details)" @error="previewFailed" />
         <video v-else-if="preview.kind === 'video'" ref="mediaRef" controls playsinline preload="none" @error="onMediaError" />
         <audio v-else ref="mediaRef" controls preload="none" @error="onMediaError" />

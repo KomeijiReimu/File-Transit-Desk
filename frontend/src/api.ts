@@ -35,6 +35,7 @@ import type {
   FilePickerRoot,
   FilePickerSelection,
   ListFilesResponse,
+  OfficePreview,
   PublicUploadLeaseRequest,
   PublicUploadLeaseResponse,
   ResourcePayload,
@@ -473,13 +474,21 @@ export const api = {
   uploadLimits: () => request<UploadLimits>('/api/upload-policy'),
   listFiles: (dirId: string, path = '', page = 1, pageSize = 100) =>
     request<ListFilesResponse>(`/api/files/list${query({ dirId, path, page, pageSize })}`),
+  thumbnail: (dirId: string, path: string, resourceVersion: string, signal: AbortSignal) =>
+    request<{ jpeg: string }>(`/api/files/preview${query({ dirId, path, resourceVersion, kind: 'thumbnail' })}`, {
+      signal, cache: 'no-store', redirect: 'error', sessionRecovery: false,
+    }),
+  previewDocument: (dirId: string, path: string, resourceVersion: string, signal: AbortSignal) =>
+    request<OfficePreview>(`/api/files/preview${query({ dirId, path, resourceVersion, kind: 'document' })}`, {
+      signal, cache: 'no-store', redirect: 'error',
+    }),
   createUploadLease: (payload: UploadLeaseRequest) =>
     request<UploadLeaseResponse>('/api/files/upload-lease', { method: 'POST', body: JSON.stringify(payload) }),
   ...createTransferTransport({ ApiError, responsePayload, apiError, publicRequest, publicLease: createPublicUploadLease }),
-  createDownloadLease: (dirId: string, path: string) =>
+  createDownloadLease: (dirId: string, path: string, resourceVersion?: string) =>
     request<DownloadLeaseResponse>('/api/files/download-lease', {
       method: 'POST',
-      body: JSON.stringify({ dirId, path }),
+      body: JSON.stringify({ dirId, path, resourceVersion }),
     }),
   tokens: () => request<TokenInfo[]>('/api/tokens'),
   shareOrigins: (currentOrigin: string) => request<ShareOriginCandidate[]>(`/api/share-origins${query({ currentOrigin })}`),
