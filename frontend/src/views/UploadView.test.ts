@@ -93,6 +93,14 @@ async function mountView() {
   return wrapper
 }
 
+function mountAcrossPages() {
+  const visible = ref(true)
+  const wrapper = mount(defineComponent(() => () => visible.value ? h(UploadView) : null), {
+    global: { stubs: { RouterLink: true } },
+  })
+  return { wrapper, visible }
+}
+
 async function addFiles(wrapper: VueWrapper, names: string[]) {
   const input = wrapper.get('input[type="file"]')
   Object.defineProperty(input.element, 'files', {
@@ -106,6 +114,25 @@ function button(wrapper: VueWrapper, label: string) {
   const match = wrapper.findAll('button').find((entry) => entry.text() === label)
   if (!match) throw new Error(`找不到按钮：${label}`)
   return match
+}
+
+async function reselectOnlyTarget(wrapper: VueWrapper, label: string) {
+  const picker = wrapper.get('[role="combobox"][aria-label="选择保存位置"]')
+  expect(picker.attributes('disabled')).toBeUndefined()
+  expect(picker.attributes('aria-invalid')).toBe('true')
+  expect(picker.text()).toBe('选择共享位置')
+  expect(wrapper.find('#upload-target-path').exists()).toBe(false)
+  expect(button(wrapper, '选择文件').attributes('disabled')).toBeDefined()
+  expect(wrapper.get('input[type="file"]').attributes('disabled')).toBeDefined()
+  await picker.trigger('click')
+  const options = wrapper.findAll('[role="option"]')
+  expect(options.map(option => option.text())).toEqual([label])
+  expect(options[0].attributes('aria-selected')).toBe('false')
+  await options[0].trigger('click')
+  expect(picker.text()).toBe(label)
+  expect(picker.attributes('aria-invalid')).toBeUndefined()
+  expect(wrapper.get<HTMLInputElement>('#upload-target-path').element.value).toBe('')
+  expect(button(wrapper, '选择文件').attributes('disabled')).toBeUndefined()
 }
 
 function authExpiredCalls(dispatch: ReturnType<typeof vi.spyOn>) {
@@ -436,14 +463,11 @@ describe('UploadView upload identity lifecycle', () => {
   })
 
   it('keeps the batch across page changes, pins the staged target and isolates a new subject', async () => {
-    const visible = ref(true)
     const finish = deferred<{ ok: boolean }>()
     apiMocks.uploadByLease.mockImplementationOnce(() => finish.promise)
     route.query = { dir: 'uploads', path: 'first' }
     stageFiles([new File(['a'], 'a.txt'), new File(['b'], 'b.txt')], 'uploads', 'first')
-    const wrapper = mount(defineComponent(() => () => visible.value ? h(UploadView) : null), {
-      global: { stubs: { RouterLink: true } },
-    })
+    const { wrapper, visible } = mountAcrossPages()
     await flushPromises()
     expect(wrapper.findAll('.upload-queue li')).toHaveLength(2)
     await wrapper.get('#upload-target-path').setValue('second')
@@ -471,15 +495,136 @@ describe('UploadView upload identity lifecycle', () => {
     wrapper.unmount()
   })
 
+  it.each<Record<string, string>>([
+    { dir: 'gone' },
+    { dirId: 'gone' },
+    { dir: 'gone', dirId: 'uploads' },
+  ])('requires a fresh selection when the requested location is unavailable or ambiguous: %o', async query => {
+    route.query = { ...query, path: 'private' }
+    stageFiles([new File(['old'], 'staged.txt')], 'gone', 'private')
+    const wrapper = await mountView()
+    try {
+      expect(wrapper.get('[role="alert"]').text()).toContain('原保存位置不可用')
+      const dropzone = wrapper.get('.dropzone')
+      await dropzone.trigger('dragover')
+      expect(dropzone.classes()).not.toContain('over')
+      await dropzone.trigger('drop', { dataTransfer: { files: [new File(['drop'], 'dropped.txt')] } })
+      await addFiles(wrapper, ['before-selection.txt'])
+      expect(wrapper.find('.upload-queue').exists()).toBe(false)
+      expect(apiMocks.createUploadLease).not.toHaveBeenCalled()
+      expect(apiMocks.uploadByLease).not.toHaveBeenCalled()
+      await reselectOnlyTarget(wrapper, '上传目录')
+      expect(wrapper.find('[role="alert"], .upload-queue').exists()).toBe(false)
+      await addFiles(wrapper, ['fresh.txt'])
+      await button(wrapper, '开始上传').trigger('click')
+      await flushPromises()
+      expect(apiMocks.createUploadLease).toHaveBeenCalledOnce()
+      expect(apiMocks.createUploadLease.mock.calls[0][0]).toMatchObject({ dirId: 'uploads', path: '', fileName: 'fresh.txt' })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('defaults only to the first writable directory when no destination was requested', async () => {
+    apiMocks.dirs.mockResolvedValueOnce([
+      { id: 'readonly', name: '只读', canUpload: true, readonly: true },
+      { id: 'denied', name: '禁止', canUpload: true, allowUpload: false },
+      { id: 'conflict', name: '冲突', canUpload: false, allowUpload: true },
+      { id: 'file', name: '单文件', type: 'file', canUpload: true },
+      { id: 'first', name: '收件箱', allowUpload: true, resourceVersion: 'v1' },
+      { id: 'second', name: '其他', canUpload: true },
+    ])
+    const wrapper = await mountView()
+    try {
+      const picker = wrapper.get('[role="combobox"]')
+      expect(picker.text()).toBe('收件箱')
+      await picker.trigger('click')
+      expect(wrapper.findAll('[role="option"]').map(option => option.text())).toEqual(['收件箱', '其他'])
+      await picker.trigger('keydown', { key: 'Escape' })
+      await wrapper.get('.dropzone').trigger('drop', { dataTransfer: { files: [new File(['file'], 'quick.txt')] } })
+      await button(wrapper, '开始上传').trigger('click')
+      await flushPromises()
+      expect(apiMocks.createUploadLease.mock.calls[0][0]).toMatchObject({ dirId: 'first', resourceVersion: 'v1', path: '', fileName: 'quick.txt' })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('rejects a staged drop when the directory ID now refers to a different location', async () => {
     route.query = { dir: 'uploads', path: 'inbox' }
     apiMocks.dirs.mockResolvedValue([{ id: 'uploads', name: 'Replacement', canUpload: true, resourceVersion: 'new' }])
     stageFiles([new File(['data'], 'private.txt')], 'uploads', 'inbox', 'old')
     const wrapper = await mountView()
-    expect(wrapper.text()).toContain('共享位置已变')
-    expect(wrapper.find('.upload-queue').exists()).toBe(false)
-    expect(apiMocks.createUploadLease).not.toHaveBeenCalled()
-    wrapper.unmount()
+    try {
+      expect(wrapper.text()).toContain('共享位置已变')
+      expect(wrapper.find('.upload-queue').exists()).toBe(false)
+      expect(apiMocks.createUploadLease).not.toHaveBeenCalled()
+      await reselectOnlyTarget(wrapper, 'Replacement')
+      await addFiles(wrapper, ['fresh.txt'])
+      await button(wrapper, '开始上传').trigger('click')
+      await flushPromises()
+      expect(apiMocks.createUploadLease).toHaveBeenCalledOnce()
+      expect(apiMocks.createUploadLease.mock.calls[0][0]).toMatchObject({ dirId: 'uploads', resourceVersion: 'new', path: '', fileName: 'fresh.txt' })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('restores a queued subfolder only while its directory version still matches', async () => {
+    route.query = { dir: 'uploads', path: 'private' }
+    apiMocks.dirs.mockResolvedValue([{ id: 'uploads', name: '原目录', canUpload: true, resourceVersion: 'old' }])
+    const { wrapper, visible } = mountAcrossPages()
+    try {
+      await flushPromises()
+      await addFiles(wrapper, ['pinned.txt'])
+      visible.value = false
+      await flushPromises()
+      route.query = {}
+      visible.value = true
+      await flushPromises()
+      expect(wrapper.get<HTMLInputElement>('#upload-target-path').element.value).toBe('private')
+      visible.value = false
+      await flushPromises()
+      apiMocks.dirs.mockResolvedValueOnce([{ id: 'uploads', name: '新目录', canUpload: true, resourceVersion: 'new' }])
+      visible.value = true
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toContain('共享位置已变')
+      await reselectOnlyTarget(wrapper, '新目录')
+      expect(wrapper.get('.upload-queue li').text()).toContain('保存到 原目录/private')
+      expect(apiMocks.createUploadLease).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('can still send a pinned queue when the next requested location is no longer writable', async () => {
+    route.query = { dir: 'uploads', path: 'safe' }
+    apiMocks.dirs.mockResolvedValue([{ id: 'uploads', name: '收件箱', canUpload: true, resourceVersion: 'v1' }])
+    const { wrapper, visible } = mountAcrossPages()
+    try {
+      await flushPromises()
+      await addFiles(wrapper, ['pinned.txt'])
+      visible.value = false
+      await flushPromises()
+      route.query = { dirId: 'restricted', path: 'private' }
+      apiMocks.dirs.mockResolvedValueOnce([
+        { id: 'restricted', name: '已禁用', allowUpload: false, canUpload: true },
+        { id: 'uploads', name: '收件箱', canUpload: true, resourceVersion: 'v1' },
+      ])
+      stageFiles([new File(['data'], 'restricted.txt')], 'restricted', 'private')
+      visible.value = true
+      await flushPromises()
+      expect(wrapper.get('[role="combobox"]').text()).toBe('选择共享位置')
+      expect(button(wrapper, '选择文件').attributes('disabled')).toBeDefined()
+      expect(button(wrapper, '开始上传').attributes('disabled')).toBeUndefined()
+      await button(wrapper, '开始上传').trigger('click')
+      await flushPromises()
+      expect(apiMocks.createUploadLease).toHaveBeenCalledOnce()
+      expect(apiMocks.createUploadLease.mock.calls[0][0]).toMatchObject({ dirId: 'uploads', resourceVersion: 'v1', path: 'safe', fileName: 'pinned.txt' })
+      expect(wrapper.get('[data-status="success"] strong').text()).toBe('pinned.txt')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('pins the version on every item and stops the batch without rebinding rejected files', async () => {
@@ -501,11 +646,13 @@ describe('UploadView upload identity lifecycle', () => {
     expect(wrapper.text()).not.toContain('重试')
     await button(wrapper, '刷新共享位置').trigger('click')
     await flushPromises()
+    await reselectOnlyTarget(wrapper, 'Files')
     await addFiles(wrapper, ['fresh.txt'])
     await button(wrapper, '开始上传').trigger('click')
     await flushPromises()
     expect(apiMocks.createUploadLease).toHaveBeenCalledTimes(3)
-    expect(apiMocks.createUploadLease).toHaveBeenLastCalledWith(expect.objectContaining({ fileName: 'fresh.txt', resourceVersion: 'new' }))
+    expect(apiMocks.createUploadLease).toHaveBeenLastCalledWith(expect.objectContaining({ fileName: 'fresh.txt', resourceVersion: 'new', path: '' }))
+    expect(wrapper.findAll('[data-status="blocked"]')).toHaveLength(2)
     wrapper.unmount()
   })
 

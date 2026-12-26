@@ -4,6 +4,77 @@ import { join } from 'node:path'
 import { button, configure, dialog, pauseVisitorResource, setResource, startSharing, stopSharing } from './control.mjs'
 import { checkUploadViewport, tap } from './visitor.mjs'
 
+// Leave the real upload page with an unsent file. Revoking its destination
+// restarts the service. Back must not carry the old queue into the new visit.
+export async function staleDelivery(page, desk, root, shot, record) {
+  await configure(desk, 'open')
+  const path = join(root, 'team-drop')
+  await mkdir(path)
+  const target = await setResource(desk, { path, name: '小组收件箱' })
+  const inbox = desk.state.settings.resources.find(item => item.path === desk.inbox)
+  assert(inbox && inbox.id !== target.id)
+  await startSharing(desk)
+  const progress = record.deliveryProgress = { queued: false, rejoined: false, leases: 0, bodies: 0 }
+  const visits = `${desk.origin}/api/auth/visit`
+  const lease = `${desk.origin}/api/files/upload-lease`
+  const raw = `${desk.origin}/api/files/upload-raw-by-lease`
+  page.on('request', request => {
+    if (request.url() === lease) progress.leases++
+    if (request.url() === raw) progress.bodies++
+  })
+  await page.setViewportSize({ width: 320, height: 568 })
+  const [visit] = await Promise.all([page.waitForResponse(visits), page.goto(desk.origin)])
+  const initial = (await visit.json()).sessionBinding
+  assert(visit.ok() && initial)
+  const original = await page.evaluateHandle(() => document)
+  const select = page.getByRole('combobox', { name: '收件位置' })
+  await select.selectOption({ label: target.name })
+  assert.equal(await select.inputValue(), target.id)
+  const choose = async (buttonName, name) => {
+    const [picker] = await Promise.all([page.waitForEvent('filechooser'), tap(button(page, buttonName))])
+    await picker.setFiles({ name, mimeType: 'text/plain', buffer: Buffer.from(name) })
+    await page.locator('.upload-queue [data-status=queued]').getByText(name, { exact: true }).waitFor()
+  }
+  await choose('发送文件', '仅供小组.txt')
+  const previous = page.url()
+  assert.equal(new URL(previous).searchParams.get('dir'), target.id)
+  progress.queued = true
+  await tap(page.locator('.workspace-bottom').getByRole('link', { name: '首页', exact: true }))
+  await select.waitFor()
+  const [joined] = await Promise.all([page.waitForResponse(visits), pauseVisitorResource(desk, target)])
+  const next = (await joined.json()).sessionBinding
+  assert(joined.ok() && next && next !== initial)
+  await select.waitFor({ state: 'detached' })
+  await button(page, '发送文件').waitFor()
+  progress.rejoined = true
+  await page.goBack()
+  await page.waitForURL(previous)
+  const destination = page.getByRole('combobox', { name: '选择保存位置' })
+  await destination.waitFor()
+  await page.getByRole('alert').filter({ hasText: '重新选择' }).waitFor()
+  assert(await original.evaluate(doc => doc === document))
+  assert.equal(await page.locator('.upload-queue [data-status], input[type=file]:enabled').count(), 0)
+  assert(!(await destination.innerText()).includes(inbox.name))
+  assert(progress.leases === 0 && progress.bodies === 0)
+  await shot(page, 'visitor-removed-destination', { fullPage: false })
+  await tap(destination)
+  await tap(page.getByRole('option', { name: inbox.name, exact: true }))
+  const fresh = '新选文件.txt'
+  await choose('选择文件', fresh)
+  const [ticket] = await Promise.all([page.waitForRequest(lease), tap(button(page, '开始上传'))])
+  const requested = ticket.postDataJSON()
+  assert(requested.dirId === inbox.id && !requested.path && requested.fileName === fresh && requested.resourceVersion)
+  assert.equal(await ticket.headerValue('x-session-binding'), next)
+  await page.locator('.upload-queue [data-status=success]').filter({ hasText: fresh }).waitFor()
+  assert(progress.leases === 1 && progress.bodies === 1)
+  assert.deepEqual(await readdir(path), [])
+  assert.deepEqual(await readdir(desk.inbox), [fresh])
+  assert.deepEqual(await readFile(join(desk.inbox, fresh)), Buffer.from(fresh))
+  await page.goto('about:blank')
+  await stopSharing(desk)
+  return { oldFileSent: false, explicitSelection: true, freshFileMatched: true }
+}
+
 // One second of silent mono PCM. Exercise real range playback without external
 // audio, media emulation or playing any files belonging to the desktop user.
 function silentWav() {

@@ -56,7 +56,7 @@ const dirOptions = computed(() => dirs.value.map((dir) => ({
   label: dir.label || dir.name,
   value: dir.id,
 })))
-const canUpload = computed(() => Boolean(selectedDir.value?.canUpload ?? selectedDir.value?.allowUpload))
+const canUpload = computed(() => !!selectedDir.value)
 const hasBlockedTarget = computed(() => uploadQueue.value.some(item => item.status === 'blocked'))
 const readyToSend = computed(() => uploadQueue.value.every(item => item.status === 'queued'))
 const allUploaded = computed(() => finishedCount.value > 0 && finishedCount.value === uploadQueue.value.length)
@@ -74,24 +74,37 @@ const filesRoute = computed(() => canViewTarget.value
   : { name: 'files' })
 
 function applyRouteTarget() {
+  selectedDirId.value = ''
+  targetPath.value = ''
   pathPasteRejected.value = false
-  const dir = String(route.query.dir || route.query.dirId || '')
+  dragOver.value = false
+  error.value = ''
+
+  const { dir: legacyDir, dirId } = route.query
+  const requested = dirId !== undefined ? dirId : legacyDir
+  const dir = typeof requested === 'string' && (legacyDir === undefined || legacyDir === requested) ? requested : ''
   const path = String(route.query.path || '')
-  const last = uploadQueue.value[uploadQueue.value.length - 1]
-  const preferred = dir || last?.dirId
-  const available = dirs.value.some(entry => entry.id === preferred)
-  selectedDirId.value = available ? preferred! : dirs.value[0]?.id || ''
-  const staged = takeStagedFiles(dir, path, selectedDir.value?.resourceVersion)
-  targetPath.value = available && !dir && route.query.path === undefined ? last?.path || '' : path
-  if (dir && !available) {
-    targetPath.value = ''
-    error.value = '原保存位置不可用，请重新选择位置和文件。'
+  // 仅在没有指定位置、也没有队列上下文时默认首项。旧文件始终保留各自的目标。
+  const queue = uploadQueue.value
+  const preferred = requested === undefined ? queue[queue.length - 1]?.dirId : dir
+  const target = preferred === undefined ? dirs.value[0] : dirs.value.find(entry => entry.id === preferred)
+  // 即使目标已失效也要消费暂存文件，不能在用户另选位置后再接收它们。
+  const staged = takeStagedFiles(dir, path, target?.resourceVersion)
+  if (!target) {
+    if (preferred !== undefined) {
+      error.value = dirs.value.length ? '原保存位置不可用，请重新选择位置和文件。' : '原保存位置不可用，目前没有可上传的共享位置。'
+    }
     return
   }
-  if (!staged) {
+  // 只有本次从文件页带来的、已核对版本的新文件可以取代旧队列的上下文。
+  const last = queue.filter(item => item.dirId === target.id).pop()
+  const changed = last && (last.resourceVersion !== target.resourceVersion || last.status === 'blocked')
+  if (!staged || (!staged.length && changed)) {
     error.value = locationChangedMessage
     return
   }
+  selectedDirId.value = target.id
+  targetPath.value = requested === undefined ? last?.path ?? '' : path
   if (rootOnly.value && targetPath.value) {
     targetPath.value = ''
     error.value = '这里不能指定子文件夹。请重新选择文件。'
@@ -103,12 +116,14 @@ function applyRouteTarget() {
 async function loadDirs() {
   loading.value = true
   error.value = ''
+  dirs.value = []
   try {
     const [allDirs, uploadLimits] = await Promise.all([api.dirs(), api.uploadLimits()])
     if (disposed) return
     limits.value = uploadLimits
-    // 上传页只展示真正允许上传的目录资源；单文件资源和禁用上传的目录不出现在这里。
-    dirs.value = allDirs.filter((dir) => dir.type !== 'file' && Boolean(dir.canUpload ?? dir.allowUpload))
+    // 新旧权限字段任一个明确拒绝时，都不能用另一个字段的允许值覆盖。
+    dirs.value = allDirs.filter(dir => dir.id && dir.type !== 'file' && !dir.readonly
+      && dir.canUpload !== false && dir.allowUpload !== false && (dir.canUpload === true || dir.allowUpload === true))
     applyRouteTarget()
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : '目录加载失败。'
@@ -143,11 +158,8 @@ function onPathPaste(event: ClipboardEvent) {
 }
 
 function addUploadFiles(files: FileList | File[]) {
-  if (pathError.value) return
-  if (!canUpload.value) {
-    error.value = '当前目录不允许上传。'
-    return
-  }
+  const target = selectedDir.value
+  if (!target || pathError.value) return
   const list = Array.from(files)
   const validationError = validateFiles(list)
   if (validationError) {
@@ -155,12 +167,12 @@ function addUploadFiles(files: FileList | File[]) {
     return
   }
   error.value = ''
-  enqueue(list, selectedDirId.value, targetPath.value, selectedDir.value?.label || selectedDir.value?.name || selectedDirId.value, selectedDir.value?.resourceVersion)
+  enqueue(list, target.id, targetPath.value, target.label || target.name || target.id, target.resourceVersion)
 }
 
 function requestDirectoryChange(value: string | number) {
   const nextDirId = String(value)
-  if (!nextDirId || nextDirId === selectedDirId.value || uploadBusy.value) return
+  if (nextDirId === selectedDirId.value || uploadBusy.value || !dirs.value.some(dir => dir.id === nextDirId)) return
   selectedDirId.value = nextDirId
   targetPath.value = ''
   pathPasteRejected.value = false
@@ -168,8 +180,9 @@ function requestDirectoryChange(value: string | number) {
 }
 
 async function uploadAll() {
-  if (uploadBusy.value) return
-  error.value = ''
+  if (uploadBusy.value || loading.value) return
+  // 保存位置选择器只控制新文件；已有队列使用各自固定的位置和版本。
+  if (selectedDir.value) error.value = ''
   await runUploadAll()
 }
 
@@ -215,7 +228,7 @@ watch(() => route.query, () => {
 
     <EmptyState v-if="!loading && !error && !dirs.length && !uploadQueue.length" title="没有可上传的共享位置" />
 
-    <div v-else-if="selectedDir || uploadQueue.length" class="upload-workbench">
+    <div v-else-if="dirs.length || uploadQueue.length" class="upload-workbench">
       <div v-if="uploadQueue.length" class="upload-panel">
         <div class="section-heading">
           <h2 aria-live="polite" aria-atomic="true">
@@ -272,21 +285,21 @@ watch(() => route.query, () => {
             <button :key="cancelButton.key" v-bind="cancelButton.attrs" class="ghost-btn danger" type="button"
               aria-describedby="upload-current-file upload-stop-note">停止本轮上传</button>
           </div>
-          <button v-else-if="batchAction" class="primary-btn" type="button" :disabled="uploadBusy || !canUpload" @click="uploadAll">{{ batchAction }}</button>
+          <button v-else-if="batchAction" class="primary-btn" type="button" :disabled="uploadBusy || loading" @click="uploadAll">{{ batchAction }}</button>
         </div>
         <RouterLink v-else-if="!showHeaderLink && !loading" class="ghost-btn" :to="filesRoute">
           <AppIcon name="folder" :size="18" />返回首页
         </RouterLink>
       </div>
 
-      <aside v-if="selectedDir" class="upload-target-card">
+      <aside v-if="dirs.length" class="upload-target-card">
         <h2><AppIcon name="monitor" />保存位置</h2>
         <small v-if="uploadQueue.length">更改位置只影响新添加的文件。</small>
         <label>共享位置
-          <GlassSelect :model-value="selectedDirId" :options="dirOptions" aria-label="选择保存位置" placeholder="选择共享位置" :disabled="uploadBusy" @update:model-value="requestDirectoryChange" />
-          <small v-if="selectedDir.description">{{ selectedDir.description }}</small>
+          <GlassSelect :model-value="selectedDirId" :options="dirOptions" aria-label="选择保存位置" placeholder="选择共享位置" :invalid="!selectedDir" :disabled="uploadBusy" @update:model-value="requestDirectoryChange" />
+          <small v-if="selectedDir?.description">{{ selectedDir.description }}</small>
         </label>
-        <div v-if="!rootOnly" class="upload-path-field">
+        <div v-if="selectedDir && !rootOnly" class="upload-path-field">
           <label for="upload-target-path"><span>子文件夹（选填）</span></label>
           <input id="upload-target-path" v-model="targetPath" placeholder="留空使用共享位置" :disabled="uploadBusy"
             :aria-invalid="!!pathError" :aria-describedby="pathError ? 'upload-path-error' : undefined" @paste="onPathPaste" @input="pathPasteRejected = false" />
@@ -299,16 +312,17 @@ watch(() => route.query, () => {
       </aside>
 
       <section
-        v-if="selectedDir"
+        v-if="dirs.length"
         class="dropzone compact"
         :class="{ over: dragOver, 'has-files': uploadQueue.length > 0 }"
         aria-label="文件拖放区域"
-        @dragover.prevent="dragOver = !uploadBusy && !pathError"
+        :aria-disabled="!canUpload || uploadBusy || !!pathError"
+        @dragover.prevent="dragOver = canUpload && !uploadBusy && !pathError"
         @dragleave="dragOver = false"
         @drop="onDrop"
       >
         <div class="dropzone-symbol"><AppIcon name="upload" :size="24" /></div>
-        <strong>将文件拖到这里</strong>
+        <strong>{{ selectedDir ? '将文件拖到这里' : '请先选择保存位置' }}</strong>
         <button class="upload-btn" type="button" :disabled="uploadBusy || !canUpload || !!pathError" @click="chooseFiles"><AppIcon name="plus" />选择文件</button>
         <input ref="fileInput" hidden type="file" multiple :disabled="uploadBusy || !canUpload || !!pathError" @change="onFileChange" />
       </section>

@@ -6,7 +6,7 @@ import { chromium } from 'playwright'
 import { password, scratch, withDesktop } from './desktop.mjs'
 import { adminUsername, button, checkUndoAddition, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
 import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
-import { mobileWorkspace } from './mobile.mjs'
+import { mobileWorkspace, staleDelivery } from './mobile.mjs'
 import { homeDownloads, previewLibrary } from './previews.mjs'
 import { stopStreamingUpload, stopUpload } from './stop-upload.mjs'
 import { observeDirectory, observeUpload } from './timings.mjs'
@@ -1233,6 +1233,7 @@ async function run() {
       ['Visitor: lazy thumbnails and read-only documents without fetching originals', 'previews', previewLibrary],
       ['Visitor: stop a batch before the first body reaches the host', 'stopUpload', stopUpload],
       ['Visitor: stop a batch while the host is receiving the first file', 'stopStreamingUpload', stopStreamingUpload],
+      ['Visitor: reselect a destination after pausing the original inbox with a queued file', 'staleDelivery', staleDelivery],
     ]) {
       try {
         await step(name, () => withDesktop(async (control, root) => {
