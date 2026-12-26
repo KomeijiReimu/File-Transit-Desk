@@ -7,6 +7,7 @@ import { password, scratch, withDesktop } from './desktop.mjs'
 import { adminUsername, button, checkUndoAddition, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
 import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
 import { mobileWorkspace } from './mobile.mjs'
+import { homeDownloads, previewLibrary } from './previews.mjs'
 import { observeDirectory, observeUpload } from './timings.mjs'
 
 const output = 'artifacts'
@@ -22,7 +23,7 @@ const batch = [file('note.txt', 'Hello, 文件传输台!\n'), file('empty.txt', 
 // Only allowlisted flags and source positions leave this function.
 function failureInfo(error) {
   return {
-    location: error.stack?.match(/(?:browser|desktop|visitor|control|mobile|timings)\.mjs:\d+:\d+/g),
+    location: error.stack?.match(/(?:browser|desktop|visitor|control|mobile|previews|timings)\.mjs:\d+:\d+/g),
     timeout: error.name === 'TimeoutError',
     assertion: error.code === 'ERR_ASSERTION',
     detached: /element (?:is not attached to|(?:is|was) detached from) the DOM/i.test(error.message),
@@ -859,9 +860,20 @@ async function checkMobileDock(page, dock) {
         return rect.width >= 44 && rect.height >= 44 && rect.left >= 0 && rect.right <= innerWidth + 1 &&
           link.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
       })
-      return { links, mainHeight: main.height, overlap: Math.max(main.bottom - dock.top, dock.bottom - bar.top, bar.bottom - innerHeight) }
+      const peek = document.querySelector('.dock-peek')
+      const disclosure = peek.querySelector('.dock-disclosure').getBoundingClientRect()
+      const opener = peek.querySelector('.dock-open')
+      const stop = peek.querySelector('.dock-cancel')
+      const hit = (button, r) => button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+      const operable = [opener, stop].every(button => {
+        const r = button.getBoundingClientRect()
+        return r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth + 1 && hit(button, r)
+      })
+      const canExpand = disclosure.width > 0 && disclosure.height > 0 && hit(opener, disclosure)
+      return { links, operable, canExpand, mainHeight: main.height, overlap: Math.max(main.bottom - dock.top, dock.bottom - bar.top, bar.bottom - innerHeight) }
     })
     assert(bounds.links.every(Boolean) && bounds.mainHeight > 0 && bounds.overlap <= 1)
+    assert(bounds.operable && bounds.canExpand)
     layouts.push({ ...size, ...bounds })
     await shot(page, 'mobile-dock', { fullPage: false })
   }
@@ -870,8 +882,8 @@ async function checkMobileDock(page, dock) {
   const sheet = dialog(page, '上传进度')
   for (const item of batch) await text(sheet, item.name).waitFor()
   await shot(page, 'mobile-dock-detail', { fullPage: false })
-  await tap(button(sheet, '取消当前上传'))
-  const warning = dialog(page, '取消当前上传？')
+  await tap(button(sheet, '停止本轮上传'))
+  const warning = dialog(page, '停止本轮上传？')
   await text(warning, batch[0].name).waitFor()
   await tap(button(warning, '继续上传'))
   await tap(button(sheet, '收起'))
@@ -909,8 +921,9 @@ async function uploadAcrossNavigation(page, service) {
     assert.equal(destination.pathname, '/files')
     assert.equal(destination.searchParams.get('dirId'), service.dirId)
     const dock = page.getByRole('complementary', { name: '上传任务' })
-    const cancel = button(dock, '取消当前上传')
+    const cancel = button(dock, '停止本轮上传')
     await cancel.waitFor()
+    assert.equal(await cancel.innerText(), '停止本轮')
     await text(dock, '已上传 0 / 2').waitFor()
     await text(dock, batch[0].name).waitFor()
     assert.equal(await cancel.getAttribute('aria-description'), batch[0].name)
@@ -937,7 +950,7 @@ async function uploadAcrossNavigation(page, service) {
     }
     assert.equal(await page.getByRole('dialog').count(), 0)
     await tap(cancel)
-    const warning = dialog(page, '取消当前上传？')
+    const warning = dialog(page, '停止本轮上传？')
     await text(warning, batch[1].name).waitFor()
     await release(1)
     await warning.waitFor({ state: 'hidden' })
@@ -1266,6 +1279,21 @@ async function run() {
         accountScope(browser, admin, service, root, local, personal))
       await admin.close()
     })
+    for (const [name, key, check] of [
+      ['Visitor: download two files from home with a delayed first response', 'homeDownloads', homeDownloads],
+      ['Visitor: lazy thumbnails and read-only documents without fetching originals', 'previews', previewLibrary],
+    ]) await step(name, () =>
+      withDesktop(async (control, root) => {
+        const desktopPage = await newPage(browser)
+        const mobile = await newPage(browser, phone)
+        try {
+          const desk = await connectDesk(desktopPage, control, root)
+          report.at(-1)[key] = await check(mobile, desk, root, shot)
+        } finally {
+          await mobile.close()
+          await desktopPage.close()
+        }
+      }))
     await step('Desktop: drop a file, confirm import and download the copy after removing the source', () =>
       withDesktop(async (control, root) => {
         const page = await newPage(browser)

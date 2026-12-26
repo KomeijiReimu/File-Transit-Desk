@@ -224,23 +224,37 @@ async function desk(page) {
   }
 }
 
-async function downloadFromHome(page, address, binding) {
+async function downloadFromHome(page, address, binding, { direct = false } = {}) {
   const open = button(page, `打开 ${outgoing.name}`)
   await open.waitFor()
   assert(page.url() === `${address}/files`)
   assert.equal(await button(page, '返回上级').count(), 0)
   assert(await button(page, '发送文件').isVisible() && !await button(page, '打开 收件箱').count())
   assert(!await page.getByText(incoming.name, { exact: true }).count())
-  await tap(open)
-  const action = button(page, `下载 ${outgoing.name}`)
+  if (!direct) await tap(open)
+  const table = page.getByRole('table', { name: direct ? '共享位置' : '文件列表', exact: true })
+  const action = button(table, `下载 ${outgoing.name}`)
   await action.waitFor()
-  assert.equal(await button(page, '发送文件').count(), 0)
+  assert.equal(await button(page, '发送文件').count(), direct ? 1 : 0)
+  if (direct) {
+    assert(await action.evaluate(el => {
+      const r = el.getBoundingClientRect()
+      return r.width >= 44 && r.height >= 44 && r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight
+    }))
+  }
   const [lease, download] = await Promise.all([
     page.waitForResponse(`${address}/api/files/download-lease`), page.waitForEvent('download'), tap(action),
   ])
   assert(lease.ok() && lease.request().method() === 'POST' && new URL(download.url()).origin === address)
+  const selected = lease.request().postDataJSON()
+  assert(selected.dirId && selected.resourceVersion)
+  if (direct) assert.equal(selected.path, '')
   assert(binding && await lease.request().headerValue('X-Session-Binding') === binding)
   assert((await readFile(await download.path())).equals(outgoing.buffer))
+  if (direct) {
+    assert(await open.isVisible() && await button(page, '发送文件').isVisible())
+    assert.equal(await button(page, '返回上级').count(), 0)
+  }
 }
 
 // A separate browser context stays on the inbox while the first phone remains
@@ -289,11 +303,12 @@ async function idlePhone(browser, options, address, uploaderBinding) {
     await mkdir('artifacts', { recursive: true })
     await page.screenshot({ path: 'artifacts/lan-mobile-auto-discovery.png', fullPage: true, animations: 'disabled' })
     stage = 'idle-download'
-    await downloadFromHome(page, address, binding)
+    await downloadFromHome(page, address, binding, { direct: true })
     assert(await original.evaluate(doc => doc === document))
+    assert.equal(navigations, 0)
     assert.equal(visits, 1)
     assert.equal(errors, 0)
-    console.log(`visitor: idle-visits=1 idle-navigations=0 idle-download=1 discovery-after-import-signal-ms=${elapsed}`)
+    console.log(`visitor: idle-visits=1 idle-navigations=0 idle-download=1 idle-home-taps=1 discovery-after-import-signal-ms=${elapsed}`)
   } finally {
     await page.close()
   }

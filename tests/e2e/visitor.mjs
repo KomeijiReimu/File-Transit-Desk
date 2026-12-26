@@ -156,7 +156,7 @@ export async function downloadCopy(page, origin, item, id) {
   const [visit] = await Promise.all([page.waitForResponse(`${origin}/api/auth/visit`), tap(enter)])
   assert(visit.ok() && (await visit.json()).authMethod === 'visitor')
   await tap(page.getByRole('button', { name: `打开 ${item.name}`, exact: true }))
-  const action = page.getByRole('button', { name: `下载 ${item.name}`, exact: true })
+  const action = page.getByRole('table', { name: '文件列表', exact: true }).getByRole('button', { name: `下载 ${item.name}`, exact: true })
   await action.waitFor()
   assert.equal(await page.getByRole('button', { name: '发送文件', exact: true }).count(), 0)
   const [lease, download] = await Promise.all([

@@ -123,7 +123,7 @@ export async function observeDirectory(page, service, shot) {
   await table.locator('.file-name').first().scrollIntoViewIfNeeded()
   await shot(page, 'directory-grid', { fullPage: false })
   // On compact screens the content scrolls independently of the bottom bar.
-  // Use browser history: scrolling up to a breadcrumb would lose the offset.
+  // Exercise browser history and then the in-page return action separately.
   const original = page.viewportSize()
   await page.setViewportSize({ width: 390, height: 640 })
   const main = page.locator('#main-content')
@@ -141,6 +141,23 @@ export async function observeDirectory(page, service, shot) {
     return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
   }))
   await shot(page, 'directory-grid-restored', { fullPage: false })
+  // Check the original viewport before Playwright can scroll the action into view.
+  const back = button(page, '返回上级')
+  const crumb = page.getByRole('navigation', { name: '当前位置' }).locator('[aria-current=location]')
+  assert.equal((await crumb.textContent()).trim(), 'library')
+  for (const target of [back, crumb]) {
+    assert(await target.evaluate(el => {
+      const main = document.getElementById('main-content').getBoundingClientRect()
+      const r = el.getBoundingClientRect()
+      return r.height >= 44 && r.width >= 44 && r.top >= main.top && r.bottom <= main.bottom &&
+        r.left >= main.left && r.right <= main.right && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+    }))
+  }
+  await back.click()
+  await button(page, '打开 library').click()
+  await anchor.waitFor()
+  await page.waitForFunction(top => Math.abs(document.getElementById('main-content').scrollTop - top) <= 1, saved)
+  const afterUp = await main.evaluate(el => el.scrollTop)
   await page.setViewportSize(original)
-  return { total: files.length, first, more, mobileScroll: { saved, restored } }
+  return { total: files.length, first, more, mobileScroll: { saved, restored, afterUp } }
 }
