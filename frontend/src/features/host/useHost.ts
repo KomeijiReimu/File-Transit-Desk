@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, ref, shallowReactive, shallowRef } from 'vue'
 import { accessChange, copyAccountAccess } from '@/features/settings/resource'
+import type { AccountAccess } from '@/types'
 import {
   clearSession, control, ControlError, messageFor, SessionError,
   type Access, type HostState, type LinkOptions, type Mode, type Resource, type SaveRequest,
@@ -8,7 +9,7 @@ import {
 import { isAbsolutePath, readOnlyFile, shareKind, validPassword } from './sharing'
 
 export type Panel = 'settings' | 'add' | 'add-folder' | 'edit' | 'toggle' | 'remove' | 'quit' | 'stop' | 'transfers' | 'update' | 'import'
-  | 'storage' | 'inbox' | 'accounts' | 'activity' | 'messages' | 'links' | 'link'
+  | 'storage' | 'inbox' | 'accounts' | 'activity' | 'messages' | 'links' | 'link' | 'audience' | 'original'
 type Action = 'profile' | 'save' | 'start' | 'stop' | 'stop-now' | 'quit' | 'link' | 'integration' | 'import' | 'storage'
 
 type ShareIntent = { resource: Resource; host: string; port: number; managementId: string; access: Access }
@@ -80,6 +81,7 @@ export function useHost(launchKey: string | null) {
   const exited = ref(false)
   const panel = ref<Panel>()
   const editTarget = shallowRef<{ mode: Mode; resource: Resource }>()
+  const pendingOriginal = shallowRef<Resource>()
   const importFiles = shallowRef<File[]>([])
   const importedPaths = ref<string[]>([])
   const importFile = computed(() => importFiles.value[0])
@@ -108,6 +110,7 @@ export function useHost(launchKey: string | null) {
   // Each profile owns its edits. Polling updates the live service, not the working copies.
   const preview = shallowRef<Settings>()
   const resourceBase = shallowRef<Settings>()
+  let audienceGeneration: string | undefined
   let settingsOrigin: Settings | undefined
   const drafts = shallowReactive<Partial<Record<Mode, Settings>>>({})
   const settings = computed(() => {
@@ -119,6 +122,8 @@ export function useHost(launchKey: string | null) {
     const live = state.value?.settings
     const source = settings.value
     if (!source || !live) return false
+    if (audienceGeneration !== undefined && audienceGeneration !== state.value?.managementId) return true
+    if (pendingOriginal.value && (system.value?.pendingFile !== pendingOriginal.value.path || pendingResource.value)) return true
     // Only an explicit profile switch may target an inactive profile. The
     // backend compares that profile's revision atomically on save.
     if (settingsOrigin && (settingsOrigin.mode !== live.mode || settingsOrigin.revision !== live.revision)) return true
@@ -378,7 +383,9 @@ export function useHost(launchKey: string | null) {
   function closePanel() {
     panel.value = undefined
     editTarget.value = undefined
+    pendingOriginal.value = undefined
     resourceBase.value = undefined
+    audienceGeneration = undefined
     settingsOrigin = undefined
     importFiles.value = []
     importedPaths.value = []
@@ -411,8 +418,8 @@ export function useHost(launchKey: string | null) {
   function open(next?: Panel, index = -1) {
     if (pending.value && !(waitingForExit.value && (!next || next === 'transfers'))) return
     if (locked.value && next && !['stop', 'quit', 'transfers', 'update'].includes(next)) return
-    const targetsResource = next === 'edit' || next === 'toggle' || next === 'remove'
-    const changesResources = targetsResource || next === 'add' || next === 'add-folder' || next === 'import'
+    const targetsResource = next === 'edit' || next === 'toggle' || next === 'remove' || next === 'audience'
+    const changesResources = targetsResource || next === 'add' || next === 'add-folder' || next === 'import' || next === 'original'
     if (panel.value === 'settings' && changesResources) {
       error.value = '请先保存或取消设置更改。'
       return
@@ -423,7 +430,16 @@ export function useHost(launchKey: string | null) {
     const resource = profile?.resources[index]
     if (targetsResource) {
       if (!profile || !resource || resourceIndex(profile.resources, resource) < 0) return
+      if (next === 'audience' && (profile.access !== 'accounts' || !resource.disabled)) return
       editTarget.value = { mode: profile.mode, resource: snapshot(resource) }
+    }
+    if (next === 'original') {
+      const path = system.value?.pendingFile
+      if (!path || pendingResource.value || profile?.access !== 'accounts') return
+      pendingOriginal.value = readOnlyFile(path)
+    }
+    if ((next === 'import' || next === 'audience' || next === 'original') && profile?.access === 'accounts') {
+      audienceGeneration = state.value?.managementId
     }
     if (next === 'settings') {
       settingsOrigin = state.value?.settings
@@ -500,6 +516,16 @@ export function useHost(launchKey: string | null) {
     })
   }
 
+  function saveAudience(access: AccountAccess) {
+    if (access.mode === 'selected' && !access.members?.length) return
+    if (panel.value === 'original' && pendingOriginal.value) {
+      return addPendingFile({ ...pendingOriginal.value, accountAccess: copyAccountAccess(access) })
+    }
+    const target = editTarget.value?.resource
+    if (panel.value !== 'audience' || !target?.disabled || !accessChange(target.accountAccess, access)) return
+    return saveResource({ ...target, accountAccess: copyAccountAccess(access) })
+  }
+
   // Return only confirmed additions, in submission order, even if the server
   // reordered them. Undo additionally requires the version we read back.
   function rememberAddition(before: Settings, submitted: Settings, saved: Saved, message: string) {
@@ -538,8 +564,15 @@ export function useHost(launchKey: string | null) {
   }
 
   function ignorePending() {
+    if (pending.value || panel.value) return
     if (system.value) system.value = { ...system.value, pendingFile: undefined }
     void readSystem()
+  }
+
+  async function addPendingFile(file: Resource) {
+    const added = await saveResource(file)
+    if (added && system.value?.pendingFile === file.path) ignorePending()
+    return added
   }
 
   async function acceptPending() {
@@ -554,9 +587,11 @@ export function useHost(launchKey: string | null) {
       ignorePending()
       return [existing]
     }
-    const added = await saveResource(readOnlyFile(path))
-    if (added && system.value?.pendingFile === path) ignorePending()
-    return added
+    if (settings.value.access === 'accounts') {
+      open('original')
+      return
+    }
+    return addPendingFile(readOnlyFile(path))
   }
 
   function offerImport(files: FileList | File[] | null, items: DropItem[] = []) {
@@ -584,10 +619,14 @@ export function useHost(launchKey: string | null) {
     importFiles.value = selection
   }
 
-  function importCopy() {
+  function importCopy(access?: AccountAccess) {
     const files = importFiles.value
     const profile = settings.value
-    if (!files.length || !profile || !canSaveResource()) return
+    if (panel.value !== 'import' || !files.length || !profile || !canSaveResource()) return
+    // Freeze the audience before copying. An account import must have an
+    // explicit choice, never a fallback to everyone after an async request.
+    if (profile.access === 'accounts' && (!access || (access.mode === 'selected' && !access.members?.length))) return
+    const scope = profile.access === 'accounts' ? copyAccountAccess(access) : undefined
     return run('import', async () => {
       // Resume at the first missing copy after an upload or save failure.
       for (const file of files.slice(importedPaths.value.length)) {
@@ -596,7 +635,11 @@ export function useHost(launchKey: string | null) {
         if (!isAbsolutePath(path)) throw new ControlError('无法确认副本路径，请重新导入。')
         importedPaths.value.push(path)
       }
-      const copies = files.map((file, i) => readOnlyFile(importedPaths.value[i], file.name))
+      const copies = files.map((file, i) => {
+        const copy = readOnlyFile(importedPaths.value[i], file.name)
+        if (scope) copy.accountAccess = copyAccountAccess(scope)
+        return copy
+      })
       const submitted = { ...profile, resources: [...profile.resources, ...copies] }
       const saved = await persist(submitted, copies[0])
       if (saved) return rememberAddition(profile, submitted, saved, `已添加 ${copies.length} 个文件副本。`)
@@ -790,9 +833,9 @@ export function useHost(launchKey: string | null) {
 
   return {
     state, storage, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError: connectionAlert, expired, exited,
-    selected, item, pendingResource, sharePath, panel, editing, waitingForExit, stopStatus, interruptDisabled,
+    selected, item, pendingResource, pendingOriginal, sharePath, panel, editing, waitingForExit, stopStatus, interruptDisabled,
     acceptPending, ignorePending, offerImport, importCopy, importFiles, importFile, importedPath, notice, undoable, undoAddition,
-    refresh, open, discard, fail, switchAccess, selectResource, editResource, saveResource, setHost, setStorage,
+    refresh, open, discard, fail, switchAccess, selectResource, editResource, saveResource, saveAudience, staleSnapshot, setHost, setStorage,
     save, start, generateLink, stop, quit, toggleIntegration,
   }
 }

@@ -1266,6 +1266,139 @@ describe('本机控制中心', () => {
     expect(calls.some(call => call.endpoint.startsWith('accounts?'))).toBe(false)
   })
 
+  describe('账号共享的访问范围', () => {
+    const accounts = 'accounts?managementId=generation-1&page=1'
+    const accessKey = 'a'.repeat(32)
+    const page = { page: 1, total: 1, users: [{ id: 7, username: 'lin', displayName: '林岚', status: 'active', accessKey }] }
+    const selected = { mode: 'selected' as const, members: [accessKey] }
+
+    beforeEach(() => {
+      state.settings = server
+      state.managementId = 'generation-1'
+      server.revision = 'account-rev'
+      delayed[accounts] = Promise.resolve(Response.json(page))
+    })
+
+    it('拖入多个文件，在复制前指定账号，保存重试和整批撤销都不扩大受众', async () => {
+      state.running = true
+      const files = [new File(['a'], 'A & B.pdf'), new File(['b'], 'extra.txt')]
+      await openDesk()
+      await wrapper.get('main').trigger('drop', { dataTransfer: { files } })
+      const form = dialog('导入文件')
+      expect(form.text()).toContain('默认允许所有登录用户下载')
+      expect(radio('所有登录用户').element.checked).toBe(true)
+      expect(requests(accounts)).toHaveLength(0)
+      await press(radio('仅指定账号'))
+      expect(button('导入', form).element.disabled).toBe(true)
+      expect(calls.some(call => call.endpoint.startsWith('import?'))).toBe(false)
+      await form.get('[aria-label="可选账号"] input[type="checkbox"]').setValue(true)
+      await poll()
+      expect(form.get('[aria-label="已选账号"]').text()).toContain('林岚')
+      expect(form.text()).toContain('所选账号和管理员可下载本次导入的所有副本。')
+      const finishCopy = holdRequest('import?name=A%20%26%20B.pdf')
+      saveError = '保存失败'
+      await click('导入', form)
+      expect(radio('所有登录用户').element.closest('fieldset[disabled]')).not.toBeNull()
+      expect(button('取消', form).element.disabled).toBe(true)
+      finishCopy(Response.json({ path: '/data/copies/123.pdf' }))
+      await flushPromises()
+      const expected = [
+        { ...readOnlyFile('/data/copies/123.pdf', files[0].name), accountAccess: selected },
+        { ...readOnlyFile('/data/copies/456.txt', files[1].name), accountAccess: selected },
+      ]
+      expect(payload('save').resources.slice(1)).toEqual(expected)
+      expect(form.get('[aria-label="已选账号"]').text()).toContain('林岚')
+      expect(form.text()).not.toContain(accessKey)
+      saveError = ''
+      afterSave = () => { state.settings.revision = 'saved'; state.settings.resources.reverse() }
+      await click('重试导入', form)
+      expect(payload('save', 1)).toEqual(payload('save'))
+      expect(calls.filter(call => call.endpoint.startsWith('import?'))).toHaveLength(2)
+      expect(selectedName()).toBe(files[0].name)
+      for (const file of files) {
+        expect(row(file.name).text()).toContain('仅指定账号')
+        expect(row(file.name).find('.hd-link').exists()).toBe(false)
+      }
+      await click('撤销添加')
+      expect(payload('save', 2)).toMatchObject({ revision: 'saved', resources: server.resources })
+    })
+
+    it('点选文件也使用访问范围，明确使用默认范围时无需加载账号', async () => {
+      await openDesk()
+      const input = wrapper.get<HTMLInputElement>('[data-testid="host-import"]')
+      Object.defineProperty(input.element, 'files', { value: [new File(['x'], 'extra.txt')] })
+      await input.trigger('change')
+      expect(radio('所有登录用户').element.checked).toBe(true)
+      await click('导入', dialog('导入文件'))
+      expect(payload('save').resources[1].accountAccess).toEqual({ mode: 'all' })
+      expect(requests(accounts)).toHaveLength(0)
+    })
+
+    it.each(['更换服务', '切换访问方式', '更改设置'])('%s 后忽略迟到的选人列表，不把导入改为全员共享', async change => {
+      state.running = true
+      const finish = holdRequest(accounts)
+      await openDesk()
+      await wrapper.get('main').trigger('drop', { dataTransfer: { files: [new File(['x'], 'extra.txt')] } })
+      await press(radio('仅指定账号'))
+      if (change === '更换服务') state.managementId = 'generation-2'
+      else if (change === '切换访问方式') state.settings = { ...server, mode: 'quick', access: 'open' }
+      else server.revision = 'other'
+      await poll()
+      finish(Response.json(page))
+      await flushPromises()
+      const form = dialog('导入文件')
+      expect(form.get('[role="alert"]').text()).toContain('重新打开')
+      expect(form.find('.access-picker').exists()).toBe(false)
+      expect(button('导入', form).element.disabled).toBe(true)
+      expect(requests('import?name=extra.txt')).toHaveLength(0)
+      expect(requests('save')).toHaveLength(0)
+    })
+
+    it('已暂停的旧文件只改访问范围，账号加载失败时保留原选择，不打开路径或重新授权下载', async () => {
+      const original = { ...server.resources[0], disabled: true, allowDownload: false,
+        accountAccess: { mode: 'selected' as const, members: ['b'.repeat(32), accessKey] } }
+      server.resources[0] = original
+      delayed[accounts] = Promise.resolve(Response.json({ error: '加载失败' }, { status: 500 }))
+      await openDesk()
+      await click('更改访问范围', row(original.name))
+      const form = dialog('更改访问范围')
+      expect(form.text()).toContain('保存不会恢复共享')
+      expect(form.text()).toContain('恢复后仍沿用原来的上传和下载权限')
+      expect(form.text()).not.toContain('可下载')
+      expect(form.text()).toContain('账号加载失败，已保留原选择')
+      expect(form.find('textarea, [aria-label="共享类型"]').exists()).toBe(false)
+      expect(form.get('[aria-label="已选账号"]').findAll('button')).toHaveLength(2)
+      expect(button('应用', form).element.disabled).toBe(true)
+      delayed[accounts] = Promise.resolve(Response.json(page))
+      await click('重试', form)
+      await click('移除 不可用账号 1', form)
+      expect(form.get('[aria-label="已选账号"]').text()).toContain('林岚')
+      await click('应用', form)
+      expect(payload('save').resources).toEqual([{ ...original, accountAccess: selected }])
+      expect(row(original.name).text()).toContain('已暂停')
+      expect(requests('pick')).toHaveLength(0)
+      expect(requests('reveal')).toHaveLength(0)
+      expect(requests('start')).toHaveLength(0)
+    })
+
+    it('暂停的文件夹可明确改回所有登录用户，保存后仍需单独恢复', async () => {
+      const original: Resource = { ...server.resources[0], type: 'directory', name: '档案', path: '/home/档案',
+        disabled: true, allowUpload: true, allowDownload: false, accountAccess: selected }
+      server.resources[0] = original
+      await openDesk()
+      await click('更改访问范围', row('档案'))
+      await click('移除 林岚 (@lin)')
+      expect(button('应用').element.disabled).toBe(true)
+      await press(radio('所有登录用户'))
+      await click('应用')
+      const updated = { ...original, accountAccess: { mode: 'all' } }
+      expect(payload('save').resources).toEqual([updated])
+      expect(resourceSwitch('档案').element.checked).toBe(false)
+      await press(resourceSwitch('档案'))
+      expect(payload('save', 1).resources).toEqual([{ ...updated, disabled: false }])
+    })
+  })
+
   it('共享未启动时不提示重启；账号模式移除仍会撤销该项已有的链接', async () => {
     state.settings = server
     await openDesk()
@@ -1657,6 +1790,7 @@ describe('本机控制中心', () => {
     await input.trigger('change')
     expect(dialog('导入文件').text()).toContain(file.name)
     expect(dialog('导入文件').text()).toContain(extra.name)
+    expect(dialog('导入文件').find('.access-picker').exists()).toBe(false)
     const endpoint = 'import?name=A%20%26%20B.pdf'
     expect(requests(endpoint)).toHaveLength(0)
     expect(requests('import?name=extra.txt')).toHaveLength(0)
@@ -1813,6 +1947,7 @@ describe('本机控制中心', () => {
       expect(scrolled[0]).toBe(row('notes.txt').element)
       expect(document.activeElement).toBe(button('notes.txt').element)
       expect(resourceSwitch('notes.txt').element.checked).toBe(false)
+      expect(row('notes.txt').find('[aria-label="更改访问范围"]').exists()).toBe(false)
       expect(requests('save')).toHaveLength(0)
       expect(wrapper.find('[aria-label="待分享文件"]').exists()).toBe(false)
       await press(resourceSwitch('notes.txt'))
@@ -1832,6 +1967,7 @@ describe('本机控制中心', () => {
       const scrolled = trackRows()
       await click('在列表中查看')
       expect(search().element.value).toBe(' /HOME/seR ')
+      expect(wrapper.find('dialog').exists()).toBe(false)
       expect(selectedName()).toBe('server.txt')
       expect(scrolled[0]).toBe(row('server.txt').element)
       expect(requests('save')).toHaveLength(0)
@@ -1859,10 +1995,15 @@ describe('本机控制中心', () => {
       expect(button('添加到共享文件').element).not.toBe(add.element)
     })
 
-    it('右键新增说明原文件和重启影响；失败不定位，重试成功后才清除遮挡筛选', async () => {
+    it('右键原件在首次保存前指定账号，失败保留选择，成功后才清除待处理并定位', async () => {
       state.running = true
       state.settings = server
+      server.revision = 'original-v1'
       system.pendingFile = '/home/new.txt'
+      const accessKey = 'a'.repeat(32)
+      delayed['accounts?managementId=generation-1&page=1'] = Promise.resolve(Response.json({
+        page: 1, total: 1, users: [{ id: 7, username: 'lin', displayName: '林岚', status: 'active', accessKey }],
+      }))
       await openDesk()
       const add = button('添加到共享文件')
       const description = banner().get(`#${add.attributes('aria-describedby')}`).text()
@@ -1870,16 +2011,69 @@ describe('本机控制中心', () => {
       expect(description).toContain('共享服务将重启')
       await search().setValue('server')
       const scrolled = trackRows()
-      saveError = '保存失败'
       await press(add)
+      const form = dialog('共享原文件')
+      expect(form.get('strong').text()).toBe('new.txt')
+      expect(form.get('.hd-path').text()).toBe('/home/new.txt')
+      expect(form.text()).toContain('直接共享原文件，不另存副本。')
+      expect(form.text()).toContain('共享服务将重启')
+      expect(radio('所有登录用户').element.checked).toBe(true)
+      await press(radio('仅指定账号'))
+      expect(button('确认添加', form).element.disabled).toBe(true)
+      expect(requests('save')).toHaveLength(0)
+      await form.get('[aria-label="可选账号"] input[type="checkbox"]').setValue(true)
+      expect(form.text()).toContain('所选账号和管理员可下载。')
+      saveError = '保存失败'
+      await click('确认添加', form)
+      const file = { ...readOnlyFile('/home/new.txt'), accountAccess: { mode: 'selected', members: [accessKey] } }
+      expect(payload('save').resources).toEqual([...server.resources, file])
+      expect(form.get('[role="alert"]').text()).toBe(saveError)
+      expect(form.get('[aria-label="已选账号"]').text()).toContain('林岚')
       expect(search().element.value).toBe('server')
       expect(scrolled).toHaveLength(0)
       expect(banner().text()).toContain('/home/new.txt')
       saveError = ''
-      await click('添加到共享文件')
+      await click('确认添加', form)
+      expect(payload('save', 1)).toEqual(payload('save'))
+      expect(wrapper.find('[aria-label="待分享文件"]').exists()).toBe(false)
+      expect(calls.some(call => call.endpoint.startsWith('import?'))).toBe(false)
       expect(search().element.value).toBe('')
       expect(scrolled[0]).toBe(row('new.txt').element)
       expect(selectedName()).toBe('new.txt')
+      expect(row('new.txt').find('.hd-link').exists()).toBe(false)
+    })
+
+    it('右键原件取消后仍可处理，跨代旧按钮不能代为确认，未开启共享时可明确选全员', async () => {
+      state.settings = server
+      state.managementId = 'local-1'
+      system.pendingFile = 'C:\\Work\\报告 2.pdf'
+      await openDesk()
+      const old = button('添加到共享文件')
+      await press(old)
+      await click('取消', dialog('共享原文件'))
+      expect(banner().text()).toContain('报告 2.pdf')
+      state.managementId = 'local-2'
+      await poll()
+      expect(old.element.isConnected).toBe(false)
+      await old.trigger('click')
+      expect(wrapper.find('dialog').exists()).toBe(false)
+      await click('添加到共享文件')
+      const stale = dialog('共享原文件')
+      state.managementId = 'local-3'
+      await poll()
+      expect(stale.get('[role="alert"]').text()).toContain('重新打开')
+      expect(button('确认添加', stale).element.disabled).toBe(true)
+      await click('取消', stale)
+      expect(requests('save')).toHaveLength(0)
+      expect(requests('system')).toHaveLength(1)
+      await click('添加到共享文件')
+      const form = dialog('共享原文件')
+      expect(form.text()).not.toContain('重启')
+      expect(form.text()).toContain('默认允许所有登录用户下载')
+      await click('确认添加', form)
+      expect(payload('save').resources[1]).toEqual({ ...readOnlyFile('C:\\Work\\报告 2.pdf'), accountAccess: { mode: 'all' } })
+      expect(requests('start')).toHaveLength(0)
+      expect(wrapper.find('[aria-label="待分享文件"]').exists()).toBe(false)
     })
 
     it('添加别名路径后按同次回执定位规范路径，撤销只移除新增项', async () => {

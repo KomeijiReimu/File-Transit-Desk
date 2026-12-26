@@ -348,6 +348,56 @@ describe('本机控制状态', () => {
     expect(host.error.value).toContain('重新打开')
   })
 
+  it('账号导入先校验受众再复制，复制期间修改选择或重复提交不能改变首批授权', async () => {
+    live.settings = accounts
+    await connect()
+    host.offerImport([new File(['a'], 'A'), new File(['b'], 'B')])
+    await host.importCopy()
+    await host.importCopy({ mode: 'selected', members: [] })
+    expect(calls.some(call => call.endpoint.startsWith('import?'))).toBe(false)
+    expect(requests('save')).toHaveLength(0)
+    const copy = vi.spyOn(control, 'importFile')
+      .mockResolvedValueOnce({ path: '/copies/A' })
+      .mockResolvedValueOnce({ path: '/copies/B' })
+    const scope = { mode: 'selected' as const, members: ['alice'] }
+    const pending = host.importCopy(scope)
+    scope.members[0] = 'bob'
+    await host.importCopy({ mode: 'all' })
+    const added = await pending
+    expect(copy).toHaveBeenCalledTimes(2)
+    expect(requests('save')).toHaveLength(1)
+    expect(body('save').resources.slice(1)).toEqual(['A', 'B'].map(name => ({
+      ...readOnlyFile(`/copies/${name}`), accountAccess: { mode: 'selected', members: ['alice'] },
+    })))
+    expect(added?.map(resource => resource.name)).toEqual(['A', 'B'])
+  })
+
+  it('已暂停项和已选收件人的副本不能跨服务代次提交，不能误改其他访问方式', async () => {
+    accounts.resources[0].disabled = true
+    live.settings = accounts
+    await connect()
+    const selected = { mode: 'selected' as const, members: ['alice'] }
+    host.open('audience', 0)
+    live.managementId = 'second'
+    await host.refresh()
+    await host.saveAudience(selected)
+    expect(host.error.value).toContain('重新打开')
+    host.open()
+    host.offerImport([new File(['a'], 'A')])
+    live.managementId = 'third'
+    await host.refresh()
+    await host.importCopy(selected)
+    expect(host.error.value).toContain('重新打开')
+    host.open()
+    live.settings = { ...accounts, mode: 'quick', access: 'open' }
+    await host.refresh()
+    host.open('audience', 0)
+    expect(host.panel.value).toBeUndefined()
+    await host.saveAudience(selected)
+    expect(requests('save')).toHaveLength(0)
+    expect(requests('import?name=A')).toHaveLength(0)
+  })
+
   it('导入保存失败后重读已停服务，保留副本和表单，不能用新版本重复提交', async () => {
     live.settings.revision = 'before'
     await connect()
@@ -575,6 +625,44 @@ describe('本机控制状态', () => {
     expect(host.system.value?.pendingFile).toBe('/one')
     expect(requests('system')).toHaveLength(1)
     expect(host.undoable.value).toBeUndefined()
+  })
+
+  it('右键原件须核实选定的账号范围才消费待处理项；回读为全员时不认领', async () => {
+    live.settings = accounts
+    pendingFiles = ['/report', '/next']
+    await connect()
+    await host.acceptPending()
+    expect(host.panel.value).toBe('original')
+    await host.saveAudience({ mode: 'selected', members: [] })
+    host.ignorePending()
+    expect(requests('save')).toHaveLength(0)
+    vi.spyOn(control, 'save').mockImplementationOnce(async () => {
+      live.settings.resources.push({ ...readOnlyFile('/report'), id: 'other' })
+      return { ok: true, added: [{ inputPath: '/report', path: '/report', id: 'other' }] }
+    })
+    expect(await host.saveAudience({ mode: 'selected', members: ['alice'] })).toBeUndefined()
+    expect(host.selected.value).toBe(-1)
+    expect(host.undoable.value).toBeUndefined()
+    expect(host.system.value?.pendingFile).toBe('/report')
+    expect(requests('system')).toHaveLength(1)
+  })
+
+  it('原件待确认时被另一窗口添为暂停项，不重复添加、恢复或改访问范围', async () => {
+    live.settings = accounts
+    pendingFiles = ['/report', '/next']
+    await connect()
+    await host.acceptPending()
+    accounts.resources.push({ ...readOnlyFile('/report'), id: 'other', disabled: true })
+    await host.refresh()
+    await host.saveAudience({ mode: 'all' })
+    expect(host.error.value).toContain('重新打开')
+    expect(host.system.value?.pendingFile).toBe('/report')
+    host.open()
+    const found = await host.acceptPending()
+    await flushPromises()
+    expect(found?.[0]).toMatchObject({ id: 'other', disabled: true })
+    expect(host.system.value?.pendingFile).toBe('/next')
+    expect(requests('save')).toHaveLength(0)
   })
 
   it('系统发送的文件依次处理，停止等待时快速刷新', async () => {

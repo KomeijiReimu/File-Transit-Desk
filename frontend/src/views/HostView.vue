@@ -6,6 +6,7 @@ import LightField from '@/design-system/LightField.vue'
 import ThemeSwitch from '@/design-system/ThemeSwitch.vue'
 import FileGlyph from '@/features/files/FileGlyph.vue'
 import HostAccess from '@/features/host/HostAccess.vue'
+import HostAudienceDialog from '@/features/host/HostAudienceDialog.vue'
 import HostDialog from '@/features/host/HostDialog.vue'
 import HostIcon from '@/features/host/HostIcon.vue'
 import HostLink from '@/features/host/HostLink.vue'
@@ -18,14 +19,13 @@ import StoragePanel from '@/features/host/StoragePanel.vue'
 import { control, takeLaunchKey, type Resource } from '@/features/host/control'
 import { boundOrigin, isLoopback, localOrigin, permissionLabel, resourceNotice, shareKind } from '@/features/host/sharing'
 import { useHost } from '@/features/host/useHost'
-import { formatBytes } from '@/utils'
 import '@/features/host/host.css'
 
 const {
   state, storage, settings, system, pending, locked, busy, hasDrafts, error, connectionError, expired, exited,
-  selected, item, pendingResource, sharePath, panel, editing, waitingForExit, stopStatus, interruptDisabled, acceptPending, ignorePending, offerImport,
+  selected, item, pendingResource, pendingOriginal, sharePath, panel, editing, waitingForExit, stopStatus, interruptDisabled, acceptPending, ignorePending, offerImport,
   importCopy, importFiles, importedPath, notice, undoable, undoAddition, refresh, open, fail, switchAccess, selectResource,
-  saveResource, setStorage, save, start, generateLink, stop, quit, toggleIntegration,
+  saveResource, saveAudience, staleSnapshot, setStorage, save, start, generateLink, stop, quit, toggleIntegration,
 } = useHost(takeLaunchKey())
 const router = inject(routerKey, null)
 if (router?.currentRoute.value.hash.startsWith('#key=')) void router.replace({ hash: '', query: router.currentRoute.value.query })
@@ -198,9 +198,9 @@ async function closeTransfers() {
             </small>
           </div>
           <div class="hd-actions">
-            <button type="button" class="hd-button" :disabled="!!pending" @click="ignorePending">忽略</button>
-            <button :key="JSON.stringify([state.settings.mode, system.pendingFile, pendingResource?.id ?? null])"
-              type="button" class="hd-primary" aria-describedby="hd-pending-hint" :disabled="busy || locked" @click="confirmPending">{{ pendingResource ? '在列表中查看' : '添加到共享文件' }}</button>
+            <button type="button" class="hd-button" :disabled="!!pending || !!panel" @click="ignorePending">忽略</button>
+            <button :key="JSON.stringify([state.managementId, state.settings.mode, state.settings.access, state.settings.revision, system.pendingFile, pendingResource?.id])"
+              type="button" class="hd-primary" aria-describedby="hd-pending-hint" :disabled="busy || locked || !!panel" @click="confirmPending">{{ pendingResource ? '在列表中查看' : '添加到共享文件' }}</button>
           </div>
         </section>
         <div v-if="notice" class="hd-banner" role="status">
@@ -250,6 +250,7 @@ async function closeTransfers() {
                   <button v-if="state.running && shareKind(resource)" class="hd-icon-button hd-link" type="button" :aria-label="resource.type === 'file' ? '生成下载链接' : '生成收件链接'"
                     :aria-describedby="`hd-item-${index}`" :title="resource.type === 'file' ? '生成下载链接' : '生成收件链接'" :disabled="busy || locked || !origin" @click="openLink(index)"><AppIcon name="link" :size="18" /></button>
                   <button v-if="!resource.disabled" class="hd-icon-button" type="button" :aria-describedby="`hd-item-${index}`" aria-label="编辑" title="编辑" :disabled="busy || locked" @click="open('edit', index)"><HostIcon name="edit" :size="17" /></button>
+                  <button v-else-if="settings.access === 'accounts'" class="hd-icon-button" type="button" :aria-describedby="`hd-item-${index}`" aria-label="更改访问范围" title="更改访问范围" :disabled="busy || locked" @click="open('audience', index)"><AppIcon name="users" :size="17" /></button>
                   <button class="hd-icon-button hd-remove" type="button" :aria-describedby="`hd-item-${index}`" aria-label="移除" title="移除" :disabled="busy || locked" @click="open('remove', index)"><AppIcon name="trash" :size="17" /></button>
                 </div>
                 <button v-if="selected === index && !resource.disabled" class="hd-inline hd-reveal" type="button" :disabled="busy || locked" @click="reveal(resource)">
@@ -286,17 +287,10 @@ async function closeTransfers() {
         <HostManagement v-else-if="managed" :key="managed" :page="managed" :state="state" :blocked="blocked" @close="open()" @settings="openSettings(true)" @fail="fail" />
         <HostLink v-else-if="panel === 'link' && item" :item="item" :origin="origin" :path="sharePath" :generate="generateLink" :pending="!!pending" :error="error || blocked" @close="open()" />
         <ReleaseCheck v-else-if="panel === 'update'" :version="system?.version" @close="open()" />
-        <HostDialog v-else-if="panel === 'import'" title="导入文件" :pending="!!pending" @close="open()">
-          <ul class="hd-import-list"><li v-for="(file, i) in importFiles" :key="i">{{ file.name }} <small>{{ formatBytes(file.size) }}</small></li></ul>
-          <p v-if="importedPath">已创建的副本会保留，重试时无需重复复制。</p>
-          <p v-else>在数据目录中保存 {{ importFiles.length }} 个文件的副本，约占 {{ formatBytes(importFiles.reduce((n, file) => n + file.size, 0)) }}。共享的是副本。</p>
-          <p v-if="additionImpact">{{ additionImpact }}</p>
-          <p v-if="error || blocked" class="hd-error" role="alert">{{ error || blocked }}</p>
-          <div class="hd-actions">
-            <button class="hd-button" type="button" :disabled="!!pending" data-initial-focus @click="open()">取消</button>
-            <button class="hd-primary" type="button" :disabled="busy || locked" @click="locateResources(importCopy())">{{ pending ? '正在导入…' : error || importedPath ? '重试导入' : '导入' }}</button>
-          </div>
-        </HostDialog>
+        <HostAudienceDialog v-else-if="panel === 'import' || panel === 'audience' || panel === 'original'" :key="panel" :state="state"
+          :resource="pendingOriginal ?? settings.resources[editing]" :files="importFiles" :copied="!!importedPath" :pending="!!pending"
+          :problem="error" :blocked="blocked" :stale="staleSnapshot()" @close="open()"
+          @import="locateResources(importCopy($event))" @apply="locateResources(saveAudience($event))" />
         <HostDialog v-else-if="resourceAction || panel === 'stop'" :title="resourceAction?.title ?? '停止共享？'" :pending="!!pending" @close="open()">
           <template v-if="resourceAction">
             <p>{{ resourceAction.text }}</p>
