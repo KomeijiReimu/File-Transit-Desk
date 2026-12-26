@@ -25,6 +25,7 @@ type State struct {
 	Settings        Settings `json:"settings"`
 	Running         bool     `json:"running"`
 	Stopping        bool     `json:"stopping"`
+	Exiting         bool     `json:"exiting,omitempty"`
 	Addresses       []string `json:"addresses"`
 	Interfaces      []string `json:"interfaces"`
 	Inbox           string   `json:"inbox"`
@@ -116,6 +117,9 @@ func (c *Controller) State() State {
 	s := State{Settings: settings, Interfaces: interfaces, Addresses: []string{}, Inbox: c.inbox(c.mode),
 		AdminConfigured: c.adminConfigured(), GuestEnabled: guest}
 	s.ManagementID = c.managementIDLocked()
+	// Close is irreversible, unlike Stop. An operator can reopen the control
+	// window or lose the quit response while the same transfer is draining.
+	s.Exiting = c.closed
 	if err := errors.Join(c.lastErr, c.profileErr, c.serviceErr); err != nil {
 		s.Error = err.Error()
 	}

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 import { password, scratch, withDesktop } from './desktop.mjs'
 import { adminUsername, button, checkUndoAddition, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, savePrivateFile, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
@@ -488,7 +489,76 @@ async function escalateStop(page, panel, progress, upload, inbox, fileSize, befo
   }
 }
 
-async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false, stopFault } = {}) {
+// Quit blocks on the partial upload. Forward the UI's one real command, then
+// drop the browser's connection only once the host has stopped admission.
+async function losePendingQuit(page, origin, panel, progress, waitForExit) {
+  const api = new URL('/control/api/', page.url()).href
+  const quit = api + 'quit', force = api + 'stop-now'
+  const result = report.at(-1).quitReadback = { quitPosts: 0, interrupts: 0 }
+  const ready = async signal => {
+    const res = await fetch(origin + '/api/health/ready', { redirect: 'error', signal })
+    const body = await res.json()
+    assert(res.status === 200 && body.ready === true || res.status === 503 && body.ready === false)
+    return body.ready
+  }
+  await button(panel, '关闭').click()
+  await button(page, '退出程序').click()
+  assert(await ready(AbortSignal.timeout(3000)))
+  const drop = Promise.withResolvers()
+  const upstream = Promise.withResolvers()
+  page.on('request', req => {
+    if (req.method() === 'POST' && req.url() === force) result.interrupts++
+  })
+  await page.route(quit, async route => {
+    if (++result.quitPosts === 1 && route.request().method() === 'POST') {
+      upstream.resolve(route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 25_000 }).catch(() => null))
+      await drop.promise
+    }
+    await route.abort('failed')
+  })
+  try {
+    await Promise.all([page.waitForRequest(quit), button(dialog(page, '退出文件传输台？'), '确认退出').click()])
+    const limit = AbortSignal.timeout(5000)
+    while (await ready(limit)) await delay(40, undefined, { signal: limit })
+    const [lost, read] = await Promise.all([
+      page.waitForEvent('requestfailed', req => req.url() === quit),
+      page.waitForRequest(api + 'state'),
+      drop.resolve(),
+    ])
+    const response = await read.response()
+    assert(lost.failure() && response?.ok())
+    const state = await response.json()
+    assert(state.exiting === true && state.stopping && state.waitingForTransfers && state.active === 1)
+    result.acceptedBeforeDisconnect = true
+    const waiting = page.getByTestId('host-draining').filter({ hasText: /^正在等待传输完成$/ })
+    await waiting.waitFor()
+    await progress.waitFor()
+    assert(await button(panel, '取消此项传输').isEnabled())
+    await button(panel, '立即停止并退出').waitFor()
+    await button(panel, '关闭').click()
+    await waiting.waitFor()
+    assert(await button(page, '退出程序').isDisabled())
+    assert(await button(page, '立即停止并退出').isEnabled())
+    assert.equal(await page.getByText(/无法连接本机程序|程序已退出/).count(), 0)
+    await button(page, '传输').click()
+    await progress.waitFor()
+    await shot(page, 'control-quit-recovered')
+    assert.equal(result.interrupts, 0)
+    const [stop] = await Promise.all([page.waitForResponse(force), button(panel, '立即停止并退出').click()])
+    assert(stop.ok() && (await stop.json()).ok === true)
+    const final = await upstream.promise
+    assert(final?.ok() && (await final.json()).ok === true)
+    await final.dispose()
+    await waitForExit()
+    assert.equal(result.quitPosts, 1)
+    assert.equal(result.interrupts, 1)
+    result.cleanExit = true
+  } finally {
+    drop.resolve()
+  }
+}
+
+async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false, stopFault, waitForExit } = {}) {
   const before = await readdir(inbox)
   const fileName = quitting ? 'cancel-during-quit.txt' : 'cancel-me.txt'
   const fileSize = 1024 * 1024
@@ -520,6 +590,14 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
     await progress.waitFor()
     const cancelFile = button(transfer, '取消此项传输')
     assert.equal(await cancelFile.evaluate(el => document.getElementById(el.getAttribute('aria-describedby'))?.textContent), fileName)
+    if (stopFault === 'quit') {
+      await losePendingQuit(page, origin, panel, progress, waitForExit)
+      await closed
+      assert(!deadline.aborted)
+      assert.deepEqual(await readdir(inbox), before)
+      report.at(-1).quitReadback.inboxRestored = true
+      return
+    }
     if (stopFault) {
       await escalateStop(page, panel, progress, upload, inbox, fileSize, before, stopFault === 'reply')
       await closed
@@ -1756,9 +1834,10 @@ async function run() {
     for (const [name, stopFault] of [
       ['Desktop: retry a lost stop command while draining a real upload', 'request'],
       ['Desktop: recover after losing the reply to an accepted immediate stop', 'reply'],
+      ['Desktop: recover exit intent after disconnecting during an accepted quit', 'quit'],
     ]) {
       try {
-        await step(name, () => withDesktop(async (control, root) => {
+        await step(name, () => withDesktop(async (control, root, _restart, waitForExit) => {
           const page = await newPage(browser)
           try {
             const desk = await connectDesk(page, control, root)
@@ -1768,9 +1847,10 @@ async function run() {
             const bytes = Buffer.from('Previous delivery\n先前已收件\n')
             await writeFile(previous, bytes, { flag: 'wx' })
             const path = await inboxLink(page, desk.origin, '收件箱')
-            await cancelInboxTransfer(page, desk.origin, path, desk.inbox, { stopFault })
+            await cancelInboxTransfer(page, desk.origin, path, desk.inbox, { stopFault, waitForExit })
             assert.deepEqual(await readFile(previous), bytes)
-            report.at(-1).stopEscalation.previousMatchedBytes = bytes.length
+            const result = stopFault === 'quit' ? report.at(-1).quitReadback : report.at(-1).stopEscalation
+            result.previousMatchedBytes = bytes.length
           } finally {
             await page.close()
           }

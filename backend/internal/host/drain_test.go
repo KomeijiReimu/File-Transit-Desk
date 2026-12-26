@@ -259,7 +259,7 @@ func TestStopNowUpgradesStalledUpload(t *testing.T) {
 	if err := c.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	if state := c.State(); !state.Stopping || !state.WaitingForTransfers || state.Active != 1 || r.store.DB.Ping() != nil {
+	if state := c.State(); state.Exiting || !state.Stopping || !state.WaitingForTransfers || state.Active != 1 || r.store.DB.Ping() != nil {
 		t.Fatalf("lost upload during graceful stop: %+v", state)
 	}
 	started := time.Now()
@@ -281,4 +281,10 @@ func TestStopNowUpgradesStalledUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	request(t, c, "GET", "/api/health", "", 200)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if state := c.State(); !state.Exiting || state.Running || state.Stopping {
+		t.Fatal("closed host must not offer a restart after draining")
+	}
 }

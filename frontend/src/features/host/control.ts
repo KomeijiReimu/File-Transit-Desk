@@ -50,6 +50,7 @@ export interface HostState {
   settings: Settings
   running: boolean
   stopping: boolean
+  exiting?: boolean
   waitingForTransfers?: boolean
   addresses: string[]
   interfaces: string[]

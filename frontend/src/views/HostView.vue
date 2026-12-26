@@ -64,7 +64,7 @@ const resourceAction = computed(() => {
 const addresses = computed(() => [...new Set((state.value?.addresses || []).map(localOrigin).filter(Boolean))])
 const origin = computed(() => {
   const current = state.value
-  if (!current?.running || current.stopping || connectionError.value || pending.value === 'quit') return ''
+  if (!current?.running || locked.value || connectionError.value || pending.value === 'quit') return ''
   const candidates = addresses.value
   if (candidates.includes(preferred.value)) return preferred.value
   return boundOrigin(current.settings, candidates) || candidates.find(addr => !isLoopback(addr)) || candidates[0] || ''
@@ -198,7 +198,7 @@ async function closeTransfers() {
             </small>
           </div>
           <div class="hd-actions">
-            <button type="button" class="hd-button" :disabled="!!pending || !!panel" @click="ignorePending">忽略</button>
+            <button type="button" class="hd-button" :disabled="!!pending || !!panel || waitingForExit" @click="ignorePending">忽略</button>
             <button :key="JSON.stringify([state.managementId, state.settings.mode, state.settings.access, state.settings.revision, system.pendingFile, pendingResource?.id])"
               type="button" class="hd-primary" aria-describedby="hd-pending-hint" :disabled="busy || locked || !!panel" @click="confirmPending">{{ pendingResource ? '在列表中查看' : '添加到共享文件' }}</button>
           </div>

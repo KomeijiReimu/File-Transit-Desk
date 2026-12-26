@@ -20,6 +20,7 @@ const drainDelays = [60, 120, 250, 500]
 const staleForm = '设置已更改，请关闭后重新打开再保存。'
 const unconfirmedLink = '未能确认临时链接是否已创建。请先到主界面底部的「链接」中查看，以免重复创建。'
 const retryStop = '未能确认立即停止。请重试。'
+const retryQuit = '未能确认退出。请重试。'
 
 function isWaiting(current?: HostState) {
   return current?.stopping && current.active > 0 && current.waitingForTransfers === true
@@ -92,17 +93,21 @@ export function useHost(launchKey: string | null) {
     const added = lastAddition.value
     return added && added.message === notice.value && state.value?.settings.revision === added.revision ? added : undefined
   })
-  const locked = computed(() => Boolean(state.value?.stopping))
-  const busy = computed(() => Boolean(pending.value || connectionError.value))
-  const quitAttempt = ref<{ interrupting: boolean }>()
-  const waitingForExit = computed(() => !!quitAttempt.value && Boolean(state.value?.running || locked.value))
+  const locked = computed(() => Boolean(state.value?.stopping || state.value?.exiting))
+  const busy = computed(() => Boolean(pending.value || connectionError.value || state.value?.exiting))
+  const quitInFlight = ref(false)
+  const exitInterrupt = shallowRef<symbol>()
+  // A snapshot can confirm an exit in progress, never completion of /quit.
+  const waitingForExit = computed(() => Boolean(state.value?.exiting
+    || (pending.value === 'quit' && (state.value?.running || locked.value))))
   const stopIntent = ref<'wait' | 'interrupt' | 'unknown'>()
-  let checkLostStop = false
-  const interruptDisabled = computed(() => (busy.value && !waitingForExit.value)
-    || !!quitAttempt.value?.interrupting || stopIntent.value === 'interrupt')
+  let lostCommand: 'stop-now' | 'quit' | undefined
+  const interruptDisabled = computed(() => Boolean(connectionError.value || (pending.value && !quitInFlight.value)
+    || (state.value?.exiting && !state.value.stopping) || exitInterrupt.value || stopIntent.value === 'interrupt'))
   const stopStatus = computed(() => {
     if (connectionError.value || stopIntent.value === 'unknown') return '暂时无法确认停止进度'
-    const interrupting = pending.value === 'stop-now' || quitAttempt.value?.interrupting || stopIntent.value === 'interrupt'
+    if (state.value?.exiting && !state.value.stopping) return '正在退出'
+    const interrupting = pending.value === 'stop-now' || exitInterrupt.value || stopIntent.value === 'interrupt'
     const waiting = stopIntent.value === 'wait' || isWaiting(state.value)
     return !interrupting && waiting ? '正在等待传输完成' : '正在停止共享'
   })
@@ -183,7 +188,7 @@ export function useHost(launchKey: string | null) {
   }
 
   function confirmedTarget(intent: ShareIntent, current?: HostState) {
-    if (current !== state.value || !current?.running || current.stopping || dirty.value) return
+    if (current !== state.value || !current?.running || locked.value || dirty.value) return
     if (!intent.managementId || intent.managementId !== current.managementId || intent.access !== current.settings.access) return
     const { resources, host, port } = current.settings
     if (intent.host !== host || intent.port !== port || !intent.resource.id || intent.resource.disabled) return
@@ -228,7 +233,7 @@ export function useHost(launchKey: string | null) {
   // Reading system consumes the next shell request. Don't fetch a second one
   // while a file awaits a decision, and never abort it when pausing state polls.
   async function readSystem() {
-    if (readingSystem || system.value?.pendingFile || !state.value || lifetime.signal.aborted) return
+    if (readingSystem || system.value?.pendingFile || !state.value || state.value.exiting || lifetime.signal.aborted) return
     readingSystem = true
     try {
       const next = await control.system(lifetime.signal)
@@ -262,13 +267,18 @@ export function useHost(launchKey: string | null) {
       const last = state.value
       const previous = last?.settings
       const replaced = last?.running && last.managementId !== next.managementId
-      if (panel.value === 'stop' && (!next.running || replaced)) closePanel()
+      // A concurrent stop-now can outlive the quit response it accompanied.
+      if (!next.exiting) exitInterrupt.value = undefined
+      if ((panel.value === 'stop' && (!next.running || replaced)) || (panel.value === 'quit' && next.exiting)) closePanel()
       // Draining snapshots have no management ID. The new state only tells
       // us whether a retry is useful now, not what the lost request did.
       const canRetryStop = isWaiting(next) || panel.value === 'stop'
-      if (checkLostStop && canRetryStop && !error.value && !next.error) error.value = retryStop
-      else if (error.value === retryStop && !canRetryStop) error.value = ''
-      checkLostStop = false
+      if ((error.value === retryStop && !canRetryStop) || (error.value === retryQuit && next.exiting)) error.value = ''
+      if (!error.value && !next.error) {
+        if (lostCommand === 'stop-now' && canRetryStop) error.value = retryStop
+        if (lostCommand === 'quit' && !next.exiting) error.value = retryQuit
+      }
+      lostCommand = undefined
       // Only an acknowledged interruption outranks a late waiting snapshot.
       if (!next.stopping || stopIntent.value !== 'interrupt' || (next.managementId && next.managementId !== last?.managementId)) {
         stopIntent.value = undefined
@@ -342,7 +352,8 @@ export function useHost(launchKey: string | null) {
   }
 
   async function run<T>(action: Action, operation: () => Promise<T>) {
-    if (busy.value || lifetime.signal.aborted || exited.value) return
+    if (lifetime.signal.aborted || exited.value) return
+    if (action === 'stop-now' ? interruptDisabled.value : busy.value) return
     if (!state.value && !(storage.value && (action === 'storage' || action === 'quit'))) return
     pause()
     pending.value = action
@@ -350,14 +361,14 @@ export function useHost(launchKey: string | null) {
     try {
       return await operation()
     } catch (reason) {
-      if (action === 'quit') panel.value = undefined
       if ((action === 'stop-now' || action === 'stop' || action === 'quit') && stopIntent.value !== 'interrupt') {
         stopIntent.value = 'unknown'
       }
-      checkLostStop = action === 'stop-now' && reason instanceof TypeError
+      lostCommand = state.value && (action === 'stop-now' || action === 'quit') && !(reason instanceof ControlError) ? action : undefined
       // A successful state read clears the outage, not an unrelated action error.
-      fail(reason, checkLostStop)
+      fail(reason, !!lostCommand)
       if (state.value && ['start', 'stop', 'stop-now', 'link', 'quit', 'save', 'import'].includes(action)) await readState()
+      if (action === 'quit' && !state.value?.exiting) closePanel()
     } finally {
       pending.value = undefined
       schedule()
@@ -393,8 +404,9 @@ export function useHost(launchKey: string | null) {
 
   function reset() {
     closePanel()
+    exitInterrupt.value = undefined
     stopIntent.value = undefined
-    checkLostStop = false
+    lostCommand = undefined
     preview.value = undefined
     delete drafts.quick
     delete drafts.server
@@ -416,7 +428,7 @@ export function useHost(launchKey: string | null) {
   }
 
   function open(next?: Panel, index = -1) {
-    if (pending.value && !(waitingForExit.value && (!next || next === 'transfers'))) return
+    if ((pending.value || state.value?.exiting) && !(waitingForExit.value && (!next || next === 'transfers'))) return
     if (locked.value && next && !['stop', 'quit', 'transfers', 'update'].includes(next)) return
     const targetsResource = next === 'edit' || next === 'toggle' || next === 'remove' || next === 'audience'
     const changesResources = targetsResource || next === 'add' || next === 'add-folder' || next === 'import' || next === 'original'
@@ -564,7 +576,7 @@ export function useHost(launchKey: string | null) {
   }
 
   function ignorePending() {
-    if (pending.value || panel.value) return
+    if (pending.value || panel.value || state.value?.exiting) return
     if (system.value) system.value = { ...system.value, pendingFile: undefined }
     void readSystem()
   }
@@ -686,7 +698,7 @@ export function useHost(launchKey: string | null) {
     }
     return run('save', async () => {
       const saved = (await persist(request, item.value))?.state
-      if (!andStart || !saved || saved.running || saved.stopping || saved.settings.access !== request.access) return
+      if (!andStart || !saved || saved.running || locked.value || saved.settings.access !== request.access) return
       await startService()
     })
   }
@@ -750,29 +762,28 @@ export function useHost(launchKey: string | null) {
   // Quit holds the command slot until draining finishes. Escalation must not
   // replace that pending action or take away the transfer controls.
   async function interruptExit() {
-    const attempt = quitAttempt.value
-    if (!attempt) return
-    attempt.interrupting = true
+    const attempt = exitInterrupt.value = Symbol()
     stopIntent.value = undefined
     error.value = ''
     try {
       await control.command('stop-now', lifetime.signal)
-      if (quitAttempt.value === attempt) stopIntent.value = 'interrupt'
+      if (exitInterrupt.value === attempt) stopIntent.value = 'interrupt'
     } catch (reason) {
-      if (quitAttempt.value !== attempt || lifetime.signal.aborted) return
+      if (exitInterrupt.value !== attempt || lifetime.signal.aborted) return
       // The interruption may have taken effect even if its reply was lost.
       // Quit suspends state polling, so the previous wait is no longer evidence.
       stopIntent.value = 'unknown'
       fail(reason instanceof ControlError ? reason : new ControlError(retryStop))
     } finally {
-      attempt.interrupting = false
+      if (exitInterrupt.value === attempt) exitInterrupt.value = undefined
     }
   }
 
   function stop(now = false) {
-    if (now === true && interruptDisabled.value) return
-    if (waitingForExit.value && now === true) return interruptExit()
-    if (busy.value || (locked.value && now !== true)) return
+    if (now === true) {
+      if (interruptDisabled.value) return
+      if (quitInFlight.value) return interruptExit()
+    } else if (busy.value || locked.value) return
     if (!locked.value && state.value?.active && panel.value !== 'stop') return open('stop')
     const action = now === true ? 'stop-now' : 'stop'
     return run(action, async () => {
@@ -791,14 +802,13 @@ export function useHost(launchKey: string | null) {
       // The active count is only a snapshot. Keep transfer controls available
       // until the server acknowledges that it has finished draining.
       link.value = undefined
-      quitAttempt.value = { interrupting: false }
+      quitInFlight.value = true
       panel.value = waitingForExit.value ? 'transfers' : undefined
       if (state.value?.running && !locked.value) stopIntent.value = 'wait'
       try {
         await control.command('quit', lifetime.signal)
       } finally {
-        // A late stop-now response must not settle another quit's request.
-        quitAttempt.value = undefined
+        quitInFlight.value = false
       }
       if (lifetime.signal.aborted) return
       exited.value = true

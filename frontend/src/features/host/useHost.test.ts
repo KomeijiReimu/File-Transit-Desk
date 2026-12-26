@@ -750,4 +750,31 @@ describe('本机控制状态', () => {
     await leaving
     await expect(control.inbox()).rejects.toBeInstanceOf(SessionError)
   })
+
+  it('退出回执比并发强停先丢失，已发送的强停仍只执行一次，清理期间不能再次退出或开启共享', async () => {
+    live.active = 1
+    await connect()
+    let loseQuit!: (reason: Error) => void
+    let finishStop!: (value: Response) => void
+    const command = vi.spyOn(control, 'command')
+      .mockImplementationOnce(() => new Promise<Response>((_, reject) => { loseQuit = reject }))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finishStop = resolve }))
+    const leaving = host.quit()
+    const stopping = host.stop(true)
+    Object.assign(live, { running: false, stopping: true, exiting: true, waitingForTransfers: true, managementId: '' })
+    loseQuit(new TypeError('offline'))
+    await leaving
+    expect(host.interruptDisabled.value).toBe(true)
+    expect(host.stopStatus.value).toBe('正在停止共享')
+    await host.stop(true)
+    finishStop(Response.json({ ok: true }))
+    await stopping
+    await host.refresh()
+    expect(host.interruptDisabled.value).toBe(true)
+    Object.assign(live, { stopping: false, waitingForTransfers: false, active: 0 })
+    await host.refresh()
+    await Promise.all([host.quit(), host.start(), host.stop(true)])
+    expect(command.mock.calls.map(([name]) => name)).toEqual(['quit', 'stop-now'])
+    expect(host.exited.value).toBe(false)
+  })
 })

@@ -17,7 +17,8 @@ const props = defineProps<{
   origin: string
 }>()
 defineEmits<{ start: []; stop: []; select: [origin: string]; transmit: []; network: [] }>()
-const stopping = computed(() => props.state.stopping || ['quit', 'stop', 'stop-now'].includes(props.pending ?? ''))
+const exiting = computed(() => props.state.exiting || props.pending === 'quit')
+const stopping = computed(() => props.state.stopping || exiting.value || props.pending === 'stop' || props.pending === 'stop-now')
 const active = computed(() => props.state.running && !stopping.value && !props.disconnected)
 const local = computed(() => active.value ? isLoopback(props.origin) : !props.state.settings.autoHost && isLoopbackHost(props.state.settings.host))
 const noAddress = computed(() => active.value ? !props.origin : !props.state.interfaces?.some(ip => ip && !isLoopbackHost(ip)))
@@ -26,7 +27,7 @@ const canManage = computed(() => active.value && props.origin && props.state.set
 const showNetwork = computed(() => !props.disconnected && !stopping.value && (local.value || noAddress.value))
 const status = computed(() => {
   if (props.disconnected) return '连接中断'
-  if (props.pending === 'quit') return '正在退出'
+  if (exiting.value) return '正在退出'
   if (stopping.value) return '正在停止'
   if (props.pending === 'start') return '正在开启'
   return active.value ? '已开启' : '未开启'
@@ -87,7 +88,7 @@ const hint = computed(() => {
           </a>
         </div>
       </div>
-      <button v-if="state.stopping || pending === 'quit'" class="hd-button hd-main-action" type="button" @click="$emit('transmit')">查看传输</button>
+      <button v-if="state.stopping || exiting" class="hd-button hd-main-action" type="button" @click="$emit('transmit')">查看传输</button>
       <button v-else class="hd-main-action" :class="state.running ? 'hd-button hd-cancel' : 'hd-primary'" type="button"
         :aria-disabled="!!pending || disconnected" @click="!pending && !disconnected && (state.running ? $emit('stop') : $emit('start'))">
         <HostIcon :name="state.running ? 'stop' : 'power'" :size="20" />{{ state.running ? '停止共享' : '开启共享' }}

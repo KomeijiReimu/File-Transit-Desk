@@ -41,18 +41,21 @@ export async function withDesktop(run) {
       try { await exited } finally { clearTimeout(force) }
     }
   }
-  async function restartAfterQuit() {
+  async function waitForExit() {
     // The UI must have requested the exit. Never mask a stuck shutdown by
     // sending SIGTERM here; only failure cleanup may terminate the process.
     if (child.exitCode === null && child.signalCode === null) {
       await once(child, 'exit', { signal: AbortSignal.timeout(10_000) })
     }
     assert.equal(child.exitCode, 0)
+  }
+  async function restartAfterQuit() {
+    await waitForExit()
     return launch()
   }
   try {
     await mkdir(data)
-    return await run(await launch(), root, restartAfterQuit)
+    return await run(await launch(), root, restartAfterQuit, waitForExit)
   } finally {
     await close()
     await rm(root, { recursive: true, force: true })
