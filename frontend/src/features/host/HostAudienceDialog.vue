@@ -28,11 +28,7 @@ const title = paused ? '更改访问范围' : resource ? '共享原文件' : '�
 const loadPage = (page: number, signal: AbortSignal) => control.accounts(managementId, page, signal)
 const access = shallowRef(copyAccountAccess(resource?.accountAccess))
 const downloadScope = computed(() => access.value.mode === 'all' ? '默认允许所有登录用户下载' : '所选账号和管理员可下载')
-const change = computed(() => {
-  if (!paused) return ''
-  if (resource?.accountAccess?.mode !== 'selected' && access.value.mode === 'selected') return '所选账号和管理员'
-  return accessChange(resource?.accountAccess, access.value)
-})
+const change = computed(() => paused ? accessChange(resource?.accountAccess, access.value) : '')
 const disabled = computed(() => props.pending || !!props.blocked || props.stale)
 const canApply = computed(() => !disabled.value && (!paused || !!change.value)
   && (access.value.mode === 'all' || !!access.value.members?.length))
@@ -66,7 +62,7 @@ function confirm() {
       <p v-if="accountMode && !stale" class="hd-tip">{{ downloadScope }}本次导入的所有副本。</p>
     </template>
     <fieldset v-if="accountMode && !stale" :disabled="disabled">
-      <AccountAccessPicker :model-value="access" :load-page="loadPage" @update:model-value="select" />
+      <AccountAccessPicker :model-value="access" :load-page="loadPage" :admin-scope-explained="!paused || !!change" @update:model-value="select" />
     </fieldset>
     <p v-if="change && !stale" class="hd-tip" role="status">访问范围：{{ change }}。</p>
     <p v-if="impact && !stale">{{ impact }}</p>

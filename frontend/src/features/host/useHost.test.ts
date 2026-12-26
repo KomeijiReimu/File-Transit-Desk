@@ -437,6 +437,12 @@ describe('本机控制状态', () => {
     expect(body('save', 1)).toMatchObject({ revision: 'v1', resources: [edited, { id: 'b' }] })
   })
 
+  it('指定账号和管理员共享的文件不能签发公开链接', async () => {
+    const file = { ...readOnlyFile('/one'), accountAccess: { mode: 'selected' as const, members: ['lin'] } }
+    await expect(control.link(file, 'download', live.managementId)).rejects.toThrow('访问范围限于指定账号和管理员，不能创建公开链接。')
+    expect(requests('link')).toHaveLength(0)
+  })
+
   it('单独暂停和恢复共享会保留原有权限，不会连带提交未保存的设置', async () => {
     const directory = { ...live.settings.resources[0], type: 'directory' as const, allowUpload: true }
     live.settings.resources[0] = directory

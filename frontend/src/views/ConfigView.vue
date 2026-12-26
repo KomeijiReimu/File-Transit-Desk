@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { onBeforeRouteLeave } from 'vue-router'
 import { ApiError, api } from '@/api'
 import { authState } from '@/auth'
-import { authorizationChanges, copyAccountAccess, resourceDraft, resourceTypeLabel } from '@/features/settings/resource'
+import { accountScope, authorizationChanges, copyAccountAccess, resourceDraft, resourceTypeLabel } from '@/features/settings/resource'
 import AccountAccessPicker from '@/components/AccountAccessPicker.vue'
 import { hasInvalidPathCharacters, isResourcePathText, resourcePathError, resourcePathPasteError } from '@/utils/resourcePath'
 import AppIcon from '@/components/AppIcon.vue'
@@ -534,7 +534,7 @@ onBeforeUnmount(() => {
             <span class="pill" :class="resourceType(resource) === 'file' ? 'ok' : ''">{{ resourceTypeLabel(resource) }}</span>
           </div>
           <div class="pill-row">
-            <span class="pill">{{ resource.accountAccess?.mode === 'selected' ? `仅限指定账号（${resource.accountAccess.members?.length ?? 0}）` : '所有登录用户' }}</span>
+            <span class="pill">{{ accountScope(resource.accountAccess) }}</span>
             <span class="pill" :class="resource.allowDownload !== false && resource.canDownload !== false ? 'ok' : 'muted'">{{ resource.allowDownload !== false && resource.canDownload !== false ? '可下载' : '禁止下载' }}</span>
             <span class="pill" :class="resource.allowUpload || resource.canUpload ? 'ok' : 'muted'">{{ resource.allowUpload || resource.canUpload ? '可上传' : '禁止上传' }}</span>
           </div>
@@ -628,7 +628,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       :open="Boolean(pendingResource)"
       :title="`修改共享位置“${pendingResource?.payload.name}”？`"
-      :message="`保存后，此位置已有的分享链接和传输授权将失效，正在上传的任务将取消。${pendingResource?.payload.accountAccess?.mode === 'selected' ? '限制为指定账号后，不能创建公开链接，管理员仍可管理此位置。' : ''}`"
+      :message="`保存后，此位置已有的分享链接和传输授权将失效，正在上传的任务将取消。${pendingResource?.payload.accountAccess?.mode === 'selected' ? '此位置不能创建公开链接。' : ''}`"
       :detail="pendingResource?.detail"
       confirm-label="确认保存"
       cancel-label="继续编辑"

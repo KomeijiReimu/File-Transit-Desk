@@ -159,7 +159,8 @@ function apply() {
           <label><input v-model="download" type="checkbox" />允许下载</label>
         </div>
         <p v-else id="hd-file-hint" class="hd-tip">直接共享所选文件供下载，不另存副本。</p>
-        <AccountAccessPicker v-if="accountMode && managementId === state.managementId" v-model="accountAccess" :load-page="loadAccessPage" />
+        <AccountAccessPicker v-if="accountMode && managementId === state.managementId" v-model="accountAccess" :load-page="loadAccessPage"
+          :admin-scope-explained="!!resource && !!changedAccess && !blocked" />
       </fieldset>
       <p v-if="blocked || pathError || error || problem" id="hd-editor-error" class="hd-error" role="alert">{{ blocked || pathError || error || problem }}</p>
       <p v-if="impact && !blocked && !pathError" class="hd-tip" role="status">{{ impact }}</p>

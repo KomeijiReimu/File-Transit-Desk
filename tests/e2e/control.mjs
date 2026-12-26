@@ -164,11 +164,11 @@ export async function setInboxAccess(desk, username, shot) {
   await button(row, '编辑').click()
   const form = dialog(page, '编辑共享内容')
   const scope = form.getByRole('group', { name: '访问范围', exact: true })
-  await scope.getByRole('radio', { name: username ? '仅指定账号' : '所有登录用户', exact: true }).check()
+  await scope.getByRole('radio', { name: username ? '指定账号' : '所有登录用户', exact: true }).check()
   if (username) {
     await scope.getByRole('checkbox', { name: username, exact: true }).check()
     await button(scope.getByRole('group', { name: '已选账号' }), `移除 ${username}`).waitFor()
-    await form.getByText(/链接将失效/).waitFor()
+    await form.getByText(/指定账号（1）和管理员.*链接将失效/).waitFor()
     await shot(page, 'desk-account-selection')
   }
   await transition(desk, 'save', button(form, '应用'), state => {
@@ -178,7 +178,7 @@ export async function setInboxAccess(desk, username, shot) {
       : !inbox.accountAccess)
   }, { localOnly: true })
   await form.waitFor({ state: 'hidden' })
-  assert.equal((await row.innerText()).includes('仅指定账号'), !!username)
+  await row.getByText(/指定账号和管理员/).waitFor({ state: username ? 'visible' : 'detached' })
 }
 
 // Check both the initial submission and the committed selection. A later
@@ -226,7 +226,7 @@ export async function savePrivateFile(desk, trigger, item, { previous, paused = 
     // existing row to settle too, including a member change that stays paused.
     const toggle = { name: `共享 ${item.name}`, exact: true }
     await row.getByRole('switch', { ...toggle, checked: !paused, disabled: false }).waitFor({ state: 'attached' })
-    await row.getByText(/仅指定账号/).waitFor()
+    await row.getByText(/指定账号和管理员/).waitFor()
     if (!previous) assert.equal(await button(row, item.name).getAttribute('aria-pressed'), 'true')
     assert.equal(await button(row, '生成下载链接').count(), 0)
     assert.equal(await row.getByRole('switch', toggle).isChecked(), !paused)

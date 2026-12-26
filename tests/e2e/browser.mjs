@@ -1237,9 +1237,10 @@ async function privateCopy(browser, desk, root, restart) {
   const picker = panel => panel.getByRole('group', { name: '访问范围', exact: true })
   const choose = (panel, account) => picker(panel).getByRole('checkbox', { name: account.username, exact: true }).check()
   const submit = button(form, '导入')
-  await picker(form).getByRole('radio', { name: '仅指定账号', exact: true }).check()
+  await picker(form).getByRole('radio', { name: '指定账号', exact: true }).check()
   assert(await submit.isDisabled())
   await choose(form, first)
+  await form.getByText(/所选账号和管理员可下载本次导入的所有副本/).waitFor()
   await shot(page, 'desk-private-import')
   const saved = await savePrivateFile(desk, submit, item)
   log.initialReceiptAndSelectionMatched = true
@@ -1255,6 +1256,8 @@ async function privateCopy(browser, desk, root, restart) {
   await button(picker(editor), `移除 ${first.username}`).click()
   assert(await apply.isDisabled())
   await choose(editor, second)
+  await editor.getByText(/保存不会恢复共享/).waitFor()
+  await editor.getByText(/访问范围：指定账号（1）和管理员；移除 1 个账号，新增 1 个账号/).waitFor()
   await shot(page, 'desk-paused-audience')
   const changed = await savePrivateFile(desk, apply, item, { previous: paused, paused: true, changeMember: true })
   await checkPhones('changed-while-paused', changed, null)
@@ -1303,7 +1306,7 @@ async function privateCopy(browser, desk, root, restart) {
     await button(pending, '添加到共享文件').click()
     const confirm = dialog(reopened, '共享原文件')
     await text(confirm, original).waitFor()
-    await picker(confirm).getByRole('radio', { name: '仅指定账号', exact: true }).check()
+    await picker(confirm).getByRole('radio', { name: '指定账号', exact: true }).check()
     await choose(confirm, first)
     await confirm.getByText(/所选账号和管理员可下载/).waitFor()
     await shot(reopened, 'desk-original-audience')
@@ -1604,7 +1607,8 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
   await form.locator('.path-picker-line input').fill(folder)
   assert(!await form.locator('details').evaluate(el => el.open))
   const selection = form.getByRole('group', { name: '访问范围', exact: true })
-  await selection.getByRole('radio', { name: '仅指定账号' }).check()
+  await selection.getByRole('radio', { name: '指定账号', exact: true }).check()
+  await selection.getByText(/管理员也在访问范围内/).waitFor()
   const people = selection.getByRole('group', { name: '可选账号' })
   const member = account => people.getByRole('checkbox', { name: account.username, exact: true })
   await member(first).check()
@@ -1616,7 +1620,7 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
   const entry = await created.json()
   assert(entry.id && entry.accountAccess.mode === 'selected' && entry.accountAccess.members.length === 1)
   const row = admin.locator('.resource-card').filter({ has: text(admin, name) })
-  await text(row, '仅限指定账号（1）').waitFor()
+  await text(row, '指定账号（1）和管理员').waitFor()
 
   const phones = [await newPage(browser, phone), await newPage(browser, phone)]
   const sessions = []
@@ -1716,12 +1720,32 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
     await button(form, '保存修改').click()
     const warning = dialog(admin, `修改共享位置“${name}”？`)
     await warning.getByText(/已有的分享链接和传输授权将失效/).waitFor()
+    await warning.getByText(/访问范围：指定账号（1）和管理员/).waitFor()
     const [changed] = await Promise.all([admin.waitForResponse(`${endpoint}/${entry.id}`), button(warning, '确认保存').click()])
     assert(changed.ok() && changed.request().method() === 'PUT')
     await form.waitFor({ state: 'hidden' })
     await visibleTo(0, false)
     await visibleTo(1, true)
-    report.at(-1).selection = { generatedId: true, accounts: 2, matchedDownloads: 2, membershipSwapped: true }
+    // The administrator is not a third member of the personal account list.
+    // Check the actual scope described by the picker, including the link limit.
+    const { user } = await accountSession(admin, origin)
+    assert.equal(user.role, 'admin')
+    await admin.goto(`${origin}/files?dirId=${encodeURIComponent(entry.id)}`)
+    const table = admin.locator('#files-list-table')
+    const read = button(table, `下载 ${item.name}`)
+    await read.waitFor()
+    assert.equal(await button(table, '分享').count(), 0)
+    const [lease, downloaded] = await Promise.all([
+      admin.waitForResponse(`${origin}/api/files/download-lease`), admin.waitForEvent('download'), read.click(),
+    ])
+    const target = lease.request().postDataJSON()
+    assert(lease.ok() && target.dirId === entry.id && target.path === item.name)
+    assert.equal(await lease.request().headerValue('X-Session-Binding'), user.sessionBinding)
+    assert.deepEqual(await readFile(await downloaded.path()), item.buffer)
+    report.at(-1).selection = {
+      generatedId: true, accounts: 2, matchedDownloads: 2, membershipSwapped: true,
+      adminMatchedBytes: item.buffer.length, adminShareActionHidden: true,
+    }
   } finally {
     for (const page of phones) await page.close()
   }

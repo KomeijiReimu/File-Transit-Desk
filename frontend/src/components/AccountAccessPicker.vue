@@ -21,6 +21,7 @@ interface AccountPage {
 
 const props = defineProps<{
   modelValue?: AccountAccess
+  adminScopeExplained?: boolean
   loadPage: (page: number, signal: AbortSignal) => Promise<AccountPage>
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: AccountAccess] }>()
@@ -153,11 +154,11 @@ onBeforeUnmount(stopLoading)
       </label>
       <label :class="{ chosen: restricted }">
         <input type="radio" :name="group" value="selected" :checked="restricted" @change="emit('update:modelValue', { mode: 'selected', members: [] })" />
-        仅指定账号
+        指定账号
       </label>
     </div>
     <div v-if="restricted" class="directory">
-      <small class="access-note"><AppIcon name="lock" :size="16" />不能创建公开链接，管理员仍可管理。</small>
+      <small class="access-note"><AppIcon name="lock" :size="16" />{{ adminScopeExplained ? '' : '管理员也在访问范围内。' }}不能创建公开链接。</small>
       <small role="status">{{ chips.length ? `已选 ${chips.length} 个账号` : '请至少选择一个已启用的个人账号。' }}</small>
       <div v-if="chips.length" class="chips" role="group" aria-label="已选账号">
         <button v-for="chip in chips" :key="chip.key" type="button" :aria-label="`移除 ${chip.name}`" @click="toggle(chip.key)">

@@ -72,7 +72,7 @@ const pathHelp = computed(() => selectedDirIsFile.value ? '' : form.type === 'do
 const possibleDirs = computed(() => dirs.value.filter((dir) => form.type === 'download' ? dir.canDownload !== false && dir.allowDownload !== false : dir.type !== 'file' && Boolean(dir.canUpload || dir.allowUpload)))
 const usableDirs = computed(() => possibleDirs.value.filter(dir => dir.accountAccess?.mode !== 'selected'))
 const unavailableTarget = ref('')
-const restrictedMessage = '仅指定账号可访问的位置不能创建公开链接。'
+const restrictedMessage = '访问范围限于指定账号和管理员，不能创建公开链接。'
 const dirOptions = computed(() => usableDirs.value.map((dir) => ({
   label: dir.label || dir.name,
   value: dir.id,

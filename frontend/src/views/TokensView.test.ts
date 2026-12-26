@@ -56,7 +56,7 @@ describe('分享创建结果', () => {
     ])
     const wrapper = await mountForm()
     const form = wrapper.get('.token-create-form')
-    expect(form.text()).toContain('不能创建公开链接')
+    expect(form.text()).toContain('访问范围限于指定账号和管理员，不能创建公开链接。')
     if (other) {
       expect(form.get('button[type=submit]').attributes('disabled')).toBeDefined()
       expect(form.get<HTMLInputElement>('input[aria-describedby="token-path-help token-path-error"]').element.value).toBe('')

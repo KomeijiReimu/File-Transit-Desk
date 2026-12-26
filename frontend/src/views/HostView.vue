@@ -239,7 +239,7 @@ async function closeTransfers() {
                 :class="{ 'is-selected': selected === index, 'is-disabled': resource.disabled }">
                 <button class="hd-resource" type="button" :aria-label="resource.name" :aria-describedby="`hd-scope-${index}`" :aria-pressed="selected === index" :disabled="busy" :title="resource.path" @click="selectResource(index)">
                   <FileGlyph :name="resource.name" :directory="resource.type === 'directory'" />
-                  <span class="hd-item-copy"><strong :id="`hd-item-${index}`">{{ resource.name }}</strong><small :id="`hd-scope-${index}`">{{ resource.disabled ? '已暂停 · ' : '' }}{{ resource.accountAccess?.mode === 'selected' ? '仅指定账号 · ' : '' }}{{ permissionLabel(resource, settings.mode) }}</small>
+                  <span class="hd-item-copy"><strong :id="`hd-item-${index}`">{{ resource.name }}</strong><small :id="`hd-scope-${index}`">{{ resource.disabled ? '已暂停 · ' : '' }}{{ resource.accountAccess?.mode === 'selected' ? '指定账号和管理员 · ' : '' }}{{ permissionLabel(resource, settings.mode) }}</small>
                     <span v-if="selected === index" :title="resource.path">{{ resource.path }}</span>
                   </span>
                 </button>
