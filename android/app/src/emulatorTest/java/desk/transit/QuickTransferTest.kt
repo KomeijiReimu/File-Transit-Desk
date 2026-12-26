@@ -444,12 +444,19 @@ class QuickTransferTest {
         check(Build.HARDWARE in setOf("ranchu", "goldfish"))
         captureStep(CaptureStep.WAIT_WINDOW)
         var active = "NONE"
+        val observed = mutableSetOf<String>()
         fun appInFront(): Boolean {
             active = when (automation.rootInActiveWindow?.packageName?.toString()) {
                 app.packageName -> "APP"
                 null -> "NONE"
                 "com.android.systemui" -> "SYSTEM_UI"
+                "android" -> "SYSTEM"
+                "com.android.launcher3", "com.google.android.apps.nexuslauncher" -> "LAUNCHER"
+                "com.android.permissioncontroller", "com.google.android.permissioncontroller" -> "PERMISSION_CONTROLLER"
                 else -> "OTHER"
+            }
+            if (observed.add(active)) {
+                report.appendText("cycle=$cycle phase=$currentPhase window=$active observed\n")
             }
             return active == "APP"
         }
@@ -458,7 +465,17 @@ class QuickTransferTest {
         } catch (timeout: ComposeTimeoutException) {
             val awake = checkNotNull(app.getSystemService(PowerManager::class.java)).isInteractive
             val locked = checkNotNull(app.getSystemService(KeyguardManager::class.java)).isKeyguardLocked
-            report.appendText("cycle=$cycle phase=$currentPhase window=$active awake=$awake locked=$locked\n")
+            var lifecycle = "UNKNOWN"
+            var focus = "unknown"
+            // An unavailable activity must not turn the capture timeout into
+            // an unrelated lifecycle failure. A dialog may itself own focus.
+            try {
+                ui.activityRule.scenario.onActivity {
+                    lifecycle = it.lifecycle.currentState.name
+                    focus = it.hasWindowFocus().toString()
+                }
+            } catch (_: IllegalStateException) { /* no current activity */ }
+            report.appendText("cycle=$cycle phase=$currentPhase window=$active awake=$awake locked=$locked activity=$lifecycle focus=$focus\n")
             throw timeout
         }
         captureStep(CaptureStep.FIXTURE)

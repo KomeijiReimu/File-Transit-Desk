@@ -24,6 +24,29 @@ device GRANT shell pm grant desk.transit android.permission.POST_NOTIFICATIONS
 device WAKE shell input keyevent KEYCODE_WAKEUP
 device UNLOCK shell wm dismiss-keyguard
 
+# Boot completion can precede the first stable launcher window on a cold AVD.
+# Observe only; never dismiss a dialog, send HOME or refocus the app. Launcher
+# readiness is a warm-up signal, not a substitute for the capture checks.
+if timeout 30s adb shell '
+  home=$(cmd package resolve-activity --brief --user current -a android.intent.action.MAIN -c android.intent.category.HOME | tail -n 1)
+  case "$home" in */*) home=${home%%/*} ;; *) exit 1 ;; esac
+  stable=0
+  for sample in $(seq 1 20); do
+    if dumpsys window displays | grep -F mCurrentFocus= | grep -Fq " $home/"; then
+      stable=$((stable+1))
+    else
+      stable=0
+    fi
+    [ "$stable" -ge 3 ] && exit 0
+    sleep 1
+  done
+  exit 1
+' >/dev/null 2>&1; then
+  echo 'phase=READY home=STABLE'
+else
+  echo 'phase=READY home=UNCONFIRMED'
+fi
+
 # am instrument can return zero even when a test fails. Require JUnit's
 # positive completion marker and the final Android instrumentation status.
 result=$(mktemp "$RUNNER_TEMP/transit-instrumentation.XXXXXXXX")
@@ -67,7 +90,7 @@ if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-check
     -e "cycle=5 phase=(DARK_MODE|RESTORE_THEME) theme=($theme)" \
     -e 'cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN) area=(CONTENT|PENDING_LIST) total=[0-9]{1,8} dark=[0-9]{1,8} bright=[0-9]{1,8}' \
     -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|FEEDBACK_DISMISS|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
-    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|OTHER|APP) awake=$bool locked=$bool" \
+    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|SYSTEM|LAUNCHER|PERMISSION_CONTROLLER|OTHER|APP) (observed|awake=$bool locked=$bool activity=(RESUMED|STARTED|CREATED|DESTROYED|INITIALIZED|UNKNOWN) focus=(true|false|unknown))" \
     -e 'cycle=1 phase=LIVE_FILES liveStep=(CREATE|WRITE|STALE|SELECT|AWAIT_FILE|LINK|REMOVE|CLEANUP|CLEANED)' \
     -e 'cycle=1 phase=PICKER_BIND pickerStep=(LAUNCH|MAP)' \
     -e 'cycle=1 phase=PICKER_STALE pickerStep=(BEFORE|MAP|DISPATCH|CONSUME|AFTER)' \
