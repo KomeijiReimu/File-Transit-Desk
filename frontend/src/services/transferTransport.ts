@@ -7,12 +7,17 @@ interface UploadOptions {
   onProgress?: (progress: { loaded: number; total: number; percent: number }) => void
   operationId?: string
   onLeaseNetworkFailure?: () => void
-  onUnconfirmed?: (token?: string) => void
+  onCancelled?: () => void
+  onUnconfirmed?: (token?: string, cancelSource?: CancelSource) => void
   canStartTransfer?: () => boolean
   headers?: Record<string, string>
   suppressAuthRedirect?: boolean
   withCredentials?: boolean
 }
+
+// 断网后自动封存票据不是用户停止上传；回执丢失时，重查仍须区分两者。
+export type CancelSource = 'user' | 'automatic'
+export type UploadCheckResult = UploadOperation & { autoSealed?: boolean }
 
 interface TransportClient {
   ApiError: typeof ApiError
@@ -82,10 +87,11 @@ export function createTransferTransport(client: TransportClient) {
     }
   }
 
-  async function checkUploadOperation(token: string, cancel = false) {
+  async function checkUploadOperation(token: string, cancel = false): Promise<UploadCheckResult> {
     const result = await uploadOperation(token, cancel)
     // ready 可能只是请求还在路上。先让服务端封存这张票据，再决定是否允许重试。
-    return result?.state === 'ready' && !cancel ? uploadOperation(token, true) : result
+    if (result?.state !== 'ready' || cancel) return result
+    return { ...await uploadOperation(token, true), autoSealed: true }
   }
 
   function send(path: string, body: File | FormData, options: UploadOptions, lease?: UploadLeaseResponse) {
@@ -100,13 +106,22 @@ export function createTransferTransport(client: TransportClient) {
         signal?.removeEventListener('abort', abort)
         return true
       }
-      async function interrupted(error: ApiError) {
+      async function interrupted(error: ApiError, userCancelled = false) {
         if (!finish()) return
         const token = lease?.operationToken
         if (token) {
-          const result = await checkUploadOperation(token, error.aborted)
+          const result = await checkUploadOperation(token, userCancelled)
           if (result?.state === 'completed') return resolve({ ok: true, fileName: result.fileName })
-          if (result?.state === 'failed' || result?.state === 'cancelled') return reject(error)
+          if (result?.state === 'cancelled') {
+            // 显式拒绝仍须由会话处理目标或身份失效，不能被票据状态遮蔽。
+            if (!result.autoSealed && error.code !== 'resource_version_changed' && error.code !== 'session_subject_changed') options.onCancelled?.()
+            return reject(error)
+          }
+          if (result?.state === 'failed') return reject(userCancelled ? new ApiError('文件未保存，可重试。', 0) : error)
+          if (userCancelled || result?.autoSealed) {
+            onUnconfirmed?.(token, userCancelled ? 'user' : 'automatic')
+            return reject(error)
+          }
         } else if (error.status >= 400 && error.status < 500 && error.status !== 408) {
           // 老版本明确拒绝了请求；断网、取消和网关超时则无法确定是否已保存。
           return reject(error)
@@ -116,8 +131,12 @@ export function createTransferTransport(client: TransportClient) {
       }
       const cancelled = () => new ApiError('上传已取消。', 0, { aborted: true })
       if (signal?.aborted) {
-        if (lease?.operationToken) void interrupted(cancelled())
-        else reject(cancelled())
+        if (lease?.operationToken) void interrupted(cancelled(), true)
+        else {
+          // 老版本没有回执，但此时还没有发送文件正文。
+          options.onCancelled?.()
+          reject(cancelled())
+        }
         return
       }
       try {
@@ -138,7 +157,7 @@ export function createTransferTransport(client: TransportClient) {
           onProgress?.({ loaded, total, percent })
         }
         xhr.onerror = () => interrupted(new ApiError('上传连接中断。', 0))
-        xhr.onabort = () => interrupted(cancelled())
+        xhr.onabort = () => signal?.aborted ? interrupted(cancelled(), true) : interrupted(new ApiError('上传连接中断。', 0))
         xhr.onload = () => {
           const text = xhr.responseText || ''
           const payload = client.responsePayload(xhr.getResponseHeader('content-type') || '', text)

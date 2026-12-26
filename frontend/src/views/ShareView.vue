@@ -7,7 +7,7 @@ import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import { useUploadCancelButton } from '@/composables/useUploadCancelButton'
-import { createUploadItem, reconcileConservativeUploadedBytes, useUploadQueue } from '@/composables/useUploadQueue'
+import { canStartUpload, createUploadItem, isRetryableUpload, reconcileConservativeUploadedBytes, useUploadQueue } from '@/composables/useUploadQueue'
 import type { TokenInfo } from '@/types'
 import { buildTransferUrl, formatBytes, formatDate, formatDuration, formatSpeed } from '@/utils'
 
@@ -191,7 +191,7 @@ const {
     )
     if (validFlag.value || refreshed.valid === false) info.value = refreshed
   },
-  shouldStopBatch: (_item, queue) => !validFlag.value && queue.some((item) => item.status === 'queued' || item.status === 'error'),
+  shouldStopBatch: (_item, queue) => !validFlag.value && queue.some(canStartUpload),
 })
 
 const cancelButton = useUploadCancelButton(currentUpload, cancelUpload)
@@ -250,7 +250,6 @@ function fileExtension(name: string) {
 
 function uploadErrorMessage(err: unknown) {
   if (err instanceof ApiError) {
-    if ((err.details as { aborted?: boolean } | undefined)?.aborted) return '上传已取消。'
     if (err.status === 413) return err.message || '文件超过上传大小限制。'
     if (err.status === 0) return err.message
     return err.message
@@ -402,6 +401,7 @@ onUnmounted(() => {
                       item.status === 'queued' ? '待上传'
                       : item.status === 'uploading' ? item.progress >= 100 ? '处理中…' : `上传中 ${item.progress}%`
                       : item.status === 'success' ? '已完成'
+                      : item.status === 'cancelled' ? '已取消'
                       : item.error || '失败'
                     }}</span></template>
                   </small>
@@ -413,7 +413,7 @@ onUnmounted(() => {
                   </small>
                 </div>
                 <div class="q-actions">
-                  <button v-if="validFlag && item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryItem(item)">重试</button>
+                  <button v-if="validFlag && isRetryableUpload(item)" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryItem(item)">重试</button>
                   <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
                   <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="mini-btn danger" type="button"
                     aria-describedby="share-current-file share-stop-note">停止本轮上传</button>

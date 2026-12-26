@@ -1,13 +1,14 @@
 import { computed, ref, type Ref } from 'vue'
-import type { UploadOperation } from '@/types'
+import type { CancelSource, UploadCheckResult } from '@/services/transferTransport'
 
-export type UploadStatus = 'queued' | 'uploading' | 'success' | 'error' | 'unknown' | 'blocked'
+export type UploadStatus = 'queued' | 'uploading' | 'success' | 'error' | 'cancelled' | 'unknown' | 'blocked'
 
 export interface UploadItem {
   id: string
   operationId: string
   renewOperationOnRetry?: boolean
   operationToken?: string
+  cancelSource?: CancelSource
   savedName?: string
   file: File
   status: UploadStatus
@@ -33,7 +34,8 @@ export interface UploadProgress {
 export interface UploadRunOptions {
   operationId: string
   onLeaseNetworkFailure: () => void
-  onUnconfirmed: (token?: string) => void
+  onCancelled: () => void
+  onUnconfirmed: (token?: string, cancelSource?: CancelSource) => void
   signal: AbortSignal
   onProgress: (progress: UploadProgress) => void
   batchIdentity?: string
@@ -44,6 +46,7 @@ export interface UploadBatchResult<T extends UploadItem> {
   stopped: boolean
   succeeded: number
   failed: number
+  cancelled: number
   pending: number
 }
 
@@ -54,7 +57,7 @@ export interface UploadBatchIdentityMismatch {
 
 export interface UseUploadQueueOptions<T extends UploadItem> {
   allowAppendDuringBatch?: boolean
-  checkOperation?: (token: string) => Promise<UploadOperation>
+  checkOperation?: (token: string) => Promise<UploadCheckResult>
   uploadFile: (item: T, options: UploadRunOptions) => Promise<void>
   acquireHold: () => () => void
   errorMessage: (error: unknown, item: T) => string
@@ -73,6 +76,14 @@ function newOperationId() {
 
 export function createUploadItem(id: string, file: File): UploadItem {
   return { id, operationId: newOperationId(), file, status: 'queued', progress: 0, loaded: 0, total: file.size }
+}
+
+export function isRetryableUpload(item: UploadItem) {
+  return item.status === 'error' || item.status === 'cancelled'
+}
+
+export function canStartUpload(item: UploadItem) {
+  return item.status === 'queued' || isRetryableUpload(item)
 }
 
 export function reconcileConservativeUploadedBytes(serverBytes: number, localSuccessfulBytes: number, refreshedServerBytes: number) {
@@ -95,17 +106,18 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
   const uploading = computed(() => queue.value.some((item) => item.status === 'uploading'))
   const busy = computed(() => batchActive.value || uploading.value)
   const currentUpload = computed(() => queue.value.find((item) => item.status === 'uploading'))
-  const hasPendingUploads = computed(() => queue.value.some((item) => item.status === 'queued' || item.status === 'error'))
+  const hasPendingUploads = computed(() => queue.value.some(canStartUpload))
   const totalBytes = computed(() => queue.value.reduce((sum, item) => sum + item.file.size, 0))
   const finishedBytes = computed(() => queue.value.reduce((sum, item) => sum + (item.status === 'success' ? item.file.size : item.status === 'uploading' ? Math.min(item.loaded, item.file.size) : 0), 0))
   const finishedCount = computed(() => queue.value.filter((item) => item.status === 'success').length)
   const failedCount = computed(() => queue.value.filter(item => item.status === 'error' || item.status === 'blocked').length)
+  const cancelledCount = computed(() => queue.value.filter(item => item.status === 'cancelled').length)
   const unknownCount = computed(() => queue.value.filter(item => item.status === 'unknown').length)
   const batchAction = computed(() => {
     if (uploading.value) return '上传中…'
     // 与 uploadAll 保持一致：已失效的目标和待确认的结果都不能重传。
     const queued = queue.value.filter(item => item.status === 'queued').length
-    const retryable = queue.value.filter(item => item.status === 'error').length
+    const retryable = queue.value.filter(isRetryableUpload).length
     if (queued && retryable) return `上传 ${queued} 项，重试 ${retryable} 项`
     if (queued) return unknownCount.value ? `上传 ${queued} 项` : '开始上传'
     return retryable > 1 ? `重试 ${retryable} 项` : ''
@@ -116,14 +128,18 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
     const ratio = totalBytes.value ? finishedBytes.value / totalBytes.value : finishedCount.value / queue.value.length
     return Math.min(99, Math.round(ratio * 100))
   })
+  const outcomeSummary = computed(() => {
+    const counts = []
+    if (failedCount.value) counts.push(`${failedCount.value} 个失败`)
+    if (cancelledCount.value) counts.push(`${cancelledCount.value} 个已取消`)
+    if (unknownCount.value) counts.push(`${unknownCount.value} 个结果待确认`)
+    return counts.join(' · ')
+  })
   const summary = computed(() => {
     if (!queue.value.length) return ''
     if (uploading.value) return `上传中 ${overallProgress.value}%`
     if (finishedCount.value === queue.value.length) return `上传完成，共 ${finishedCount.value} 个文件。`
-    const counts = [`已完成 ${finishedCount.value} / ${queue.value.length}`]
-    if (failedCount.value) counts.push(`${failedCount.value} 个失败`)
-    if (unknownCount.value) counts.push(`${unknownCount.value} 个结果待确认`)
-    return counts.join(' · ')
+    return [`已完成 ${finishedCount.value} / ${queue.value.length}`, outcomeSummary.value].filter(Boolean).join(' · ')
   })
   const currentSpeed = computed(() => queue.value.reduce((sum, item) => sum + (item.status === 'uploading' ? item.speedBps || 0 : 0), 0))
 
@@ -231,6 +247,7 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
     item.status = 'success'
     item.error = undefined
     item.operationToken = undefined
+    item.cancelSource = undefined
     if (!disposed && identityIsCurrent(context)) {
       try {
         await options.onItemSuccess?.(item)
@@ -241,18 +258,21 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
   }
 
   async function runItem(item: T, context: RunContext) {
-    if ((item.status !== 'queued' && item.status !== 'error') || !identityIsCurrent(context)) return false
+    if (!canStartUpload(item) || !identityIsCurrent(context)) return false
     resetForUpload(item)
     const controller = new AbortController()
     let unconfirmed = false
+    let cancelled = false
     item.controller = controller
     try {
       const runOptions: UploadRunOptions = {
         operationId: item.operationId,
         onLeaseNetworkFailure: () => { item.renewOperationOnRetry = true },
-        onUnconfirmed: (token) => {
+        onCancelled: () => { cancelled = true },
+        onUnconfirmed: (token, cancelSource) => {
           unconfirmed = true
           item.operationToken = token
+          item.cancelSource = cancelSource
         },
         signal: controller.signal,
         onProgress: (progress) => updateProgress(item, progress),
@@ -266,6 +286,10 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
         item.status = 'unknown'
         item.error = item.operationToken ? '尚未确认是否已保存，请稍后查询。' : '无法确认是否已保存。请查看保存位置，或联系接收方确认。'
         stopRequested.value = true
+        return false
+      }
+      if (cancelled) {
+        item.status = 'cancelled'
         return false
       }
       item.status = 'error'
@@ -301,6 +325,7 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
       stopped: stopRequested.value,
       succeeded: queue.value.filter((item) => item.status === 'success').length,
       failed: failedCount.value,
+      cancelled: cancelledCount.value,
       pending: queue.value.length - finishedCount.value,
     }
   }
@@ -351,11 +376,11 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
   }
 
   function uploadAll() {
-    return runBatch(queue.value.filter(item => item.status === 'queued' || item.status === 'error'))
+    return runBatch(queue.value.filter(canStartUpload))
   }
 
   async function retry(item: T) {
-    if (!queue.value.includes(item) || (item.status !== 'queued' && item.status !== 'error')) return false
+    if (!queue.value.includes(item) || !canStartUpload(item)) return false
     return runBatch([item])
   }
 
@@ -363,13 +388,15 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
     if (!item.operationToken || !options.checkOperation) return
     try {
       const result = await options.checkOperation(item.operationToken)
+      if (result.autoSealed) item.cancelSource ??= 'automatic'
       if (result.state === 'completed') {
         item.savedName = result.fileName
         await markSuccess(item, context)
       } else if (result.state === 'failed' || result.state === 'cancelled') {
         item.operationToken = undefined
-        item.status = 'error'
-        item.error = result.state === 'cancelled' ? '上传已取消。' : '文件未保存，可重试。'
+        item.status = result.state === 'cancelled' && item.cancelSource !== 'automatic' ? 'cancelled' : 'error'
+        item.cancelSource = undefined
+        item.error = item.status === 'cancelled' ? undefined : '文件未保存，可重试。'
       } else {
         item.error = result.state === 'unknown' ? '暂时无法确认结果，请稍后再查。' : '服务器仍在处理，请稍后再查。'
       }
@@ -417,7 +444,9 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
     finishedBytes,
     finishedCount,
     failedCount,
+    cancelledCount,
     unknownCount,
+    outcomeSummary,
     batchAction,
     summary,
     overallProgress,

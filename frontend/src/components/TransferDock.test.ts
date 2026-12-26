@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import { createUploadItem, useUploadQueue, type UploadItem } from '@/composables/useUploadQueue'
@@ -103,7 +103,7 @@ describe('TransferDock', () => {
     const description = wrapper.get('dialog').attributes('aria-describedby')
     const detail = wrapper.get(`#${description}`)
     expect(detail.get('bdi').text()).toBe(first.file.name)
-    expect(detail.get('p').text()).toBe('当前文件将停止上传，本轮不再上传后续文件。已保存的文件不会被删除。')
+    expect(detail.get('p').text()).toBe('将尝试停止当前上传，并跳过本轮后续文件。当前文件可能已保存。停止上传不会删除文件。')
     expect(wrapper.get('dialog .primary-btn').text()).toBe('确认停止')
     expect(wrapper.get('dialog [autofocus]').text()).toBe('继续上传')
     await wrapper.get('dialog [autofocus]').trigger('click')
@@ -177,6 +177,29 @@ describe('TransferDock', () => {
     expect(wrapper.get<HTMLDialogElement>('dialog').element.open).toBe(false)
     expect(successor.aborted).toBe(false)
     wrapper.unmount()
+  })
+
+  it('counts a cancellation separately, with one neutral label and a working inline retry', async () => {
+    const { wrapper, first, second } = mountDock('one.txt', 'later.txt')
+    try {
+      first.status = 'cancelled'
+      first.controller = undefined
+      await nextTick()
+      expect(wrapper.get('[role="status"]').text()).toBe('1 个已取消')
+      await wrapper.get('.dock-open').trigger('click')
+      const row = wrapper.get('dialog [data-status="cancelled"]')
+      expect(row.text().match(/已取消/g)).toHaveLength(1)
+      expect(row.find('.field-error').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('失败')
+      expect(row.get('button').text()).toBe('重试')
+      await row.get('button').trigger('click')
+      await flushPromises()
+      expect(first.status).toBe('success')
+      expect(second.status).toBe('queued')
+      expect(wrapper.text()).not.toContain('已取消')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('preserves failed and unconfirmed results without a stale cancellation target', async () => {

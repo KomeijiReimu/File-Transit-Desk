@@ -92,9 +92,14 @@ describe('useUploadQueue', () => {
     expect(upload).toHaveBeenCalledTimes(1)
     await state.recheck(entry)
     expect(checkOperation).toHaveBeenCalledWith('receipt')
-    expect(entry.status).toBe(terminal === 'completed' ? 'success' : 'error')
+    expect(entry.status).toBe(({ completed: 'success', cancelled: 'cancelled', failed: 'error' })[terminal])
     expect(state.hasPendingUploads.value).toBe(terminal !== 'completed')
     if (terminal === 'completed') expect(entry.savedName).toBe('saved.txt')
+    if (terminal === 'cancelled') {
+      expect(entry.error).toBeUndefined()
+      expect(state.cancelledCount.value).toBe(1)
+      expect(state.failedCount.value).toBe(0)
+    }
   })
 
   it('uploads every pending item serially when no batch identity is configured', async () => {
@@ -223,11 +228,15 @@ describe('useUploadQueue', () => {
 
   it('canceling the current item stops the batch before later items start', async () => {
     const started: string[] = []
-    const state = queueWith((entry, { signal }) => new Promise<void>((resolve, reject) => {
+    const finished = vi.fn()
+    const state = queueWith((entry, { signal, onCancelled }) => new Promise<void>((resolve, reject) => {
       started.push(entry.id)
-      signal.addEventListener('abort', () => reject(new Error('已取消')), { once: true })
-      if (entry.id !== 'a') resolve()
-    }))
+      if (started.length > 1) return resolve()
+      signal.addEventListener('abort', () => {
+        onCancelled()
+        reject(new Error('aborted'))
+      }, { once: true })
+    }), { onBatchFinished: finished })
     state.add(item('a'))
     state.add(item('b'))
 
@@ -237,8 +246,58 @@ describe('useUploadQueue', () => {
     await run
 
     expect(started).toEqual(['a'])
-    expect(state.queue.value[0].status).toBe('error')
+    const [first] = state.queue.value
+    const id = first.operationId
+    expect(first.status).toBe('cancelled')
+    expect(first.error).toBeUndefined()
     expect(state.queue.value[1].status).toBe('queued')
+    expect(state.summary.value).toBe('已完成 0 / 2 · 1 个已取消')
+    expect(state.batchAction.value).toBe('上传 1 项，重试 1 项')
+    expect(finished).toHaveBeenCalledWith(expect.objectContaining({ cancelled: 1, failed: 0, pending: 2, stopped: true }))
+    await state.uploadAll()
+    expect(started).toEqual(['a', 'a', 'b'])
+    expect(first.operationId).toBe(id)
+    expect(state.cancelledCount.value).toBe(0)
+    expect(state.finishedCount.value).toBe(2)
+  })
+
+  it.each(['upload_operation_conflict', 'unconfirmed', 'completed', 'failed'] as const)(
+    'does not infer cancellation from an abort when the outcome is %s', async outcome => {
+      const state = queueWith(async (_item, options) => {
+        await Promise.resolve()
+        if (outcome === 'completed') return
+        if (outcome === 'unconfirmed') options.onUnconfirmed('receipt')
+        throw Object.assign(new Error('上传已取消。'), { code: outcome })
+      })
+      state.add(item('a'))
+      state.add(item('b'))
+      const run = state.uploadAll()
+      expect(state.cancelCurrent()).toBe(true)
+      await run
+      const [first, next] = state.queue.value
+      expect(first.status).toBe(outcome === 'completed' ? 'success' : outcome === 'failed' ? 'error' : 'unknown')
+      expect(state.cancelledCount.value).toBe(0)
+      expect(next.status).toBe('queued')
+      if (first.status === 'unknown') expect(await state.retry(first)).toBe(false)
+    },
+  )
+
+  it.each(['automatic', 'user', undefined] as const)('remembers cancellation provenance across uncertain receipts (initial=%s)', async initial => {
+    const checkOperation = vi.fn().mockResolvedValueOnce({ state: 'unknown', autoSealed: initial !== 'automatic' })
+      .mockResolvedValueOnce({ state: 'cancelled' })
+    const state = queueWith(async (_item, options) => {
+      options.onUnconfirmed('receipt', initial)
+      throw new Error('network error')
+    }, { checkOperation })
+    state.add(item('a'))
+    await state.uploadAll()
+    const [entry] = state.queue.value
+    await state.recheck(entry)
+    expect(entry.status).toBe('unknown')
+    await state.recheck(entry)
+    expect(entry.status).toBe(initial === 'user' ? 'cancelled' : 'error')
+    expect(state.outcomeSummary.value).toBe(initial === 'user' ? '1 个已取消' : '1 个失败')
+    expect(entry.operationToken).toBeUndefined()
   })
 
   it('retries an error item with a fresh controller and clears it afterward', async () => {

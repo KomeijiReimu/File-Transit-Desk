@@ -2,7 +2,7 @@ import { effectScope, getCurrentInstance, ref, watch, type App } from 'vue'
 import { api, ApiError } from '@/api'
 import { authState } from '@/auth'
 import { currentSessionBinding } from '@/authEpoch'
-import { createUploadItem, useUploadQueue, type UploadItem } from '@/composables/useUploadQueue'
+import { canStartUpload, createUploadItem, useUploadQueue, type UploadItem } from '@/composables/useUploadQueue'
 import { acquireUploadSessionHold } from '@/useSessionActivity'
 import { clearStagedFiles } from './transferIntake'
 import { requestTransferLease } from './transferTransport'
@@ -76,7 +76,7 @@ function createSessionTransfers(binding?: string) {
     state.stopBatch()
     for (const entry of state.queue.value) {
       if (entry.dirId !== item.dirId || entry.resourceVersion !== item.resourceVersion) continue
-      if (entry.status !== 'queued' && entry.status !== 'error') continue
+      if (!canStartUpload(entry)) continue
       entry.status = 'blocked'
       entry.error = locationChangedMessage
     }

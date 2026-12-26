@@ -68,6 +68,7 @@ vi.mock('vue-router', () => ({ useRoute: () => route }))
 import { ApiError } from '@/api'
 import { authState } from '@/auth'
 import { stageFiles } from '@/services/transferIntake'
+import { createTransferTransport } from '@/services/transferTransport'
 import UploadView from '@/views/UploadView.vue'
 
 function deferred<T = void>() {
@@ -304,8 +305,11 @@ describe('UploadView upload identity lifecycle', () => {
 
   it.each(['.upload-summary .ghost-btn', '[data-status="uploading"] .q-actions button'])(
     'stops the first file without starting the next one from %s', async selector => {
-      apiMocks.uploadByLease.mockImplementationOnce((_lease, _file, { signal }) => new Promise((_, reject) => {
-        signal.addEventListener('abort', () => reject(new ApiError('上传已取消。', 0, { aborted: true })), { once: true })
+      apiMocks.uploadByLease.mockImplementationOnce((_lease, _file, { signal, onCancelled }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => {
+          onCancelled()
+          reject(new ApiError('aborted', 0, { aborted: true }))
+        }, { once: true })
       }))
       const wrapper = await mountView()
       try {
@@ -324,9 +328,17 @@ describe('UploadView upload identity lifecycle', () => {
         await flushPromises()
         expect(apiMocks.createUploadLease.mock.calls.map(([request]) => request.fileName)).toEqual(['第一份.txt'])
         expect(apiMocks.uploadByLease).toHaveBeenCalledOnce()
-        expect(wrapper.get('[data-status="error"] strong').text()).toBe('第一份.txt')
+        expect(wrapper.get('[data-status="cancelled"] strong').text()).toBe('第一份.txt')
+        expect(wrapper.get('[data-status="cancelled"] .q-status').text()).toBe('已取消')
+        expect(wrapper.get('.upload-summary [role="status"]').text()).toBe('已完成 0 / 2 · 1 个已取消')
+        expect(wrapper.text()).not.toContain('失败')
         expect(wrapper.get('[data-status="queued"] strong').text()).toBe('第二份.txt')
         expect(wrapper.find('.upload-stop').exists()).toBe(false)
+        await button(wrapper, '重试').trigger('click')
+        await flushPromises()
+        expect(apiMocks.createUploadLease.mock.calls.map(([request]) => request.fileName)).toEqual(['第一份.txt', '第一份.txt'])
+        expect(wrapper.get('[data-status="success"] strong').text()).toBe('第一份.txt')
+        expect(wrapper.get('[data-status="queued"] strong').text()).toBe('第二份.txt')
       } finally {
         wrapper.unmount()
       }
@@ -363,9 +375,61 @@ describe('UploadView upload identity lifecycle', () => {
       await current.trigger('click')
       expect(signal.aborted).toBe(true)
       expect(apiMocks.uploadByLease.mock.calls[0][2].signal.aborted).toBe(false)
-      second.reject(new ApiError('上传已取消。', 0, { aborted: true }))
+      apiMocks.uploadByLease.mock.calls[1][2].onCancelled()
+      second.reject(new ApiError('aborted', 0, { aborted: true }))
       await flushPromises()
-      expect(wrapper.get('[data-status="error"] strong').text()).toBe('第二份.txt')
+      expect(wrapper.get('[data-status="cancelled"] strong').text()).toBe('第二份.txt')
+      expect(wrapper.get('[data-status="success"] strong').text()).toBe('第一份.txt')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([
+    ['cancelled', 'cancelled'], ['legacy', 'cancelled'], ['failed', 'error'], ['committing', 'unknown'], ['completed', 'success'],
+  ])('uses the %s receipt when stopped during lease acquisition', async (outcome, expected) => {
+    const lease = deferred<object>()
+    const publicRequest = vi.fn().mockResolvedValue({ state: outcome, fileName: 'saved.txt' })
+    const transport = createTransferTransport({ ApiError, publicRequest, publicLease: vi.fn(), apiError: vi.fn(), responsePayload: vi.fn() })
+    apiMocks.createUploadLease.mockReturnValueOnce(lease.promise)
+    apiMocks.uploadByLease.mockImplementationOnce(transport.uploadByLease)
+    const wrapper = await mountView()
+    try {
+      await addFiles(wrapper, ['first.txt', 'later.txt'])
+      await button(wrapper, '开始上传').trigger('click')
+      await wrapper.get('.upload-summary .ghost-btn').trigger('click')
+      lease.resolve({ lease: 'lease', uploadUrl: '/api/files/upload-by-lease', operationToken: outcome === 'legacy' ? undefined : 'receipt' })
+      await flushPromises()
+      if (outcome === 'legacy') expect(publicRequest).not.toHaveBeenCalled()
+      else expect(publicRequest).toHaveBeenCalledWith(expect.stringMatching(/\/upload-operation\/cancel$/), expect.objectContaining({ method: 'POST' }))
+      expect(wrapper.get('.upload-queue li').attributes('data-status')).toBe(expected)
+      expect(wrapper.get('[data-status="queued"] strong').text()).toBe('later.txt')
+      expect(apiMocks.createUploadLease).toHaveBeenCalledOnce()
+      if (expected !== 'cancelled') expect(wrapper.text()).not.toContain('已取消')
+      if (expected === 'success') expect(wrapper.get('[data-status="success"] strong').text()).toBe('saved.txt')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('blocks cancelled siblings when another retry reports a changed target', async () => {
+    apiMocks.uploadByLease.mockImplementationOnce(async () => { throw new ApiError('未保存', 500) })
+      .mockImplementationOnce(async (_lease, _file, { onCancelled }) => {
+        onCancelled()
+        throw new ApiError('aborted', 0)
+      })
+    const wrapper = await mountView()
+    try {
+      await addFiles(wrapper, ['failed.txt', 'cancelled.txt'])
+      await button(wrapper, '开始上传').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.upload-summary [role="status"]').text()).toContain('1 个失败 · 1 个已取消')
+      apiMocks.createUploadLease.mockRejectedValueOnce(new ApiError('已更换', 409, undefined, 'resource_version_changed'))
+      await button(wrapper, '重试 2 项').trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('[data-status="blocked"]')).toHaveLength(2)
+      expect(wrapper.text()).not.toContain('重试')
+      expect(apiMocks.createUploadLease).toHaveBeenCalledTimes(3)
     } finally {
       wrapper.unmount()
     }

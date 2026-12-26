@@ -3,13 +3,14 @@ import { computed, ref, shallowRef, watch, watchEffect } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
 import { useUploadCancelButton } from '@/composables/useUploadCancelButton'
+import { isRetryableUpload } from '@/composables/useUploadQueue'
 import { useSessionTransfers } from '@/services/transferSession'
 import { formatBytes, formatSpeed } from '@/utils'
 
 const route = useRoute()
 const {
   queue, busy, uploading, currentUpload, overallProgress, finishedCount,
-  failedCount, unknownCount, currentSpeed, cancel, retry, recheck,
+  failedCount, unknownCount, outcomeSummary, currentSpeed, cancel, retry, recheck,
 } = useSessionTransfers()
 
 const dismissed = shallowRef<Set<string>>()
@@ -21,13 +22,10 @@ const status = computed(() => {
   if (currentUpload.value) return '上传中'
   if (complete.value) return '上传完成'
   if (busy.value) return '正在处理'
-  const failures = []
-  if (failedCount.value) failures.push(`${failedCount.value} 个失败`)
-  if (unknownCount.value) failures.push(`${unknownCount.value} 个结果待确认`)
-  return failures.join(' · ') || '待上传'
+  return outcomeSummary.value || '待上传'
 })
 const statusNames = {
-  queued: '待上传', uploading: '上传中', success: '已保存', error: '上传失败', unknown: '结果待确认', blocked: '保存位置已变',
+  queued: '待上传', uploading: '上传中', success: '已保存', error: '上传失败', cancelled: '已取消', unknown: '结果待确认', blocked: '保存位置已变',
 }
 
 const sheet = ref<HTMLDialogElement | null>(null)
@@ -115,7 +113,7 @@ watchEffect(() => {
         <header><h2 id="dock-heading">停止本轮上传？</h2></header>
         <div id="dock-stop-detail" class="dock-scroll">
           <strong><bdi>{{ pendingCancel.attrs['aria-description'] }}</bdi></strong>
-          <p>当前文件将停止上传，本轮不再上传后续文件。已保存的文件不会被删除。</p>
+          <p>将尝试停止当前上传，并跳过本轮后续文件。当前文件可能已保存。停止上传不会删除文件。</p>
         </div>
         <footer>
           <button type="button" class="ghost-btn" autofocus @click="back">继续上传</button>
@@ -147,7 +145,7 @@ watchEffect(() => {
               <small v-if="item.dirName">保存到 {{ item.dirName }}/{{ item.path }}</small>
               <small v-if="item.error" class="field-error">{{ item.error }}</small>
               <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="askCancel" type="button" class="ghost-btn danger">停止本轮上传</button>
-              <button v-else-if="item.status === 'error'" class="ghost-btn" type="button" :aria-description="item.file.name" :disabled="active" @click="retry(item)">重试</button>
+              <button v-else-if="isRetryableUpload(item)" class="ghost-btn" type="button" :aria-description="item.file.name" :disabled="active" @click="retry(item)">重试</button>
               <button v-else-if="item.status === 'unknown' && item.operationToken" class="ghost-btn" type="button" :aria-description="item.file.name" :disabled="active" @click="recheck(item)">查询结果</button>
             </li>
           </ul>

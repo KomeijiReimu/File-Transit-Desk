@@ -77,8 +77,11 @@ describe('ShareView upload lifecycle', () => {
 
   it.each(['.upload-summary .ghost-btn', '[data-status="uploading"] .q-actions button'])(
     'stops the first file without starting the next one from %s', async selector => {
-      api.publicUpload.mockImplementationOnce((_token, _file, { signal }) => new Promise((_, reject) => {
-        signal.addEventListener('abort', () => reject(new Error('上传已取消。')), { once: true })
+      api.publicUpload.mockImplementationOnce((_token, _file, { signal, onCancelled }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => {
+          onCancelled()
+          reject(new Error('aborted'))
+        }, { once: true })
       }))
       const { wrapper } = await mountShare()
       try {
@@ -96,9 +99,19 @@ describe('ShareView upload lifecycle', () => {
         expect(api.publicUpload.mock.calls[0][2].signal.aborted).toBe(true)
         await flushPromises()
         expect(api.publicUpload.mock.calls.map(([, file]) => file.name)).toEqual(['第一份.txt'])
-        expect(wrapper.get('[data-status="error"] strong').text()).toBe('第一份.txt')
+        expect(wrapper.get('[data-status="cancelled"] strong').text()).toBe('第一份.txt')
+        expect(wrapper.get('[data-status="cancelled"] .q-status').text()).toBe('已取消')
+        expect(wrapper.get('.upload-summary [role="status"]').text()).toBe('已完成 0 / 2 · 1 个已取消')
+        expect(wrapper.text()).not.toContain('失败')
         expect(wrapper.get('[data-status="queued"] strong').text()).toBe('第二份.txt')
         expect(wrapper.find('.upload-stop').exists()).toBe(false)
+        expect(wrapper.get('[data-status="cancelled"] .q-actions button').text()).toBe('重试')
+        const resume = wrapper.get('.upload-summary .primary-btn')
+        expect(resume.text()).toBe('上传 1 项，重试 1 项')
+        await resume.trigger('click')
+        await flushPromises()
+        expect(api.publicUpload.mock.calls.map(([, file]) => file.name)).toEqual(['第一份.txt', '第一份.txt', '第二份.txt'])
+        expect(wrapper.get('h1').text()).toBe('上传完成')
       } finally {
         wrapper.unmount()
       }
@@ -109,7 +122,10 @@ describe('ShareView upload lifecycle', () => {
     let failFirst!: (reason: Error) => void
     api.publicUpload.mockImplementationOnce(() => new Promise((_, reject) => { failFirst = reject }))
       .mockImplementationOnce((_token, _file, options) => new Promise((_, reject) => {
-        options.signal.addEventListener('abort', () => reject(new Error('上传已取消。')), { once: true })
+        options.signal.addEventListener('abort', () => {
+          options.onUnconfirmed('receipt')
+          reject(new Error('aborted'))
+        }, { once: true })
       }))
     const { wrapper } = await mountShare()
     try {
@@ -139,6 +155,12 @@ describe('ShareView upload lifecycle', () => {
       expect(signal.aborted).toBe(true)
       await flushPromises()
       expect(wrapper.find('.upload-summary .ghost-btn').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('已取消')
+      api.checkUploadOperation.mockResolvedValueOnce({ state: 'cancelled' })
+      await wrapper.get('[data-status="unknown"] .q-actions button').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-status="cancelled"] .q-status').text()).toBe('已取消')
+      expect(wrapper.get('[data-status="cancelled"] .q-actions button').text()).toBe('重试')
     } finally {
       wrapper.unmount()
     }

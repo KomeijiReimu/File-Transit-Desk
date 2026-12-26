@@ -8,6 +8,7 @@ import EmptyState from '@/components/EmptyState.vue'
 import GlassSelect from '@/components/GlassSelect.vue'
 import StateBlock from '@/components/StateBlock.vue'
 import { useUploadCancelButton } from '@/composables/useUploadCancelButton'
+import { isRetryableUpload } from '@/composables/useUploadQueue'
 import { locationChangedMessage, useSessionTransfers } from '@/services/transferSession'
 import { takeStagedFiles } from '@/services/transferIntake'
 import type { DirectoryInfo, UploadLimits } from '@/types'
@@ -236,6 +237,7 @@ watch(() => route.query, () => {
                   item.status === 'queued' ? '待上传'
                   : item.status === 'uploading' ? item.progress >= 100 ? '处理中…' : `上传中 ${item.progress}%`
                   : item.status === 'success' ? '已完成'
+                  : item.status === 'cancelled' ? '已取消'
                   : item.error
                 }}</span></template>
               </small>
@@ -247,7 +249,7 @@ watch(() => route.query, () => {
               </small>
             </div>
             <div class="q-actions">
-              <button v-if="item.status === 'error'" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryUpload(item)">重试</button>
+              <button v-if="isRetryableUpload(item)" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="retryUpload(item)">重试</button>
               <button v-if="item.status === 'unknown' && item.operationToken" class="mini-btn" type="button" :aria-description="item.file.name" :disabled="uploadBusy" @click="recheck(item)">查询结果</button>
               <button v-if="item === currentUpload && cancelButton" :key="cancelButton.key" v-bind="cancelButton.attrs" class="mini-btn danger" type="button"
                 aria-describedby="upload-current-file upload-stop-note">停止本轮上传</button>
