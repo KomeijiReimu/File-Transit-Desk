@@ -1615,6 +1615,9 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
   await download.uncheck()
   const hint = form.locator('#resource-upload-only-hint')
   await checkUploadOnlyHint(hint)
+  // Capture the actual checked options and their explanation together, not
+  // the path field or the later download-only state saved for account access.
+  await form.locator('.permission-fieldset').screenshot({ path: join(output, 'web-upload-only.png'), animations: 'disabled' })
   await download.check()
   await upload.uncheck()
   await hint.waitFor({ state: 'detached' })
