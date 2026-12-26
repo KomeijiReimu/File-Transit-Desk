@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from collections import Counter
 from contextlib import nullcontext
 import ctypes as C
 from ctypes import wintypes as W
@@ -347,10 +348,16 @@ def release_surface(proc, main, profile):
     return False
 
 
-def webview_endpoint(proc, profile):
+def webview_endpoint(proc, profile, read_errors):
     # Use only the fresh profile's random port, never scan ports or attach to a browser.
     for marker in profile.rglob('DevToolsActivePort'):
-        lines = marker.read_text(encoding='ascii').splitlines()
+        try:
+            lines = marker.read_text(encoding='ascii').splitlines()
+        except (FileNotFoundError, PermissionError) as error:
+            # Discovery can precede readable publication. Recheck this same
+            # profile on the next poll; persistent failures still time out.
+            read_errors[type(error).__name__] += 1
+            return None
         if len(lines) < 2:
             continue
         port, path = lines[:2]
@@ -502,7 +509,12 @@ def select_theme(page, name, preference):
 
 
 def connect_renderer(proc, profile, playwright, origin, evidence):
-    endpoint = wait_for(proc, lambda: webview_endpoint(proc, profile), 'owned WebView2 endpoint', 45)
+    read_errors = Counter()
+    try:
+        endpoint = wait_for(proc, lambda: webview_endpoint(proc, profile, read_errors), 'owned WebView2 endpoint', 45)
+    finally:
+        if read_errors:
+            print('WebView2 marker read errors:', json.dumps(read_errors), flush=True)
     browser = playwright.chromium.connect_over_cdp(endpoint, timeout=15000)
     url = re.compile(re.escape(origin) + r'/control(?:\?reopen=\d+)?$')
 
