@@ -49,7 +49,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run playwright install --with-deps --only-shell chromium ffmpeg
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk xdg-utils
       - name: Run browser regression and capture screenshots
         working-directory: tests/e2e
         run: DESKTOP_BIN="$TMPDIR/desktop" bun run test

@@ -3,31 +3,42 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, constants, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { chromium } from 'playwright'
 import { button, configure, dialog, startSharing, stopSharing } from './control.mjs'
-import { closeDesktop, guardLoopback, scratch } from './desktop.mjs'
+import { closeDesktop, guardLoopback } from './desktop.mjs'
 
-const { RUNNER_ENVIRONMENT, GITHUB_ACTIONS, DESKTOP_BIN, DISPLAY } = process.env
-assert(GITHUB_ACTIONS === 'true' && RUNNER_ENVIRONMENT === 'github-hosted' && DISPLAY && DESKTOP_BIN)
-const root = await mkdtemp(join(scratch, 'linux-window-'))
+const { RUNNER_ENVIRONMENT, GITHUB_ACTIONS, DESKTOP_BIN, DISPLAY, RUNNER_TEMP } = process.env
+assert(GITHUB_ACTIONS === 'true' && RUNNER_ENVIRONMENT === 'github-hosted' && DISPLAY && DESKTOP_BIN && RUNNER_TEMP)
+// Keep the profile and its Unix singleton socket off long checkout paths.
+const root = await mkdtemp(join(RUNNER_TEMP, 'ftd-'))
 const profile = join(root, 'chrome')
 const data = join(root, 'data')
 const browser = join(root, 'browser')
+const trace = join(root, 'handoffs')
+const events = { pages: 0, document: 0, exchange: 0, state: 0, ready: 0, openerError: false }
 let stage = 'setup', context, desktop, sender
 try {
+  stage = 'dependencies'
+  for (const bin of ['/usr/bin/xdg-open', '/usr/bin/google-chrome']) await access(bin, constants.X_OK)
   await mkdir(data)
   // Select the generic xdg-open BROWSER route for this app only. Restore the
   // display in the launcher and forward the single argument to our own profile.
   await writeFile(browser, `#!/bin/sh
 set -eu
+echo enter >> "$FTD_TRACE"
 test "$#" = 1
 export DISPLAY="$FTD_DISPLAY"
-exec google-chrome --user-data-dir="$FTD_PROFILE" --new-tab "$1"
+rc=0
+/usr/bin/google-chrome --user-data-dir="$FTD_PROFILE" --no-first-run --no-default-browser-check --new-tab "$1" || rc=$?
+echo "exit=$rc" >> "$FTD_TRACE"
+exit "$rc"
 `, { mode: 0o700 })
   const env = { PATH: '/usr/bin:/bin', HOME: process.env.HOME, XAUTHORITY: process.env.XAUTHORITY,
+    XDG_CURRENT_DESKTOP: 'X-Generic', FTD_TRACE: trace, LANG: 'C.UTF-8',
     BROWSER: browser, FTD_DISPLAY: DISPLAY, FTD_PROFILE: profile, TMPDIR: process.env.TMPDIR }
+  stage = 'profile'
   context = await chromium.launchPersistentContext(profile, {
     channel: 'chrome', headless: false, locale: 'zh-CN', viewport: { width: 1280, height: 800 },
   })
@@ -35,49 +46,71 @@ exec google-chrome --user-data-dir="$FTD_PROFILE" --new-tab "$1"
   const anchor = await context.newPage() // closing the control tab must not quit Chrome
   const errors = []
   context.on('weberror', () => errors.push(stage))
+  context.on('page', () => events.pages++)
+  context.on('response', response => {
+    const url = new URL(response.url())
+    if (url.hostname !== '127.0.0.1') return
+    if (url.pathname === '/control') events.document = response.status()
+    if (url.pathname === '/control/api/exchange') events.exchange = response.status()
+    if (url.pathname === '/control/api/state') events.state = response.status()
+  })
   async function launch(reopen) {
+    const phase = reopen ? 'reopen' : 'initial'
+    stage = `${phase}-dispatch`
+    events.document = events.exchange = events.state = 0
     const loaded = context.waitForEvent('response', response => {
       const url = new URL(response.url())
       return url.hostname === '127.0.0.1' && url.pathname === '/control/api/state'
     })
-    const child = spawn(resolve(DESKTOP_BIN), ['-data', data], { cwd: root, stdio: 'ignore', env })
+    const child = spawn(resolve(DESKTOP_BIN), ['-data', data], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], env })
+    child.stderr.setEncoding('utf8').on('data', data => {
+      if (/无法打开窗口|未能打开控制中心/.test(data)) events.openerError = true
+    })
     if (reopen) sender = child
     else desktop = child
-    const [response, [code]] = await Promise.all([loaded,
-      reopen ? once(child, 'exit', { signal: AbortSignal.timeout(10_000) }) : once(child, 'spawn')])
-    if (reopen) assert.equal(code, 0)
+    const dispatched = reopen ? once(child, 'exit', { signal: AbortSignal.timeout(10_000) }) : once(child, 'spawn')
+    const [response] = await Promise.all([loaded, dispatched.then(([code]) => {
+      if (reopen) assert.equal(code, 0)
+      stage = `${phase}-state`
+    })])
+    stage = `${phase}-profile`
     const page = response.frame().page()
     assert(response.ok() && page !== anchor && desktop.exitCode === null)
     const state = await response.json()
     assert(Boolean(state.running) === reopen && !state.stopping && state.settings.access === 'open')
+    stage = `${phase}-button`
     await button(page, reopen ? '停止共享' : '开启共享').waitFor()
     const url = new URL(page.url())
     assert(url.href === `${new URL(response.url()).origin}/control`)
+    assert.equal(events.exchange, 200)
+    assert.equal(events.state, 200)
+    console.log(`Linux xdg-open: ${phase} exchange=200 state=200 button=visible`)
     return { page, state, api: `${url.origin}/control/api` }
   }
-  stage = 'initial-open'
   const first = await launch(false)
   const original = first.page.url()
   stage = 'start-loopback'
   const endpoint = await guardLoopback(first.page, new URL(original))
-  async function checkReady() {
+  async function checkReady(point) {
+    stage = `ready-${point}`
     const res = await fetch(`${endpoint.origin}/api/health/ready`, { redirect: 'error', signal: AbortSignal.timeout(3000) })
     assert(res.status === 200 && (await res.json()).ready === true)
+    events.ready++
+    console.log(`Linux xdg-open: ${point} ready=true`)
   }
   const desk = { ...first, ...endpoint, issued: 0 }
   context.on('request', request => { if (request.url() === `${desk.api}/link`) desk.issued++ })
   await configure(desk, 'open')
   await startSharing(desk)
-  await checkReady()
+  await checkReady('before-close')
   await first.page.close()
-  await checkReady()
-  stage = 'reopen'
+  await checkReady('tab-closed')
   const next = await launch(true)
   const { page, state } = next
   assert(page.url() === original && !anchor.isClosed() && page !== first.page)
   assert(state.settings.host === endpoint.host && state.settings.port === endpoint.port && state.settings.autoHost === false)
   assert(state.inbox && state.inbox === first.state.inbox && state.managementId && state.managementId === desk.state.managementId)
-  await checkReady()
+  await checkReady('after-reopen')
   assert(new URL((await page.getByTestId('host-address').innerText()).trim()).origin === endpoint.origin)
   stage = 'stop-loopback'
   await stopSharing({ ...desk, ...next })
@@ -95,10 +128,13 @@ exec google-chrome --user-data-dir="$FTD_PROFILE" --new-tab "$1"
   ])
   assert(exit === 0 && reply.ok() && (await reply.json()).ok === true)
   assert.equal(errors.length, 0)
-  console.log('Linux xdg-open: started loopback, closed tab, reopened same listener, stopped, UI quit, clean exit')
+  assert.equal(events.ready, 3)
+  console.log('Linux xdg-open: same listener and management generation, stopped, UI quit, exit=0')
 } catch (error) {
   // Neither exception bodies nor browser URLs belong in Actions logs.
-  console.error(`Linux desktop failed: ${stage}; timeout=${['TimeoutError', 'AbortError'].includes(error.name)}`)
+  const marks = (await readFile(trace, 'utf8').catch(() => '')).split('\n').filter(line => /^(enter|exit=\d{1,3})$/.test(line))
+  console.error(`Linux desktop failed: ${stage}; timeout=${['TimeoutError', 'AbortError'].includes(error.name)}`,
+    { ...events, marks, desktopExit: desktop?.exitCode, senderExit: sender?.exitCode })
   process.exitCode = 1
 } finally {
   const cleanup = await Promise.allSettled([closeDesktop(sender), closeDesktop(desktop), context?.close()])
