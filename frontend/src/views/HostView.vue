@@ -68,6 +68,13 @@ const origin = computed(() => {
   if (candidates.includes(preferred.value)) return preferred.value
   return boundOrigin(current.settings, candidates) || candidates.find(addr => !isLoopback(addr)) || candidates[0] || ''
 })
+const importHint = computed(() => {
+  const current = state.value
+  if (!undoable.value?.imported || !current || busy.value || current.stopping || current.error) return ''
+  if (!current.running) return '要让其他设备下载，请先开启共享。'
+  if (!origin.value || isLoopback(origin.value)) return '' // 连接卡已显示网络设置或地址不可用的提示。
+  return '在手机的共享首页点文件旁的「下载」。'
+})
 const managed = computed(() => {
   const name = panel.value
   return name === 'accounts' || name === 'activity' || name === 'messages' || name === 'links' || name === 'inbox' ? name : undefined
@@ -170,7 +177,7 @@ async function closeTransfers() {
           </div>
         </section>
         <div v-if="notice" class="hd-banner" role="status">
-          <HostIcon name="check" /><div><p>{{ notice }}</p>
+          <HostIcon name="check" /><div><p>{{ notice }}{{ importHint }}</p>
             <small v-if="undoable" id="hd-undo-impact">撤销只移除本次添加的共享项，不删除本机文件。<template v-if="state.running">撤销后，{{ resourceNotice(state, true) }}</template></small>
           </div>
           <button v-if="undoable" :key="undoable.revision" type="button" class="hd-button" aria-describedby="hd-undo-impact" :disabled="busy || locked || !!panel" @click="undoAddition">撤销添加</button>

@@ -1511,6 +1511,7 @@ describe('本机控制中心', () => {
     await wrapper.get('main').trigger('drop', { dataTransfer: { files } })
     await click('导入')
     expect(state.settings.resources).toHaveLength(4)
+    expect(wrapper.get('.hd-banner p').text()).toBe('已添加 2 个文件副本。要让其他设备下载，请先开启共享。')
     expect(wrapper.get('#hd-undo-impact').text()).toContain('不删除本机文件')
     await click('撤销添加')
     expect(payload('save', 1)).toMatchObject({ revision: 'saved-1', resources: original.slice().reverse() })
@@ -1518,6 +1519,24 @@ describe('本机控制中心', () => {
     expect(wrapper.text()).toContain('已撤销添加')
     expect(wrapper.find('#hd-undo-impact').exists()).toBe(false)
     expect(calls.filter(call => call.endpoint.startsWith('import?'))).toHaveLength(2)
+  })
+
+  it('导入后的下载指引跟随共享状态，仅本机或地址失效时不引导手机下载', async () => {
+    state.settings.revision = 'first'
+    afterSave = () => { state.settings.revision = 'added' }
+    await openDesk()
+    await wrapper.get('main').trigger('drop', { dataTransfer: { files: [new File(['x'], 'extra.txt')] } })
+    await click('导入')
+    const banner = () => wrapper.get('.hd-banner p').text()
+    expect(banner()).toContain('请先开启共享')
+    await click('开启共享')
+    expect(banner()).toBe('已添加 1 个文件副本。在手机的共享首页点文件旁的「下载」。')
+    for (const addresses of [[loopback], []]) {
+      state.addresses = addresses
+      await poll()
+      expect(banner()).toBe('已添加 1 个文件副本。')
+    }
+    expect(button('撤销添加').exists()).toBe(true)
   })
 
   it('添加后提示撤销带来的重启，其他窗口更改设置后不能撤销旧操作', async () => {

@@ -66,7 +66,7 @@ export function useHost(launchKey: string | null) {
   const importFile = computed(() => importFiles.value[0])
   const importedPath = computed(() => importedPaths.value[0] ?? '')
   const notice = ref('')
-  const lastAddition = shallowRef<{ revision: string; ids: Set<string>; message: string }>()
+  const lastAddition = shallowRef<{ revision: string; ids: Set<string>; message: string; imported: boolean }>()
   const undoable = computed(() => {
     const added = lastAddition.value
     return added && added.message === notice.value && state.value?.settings.revision === added.revision ? added : undefined
@@ -458,7 +458,7 @@ export function useHost(launchKey: string | null) {
     if (!added.length || ids.has(undefined) || ids.size !== added.length) return
     if (before.resources.some(entry => resourceIndex(resources, entry) < 0)) return
     notice.value = message
-    lastAddition.value = { revision, ids: new Set([...ids].filter((id): id is string => !!id)), message }
+    lastAddition.value = { revision, ids: new Set([...ids].filter((id): id is string => !!id)), message, imported: pending.value === 'import' }
   }
 
   function undoAddition() {

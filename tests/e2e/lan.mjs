@@ -179,6 +179,7 @@ async function desk(page) {
     assert(saved.managementId === live.managementId && saved.settings.access === 'open')
     assert.deepEqual(advertised(saved), [address])
     await resource(page, outgoing.name).waitFor()
+    await page.getByText('已添加 1 个文件副本。在手机的共享首页点文件旁的「下载」。', { exact: true }).waitFor()
     await publish('imported')
 
     stage = 'enable-chat'
