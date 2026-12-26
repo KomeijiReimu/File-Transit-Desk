@@ -678,7 +678,9 @@ async function importedDownload(browser, desk, { dropRoot } = {}) {
     const source = join(dropRoot, item.name)
     await writeFile(source, item.buffer, { flag: 'wx' })
     await checkUndoAddition(desk, source, item)
-    report.at(-1).undo = { originalUnchanged: true, previousSharesRestored: true }
+    report.at(-1).undo = { originalUnchanged: true, previousSharesRestored: true, hiddenBySearchCleared: true, canonicalReceiptMatched: true }
+    await page.getByRole('searchbox', { name: '搜索名称或路径' }).fill('未匹配的共享名称')
+    await text(page, '没有找到匹配的共享内容').waitFor()
     await dropFiles(page, [source])
   } else {
     const [chooser] = await Promise.all([
@@ -687,14 +689,18 @@ async function importedDownload(browser, desk, { dropRoot } = {}) {
     await chooser.setFiles(item)
   }
   const id = await confirmImportCopy(desk, item)
-  if (dropRoot) await rm(join(dropRoot, item.name)) // Download must come from the saved copy.
+  if (dropRoot) {
+    assert.equal(await page.getByRole('searchbox', { name: '搜索名称或路径' }).inputValue(), '')
+    assert.equal(await button(resource(page, item.name), item.name).getAttribute('aria-pressed'), 'true')
+    await rm(join(dropRoot, item.name)) // Download must come from the saved copy.
+  }
   const issued = desk.issued
   await startSharing(desk)
   const visitor = await newPage(browser, phone)
   try {
     await downloadCopy(visitor, desk.origin, item, id)
     assert.equal(desk.issued, issued)
-    if (dropRoot) report.at(-1).dragImport = { sourceRemoved: true, matchedBytes: item.buffer.length }
+    if (dropRoot) report.at(-1).dragImport = { sourceRemoved: true, matchedBytes: item.buffer.length, hiddenBySearchCleared: true }
   } finally {
     await visitor.close()
   }
@@ -1203,6 +1209,47 @@ async function missingShareReply(admin, service) {
   }
 }
 
+async function shareReceipt(browser, admin, service) {
+  // The preceding lost-reply fixture left an active link for this exact file.
+  const name = 'receipt-check.txt'
+  const query = new URLSearchParams({ type: 'download', dirId: service.dirId, path: name })
+  await admin.goto(`${service.origin}/tokens?${query}`)
+  const rows = admin.locator('.tokens-table tbody tr').filter({ hasText: name })
+  await text(rows, '可用').waitFor()
+  assert.equal(await rows.count(), 1)
+  await button(admin, '生成链接').click()
+  const current = rows.filter({ hasText: '本次创建' })
+  await current.waitFor()
+  assert.equal(await rows.count(), 2)
+  const created = admin.locator('.created-link')
+  const address = new URL(await created.getByLabel('分享链接', { exact: true }).inputValue())
+  assert(address.origin === service.origin && /^\/share\/[^/]+$/.test(address.pathname))
+  await admin.locator('input[aria-describedby~="token-path-help"]').fill('note.txt')
+  await text(created, `下载链接已创建：收件箱 · ${name}`).waitFor()
+  await shot(admin, 'share-receipt')
+  const visitor = await newPage(browser, phone)
+  try {
+    await visitor.goto(address.href)
+    await visitor.getByRole('heading', { name, exact: true }).waitFor()
+    await button(visitor, '下载文件').waitFor()
+    await button(current, '撤销').click()
+    const confirm = dialog(admin, '撤销此分享链接？')
+    await confirm.getByText(/这是本次创建的链接/).waitFor()
+    await text(confirm, `下载 · 收件箱 · ${name}`).waitFor()
+    await button(confirm, '确认撤销').click()
+    await created.waitFor({ state: 'detached' })
+    await text(rows, '已撤销').waitFor()
+    assert.equal(await current.count(), 0)
+    assert.equal(await text(rows, '可用').count(), 1)
+    await visitor.reload()
+    await text(visitor, '该分享链接已被撤销。').waitFor()
+    assert.equal(await button(visitor, '下载文件').count(), 0)
+    report.at(-1).shareReceipt = { targetPreserved: true, revokedOnPhone: true, otherLinkStillListedAsValid: true }
+  } finally {
+    await visitor.close()
+  }
+}
+
 async function oneTimeShare(browser, admin, service, kind) {
   await admin.goto(`${service.origin}/files?dirId=${encodeURIComponent(service.dirId)}`)
   const note = admin.locator('tr').filter({ hasText: 'note.txt' })
@@ -1341,6 +1388,7 @@ async function run() {
       await step('Anonymous: use a single-use download', () => oneTimeShare(browser, admin, service, 'download'))
       await step('Anonymous: use a single-use upload', () => oneTimeShare(browser, admin, service, 'upload'))
       await step('Administrator: check records after losing a committed share response', () => missingShareReply(admin, service))
+      await step('Administrator: edit the draft and revoke only the newly created link', () => shareReceipt(browser, admin, service))
       await step('Administrator: render and page a thousand-file directory', () =>
         observeDirectory(admin, service, shot, report.at(-1)))
       await step('Administrator: add a path without an ID and change access between two signed-in phones', () =>
