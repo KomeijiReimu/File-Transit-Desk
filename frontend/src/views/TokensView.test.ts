@@ -55,8 +55,13 @@ describe('分享创建结果', () => {
     const wrapper = await mountForm()
     const form = wrapper.get('.token-create-form')
     expect(form.text()).toContain('不能创建公开链接')
-    expect(form.get('button[type=submit]').attributes('disabled')).toBeDefined()
-    if (other) expect(form.get<HTMLInputElement>('input[aria-describedby="token-path-help token-path-error"]').element.value).toBe('')
+    if (other) {
+      expect(form.get('button[type=submit]').attributes('disabled')).toBeDefined()
+      expect(form.get<HTMLInputElement>('input[aria-describedby="token-path-help token-path-error"]').element.value).toBe('')
+    } else {
+      expect(form.find('button[type=submit]').exists()).toBe(false)
+      expect(form.get('[role=status]').text()).toContain('不能创建公开链接')
+    }
     await form.trigger('submit')
     await flushPromises()
     expect(api.createToken).not.toHaveBeenCalled()
