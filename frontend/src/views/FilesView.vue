@@ -735,6 +735,7 @@ function canInspectDirectory(dir: DirectoryInfo) {
 }
 
 function resourcePermissionLabel(dir: DirectoryInfo) {
+  if (directDownload.value?.id === dir.id && directDownload.value.resourceVersion === dir.resourceVersion) return '正在准备下载…'
   const upload = permitsUpload(dir)
   const download = permitsDownload(dir)
   if (upload && download) return '可发送和下载'
@@ -968,7 +969,8 @@ onBeforeUnmount(() => {
               <FileRow v-for="dir in visibleLocations" :key="dir.id" :name="dir.label || dir.name" :directory="dir.type !== 'file'"
                 :action="`打开 ${dir.label || dir.name}`" :caption="resourcePermissionLabel(dir)" :forward="!canDownloadLocation(dir)" @open="navigateToPath('', dir.id)">
                 <button v-if="canDownloadLocation(dir)" :key="dir.resourceVersion" type="button" class="file-tool file-download file-location-download"
-                  :aria-label="`下载 ${dir.label || dir.name}`" :disabled="!!directDownload" :aria-busy="directDownload?.id === dir.id" @click="downloadLocation(dir)">
+                  :aria-label="`下载 ${dir.label || dir.name}`" :disabled="!!directDownload" :aria-busy="directDownload?.id === dir.id"
+                  :aria-description="directDownload ? directDownload.id === dir.id ? '正在准备下载…' : '正在准备另一项下载，请稍候。' : undefined" @click="downloadLocation(dir)">
                   <span v-if="directDownload?.id === dir.id" class="loader" aria-hidden="true" />
                   <FileToolIcon v-else name="download" /><span class="file-action-name">下载</span>
                 </button>
