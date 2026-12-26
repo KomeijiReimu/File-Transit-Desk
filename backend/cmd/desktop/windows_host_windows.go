@@ -45,11 +45,13 @@ type nativeControl struct {
 	requests    chan windowRequest
 	hwnd        uintptr // immutable after ready
 	// Below this line access is confined to the window's STA.
-	exiting, destroyed bool
-	controller         *webController
-	view               *webView
-	document           string // never retain the fragment
-	dpi                int32
+	exiting, destroyed   bool
+	controller           *webController
+	view                 *webView
+	document             string // never retain the fragment
+	dpi                  int32
+	loading, loadingFont uintptr
+	launchForeground     windows.HWND
 }
 
 func startWebView(dir string) *nativeControl {
@@ -111,6 +113,7 @@ func (v *nativeControl) run(dir string) {
 	defer close(v.done)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	v.launchForeground = windows.GetForegroundWindow()
 	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil && !errors.Is(err, syscall.Errno(1)) {
 		return
 	}
@@ -142,6 +145,7 @@ func (v *nativeControl) run(dir string) {
 		}
 	}()
 	defer v.release()
+	defer v.dismissLoading()
 	winUser.NewProc("SendMessageW").Call(v.hwnd, 0x80, 0, small) // WM_SETICON
 	winUser.NewProc("SendMessageW").Call(v.hwnd, 0x80, 1, large)
 	v.dpi = 96
@@ -158,6 +162,8 @@ func (v *nativeControl) run(dir string) {
 	if timer, _, _ := winUser.NewProc("SetTimer").Call(v.hwnd, 1, 15000, 0); timer == 0 {
 		return
 	}
+	// Feedback is optional. Never delay creation or change the failure deadline.
+	winUser.NewProc("SetTimer").Call(v.hwnd, loadingTimer, 700, 0)
 	registerWebViewEvents()
 	if err := webviewloader.CreateCoreWebView2EnvironmentWithOptions(v, webviewloader.WithUserDataFolder(dir),
 		webviewloader.WithAdditionalBrowserArguments(controlWebViewArgs)); err != nil {
@@ -175,6 +181,7 @@ func (v *nativeControl) run(dir string) {
 }
 
 func (v *nativeControl) exit() {
+	takeLoadingWake(v.hwnd, true)
 	if !v.exiting && !v.destroyed {
 		// A COM callback can execute inside GetMessage rather than DispatchMessage.
 		winUser.NewProc("PostMessageW").Call(v.hwnd, 0, 0, 0)
@@ -210,12 +217,23 @@ func workArea(hwnd uintptr) windows.Rect {
 func (v *nativeControl) resize() {
 	var rect windows.Rect
 	winUser.NewProc("GetClientRect").Call(v.hwnd, uintptr(unsafe.Pointer(&rect)))
-	v.controller.setBounds(rect)
+	if v.loading != 0 {
+		winUser.NewProc("MoveWindow").Call(v.loading, 0, 0, uintptr(rect.Right), uintptr(rect.Bottom), 1)
+	}
+	if v.controller != nil {
+		v.controller.setBounds(rect)
+	}
 }
 
 func (v *nativeControl) visible(show uintptr) {
-	if v.controller != nil {
+	if v.controller != nil && (show == 0 || v.loading == 0) {
 		syscall.SyscallN(v.controller.vtbl.putVisible, uintptr(unsafe.Pointer(v.controller)), show)
+	}
+}
+
+func (v *nativeControl) focusView() {
+	if v.controller != nil && v.loading == 0 {
+		syscall.SyscallN(v.controller.vtbl.moveFocus, uintptr(unsafe.Pointer(v.controller)), 0)
 	}
 }
 
@@ -230,6 +248,19 @@ func (v *nativeControl) show(target string) error {
 			return err
 		}
 	}
+	if v.loading != 0 {
+		// A tray click can race Navigate or child destruction. Honor it once,
+		// unless a newer close/minimize has already withdrawn the request.
+		v.dismissLoading().restore(v.hwnd)
+		iconic, _, _ := winUser.NewProc("IsIconic").Call(v.hwnd)
+		if iconic == 0 && windows.IsWindowVisible(windows.HWND(v.hwnd)) {
+			v.visible(1)
+			if windows.GetForegroundWindow() == windows.HWND(v.hwnd) {
+				v.focusView()
+			}
+		}
+		return nil
+	}
 	v.visible(1)
 	activateControl(v.hwnd)
 	return nil
@@ -237,6 +268,10 @@ func (v *nativeControl) show(target string) error {
 
 func (v *nativeControl) handle(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	switch msg {
+	case wmLoadingOpen:
+		if !v.exiting && v.loading != 0 {
+			takeLoadingWake(hwnd, false).restore(hwnd)
+		}
 	case wmControlRequest:
 		select {
 		case req := <-v.requests:
@@ -250,12 +285,23 @@ func (v *nativeControl) handle(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	case 0x113: // WM_TIMER
 		if w == 1 && v.controller == nil {
 			v.exit()
+		} else if w == loadingTimer && !v.exiting && v.controller == nil && v.loading == 0 {
+			winUser.NewProc("KillTimer").Call(hwnd, loadingTimer)
+			if v.createLoading() {
+				if windows.GetForegroundWindow() == v.launchForeground {
+					activateControl(hwnd)
+				} else {
+					showLoadingInBackground(hwnd)
+				}
+			}
 		}
 	case 0x10: // WM_CLOSE: preserve the live document and its sessionStorage.
+		takeLoadingWake(hwnd, false)
 		winUser.NewProc("ShowWindow").Call(hwnd, windows.SW_HIDE)
 		v.visible(0)
 	case 0x02: // WM_DESTROY
 		v.destroyed = true
+		v.loading = 0 // Windows destroys the children; the STA still owns the font.
 		winHandlers.Delete(hwnd)
 		v.exit()
 	case 0x24: // WM_GETMINMAXINFO
@@ -267,13 +313,17 @@ func (v *nativeControl) handle(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	case 0x2e0: // WM_DPICHANGED
 		if l != 0 && w&0xffff != 0 {
 			v.dpi = int32(w & 0xffff)
+			if v.loading != 0 {
+				v.setLoadingFont()
+			}
 			r := (*windows.Rect)(unsafe.Pointer(l))
 			winUser.NewProc("MoveWindow").Call(hwnd, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 1)
 		}
 	case 0x05: // WM_SIZE
 		if w == 1 {
+			takeLoadingWake(hwnd, false)
 			v.visible(0)
-		} else if v.controller != nil {
+		} else if v.controller != nil || v.loading != 0 {
 			v.resize()
 			v.visible(1)
 		}
@@ -282,9 +332,7 @@ func (v *nativeControl) handle(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 			syscall.SyscallN(v.controller.vtbl.positionChanged, uintptr(unsafe.Pointer(v.controller)))
 		}
 	case 0x07: // WM_SETFOCUS
-		if v.controller != nil {
-			syscall.SyscallN(v.controller.vtbl.moveFocus, uintptr(unsafe.Pointer(v.controller)), 0)
-		}
+		v.focusView()
 	default:
 		r, _, _ := winDefaultProc.Call(hwnd, uintptr(msg), w, l)
 		return r

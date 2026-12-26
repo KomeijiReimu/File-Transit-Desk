@@ -73,6 +73,10 @@ func (v *nativeControl) created(hr int32, controller *webController) {
 	}
 	controller.vtbl.AddRef(unsafe.Pointer(controller))
 	v.controller = controller
+	winUser.NewProc("KillTimer").Call(v.hwnd, loadingTimer)
+	if v.loading != 0 {
+		v.visible(0) // Keep the native label in front until the first Navigate succeeds.
+	}
 	v.view = controller.getView()
 	if v.view == nil || !v.configure() || (configureSmokeWebView != nil && !configureSmokeWebView(v)) {
 		v.exit()

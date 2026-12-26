@@ -191,6 +191,13 @@ func trayPopup(hwnd uintptr) uintptr {
 }
 
 func startTray(reopen func(), quit func()) func() {
+	open := func() {
+		// Decide on the tray thread, before an ordinary reopen could queue
+		// behind the in-progress creation and undo a subsequent WM_CLOSE.
+		if !wakeLoading(windows.GetForegroundWindow()) {
+			go reopen()
+		}
+	}
 	ready := make(chan uintptr, 1)
 	done := make(chan struct{})
 	go func() {
@@ -223,11 +230,11 @@ func startTray(reopen func(), quit func()) func() {
 			case msg == winTrayMessage && w == uintptr(data.id):
 				switch l {
 				case 0x202: // WM_LBUTTONUP
-					go reopen()
+					open()
 				case 0x205: // WM_RBUTTONUP
 					switch trayPopup(hwnd) {
 					case winOpenCommand:
-						go reopen()
+						open()
 					case winExitCommand:
 						go quit()
 					}

@@ -36,6 +36,9 @@ user.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
 user.GetWindowLongW.argtypes = [W.HWND, C.c_int]
 user.GetWindow.argtypes = [W.HWND, W.UINT]
 user.GetWindow.restype = W.HWND
+user.GetForegroundWindow.restype = W.HWND  # Compare only; never inspect another window.
+user.GetDlgItem.argtypes = [W.HWND, C.c_int]
+user.GetDlgItem.restype = W.HWND
 user.GetClientRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
 user.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
 user.SetWindowPos.argtypes = [W.HWND, W.HWND, C.c_int, C.c_int, C.c_int, C.c_int, W.UINT]
@@ -745,7 +748,6 @@ WATCH_SETTINGS = '''button => {
 
 def measure_settings_clicks(proc, pair, state, page, output, evidence):
     main, tray = pair
-    user.GetForegroundWindow.restype = W.HWND  # Compare only; never inspect another window.
     report = evidence['settingsClicks']
     report.update(status='incomplete', pairs=[], measurement=(
         'CDP clicks, not physical system input. Status complete means only that three pairs were collected. '
@@ -821,13 +823,39 @@ def measure_settings_clicks(proc, pair, state, page, output, evidence):
         print('Settings clicks:', json.dumps(report), flush=True)
 
 
+def opening_notice(proc, main, startup):
+    # Only inspect the app's dedicated static. The controller can take over
+    # between any two samples; never record arbitrary window or page text.
+    child = user.GetDlgItem(main, 0x4654)
+    if not child:
+        return False
+    if startup['noticeVerified']:
+        return True
+    name = C.create_unicode_buffer(32)
+    rect = W.RECT()
+    label = C.create_unicode_buffer(64)
+    if (owned(proc, child) and user.GetClassNameW(child, name, len(name))
+            and name.value.lower() == 'static' and user.IsWindowVisible(child)
+            and user.GetWindowRect(child, C.byref(rect)) and rect.right > rect.left and rect.bottom > rect.top
+            and user.SendMessageTimeoutW(child, 0x000D, len(label), C.addressof(label), 2, 200, None)
+            and user.GetDlgItem(main, 0x4654) == child):  # WM_GETTEXT
+        require(label.value == '正在打开文件传输台…', 'Unexpected startup feedback.')
+        startup['noticeVerified'] = True
+    return True
+
+
 def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
     started = time.monotonic()
     pair = wait_for(proc, lambda: windows(proc), 'native control and tray HWNDs', 45)
     main, tray = pair
     expected_pair = ((main, window_thread(proc, main, 'control'), 'FileTransitDeskControl'),
                      (tray, window_thread(proc, tray, 'tray'), 'FileTransitDeskWindow'))
-    startup = {'pairMs': round((time.monotonic() - started) * 1000), 'incompleteSamples': 0}
+    startup = {'pairMs': round((time.monotonic() - started) * 1000), 'incompleteSamples': 0,
+               'noticeVerified': False,
+               'measurement': 'From observation after Popen; visible HWND may still be loading. '
+                              'Notice removal is not page readiness. Final check includes driver overhead.'}
+    if not playwright and menu_evidence is None:
+        startup['trayDuringNotice'] = {key: {'status': 'not observed'} for key in ('hidden', 'minimized')}
 
     def state(expected):
         if windows(proc, expected_pair) is None:
@@ -838,9 +866,48 @@ def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
             return expected == 'hidden'
         return expected == ('minimized' if user.IsIconic(main) else 'visible')
 
+    def check_loading_reopen():
+        # Use the naturally slow first launch only. Never stall WebView2 to
+        # manufacture a sample or count a post-navigation restore as a pass.
+        for before, action in (('hidden', (WM_CLOSE,)), ('minimized', (WM_SYSCOMMAND, SC_MINIMIZE))):
+            child = user.GetDlgItem(main, 0x4654)
+            if not child:
+                break
+            sample = startup['trayDuringNotice'][before]
+            sample.update(status='hide or minimize failed')
+            post(proc, main, *action)
+            wait_for(proc, lambda: state(before), f'{before} during startup', timeout=3, interval=0.02)
+            pending = user.GetDlgItem(main, 0x4654) == child
+            sample.update(status='restore failed', noticeAtClick=pending)
+            clicked = time.monotonic()
+            post(proc, tray, *TRAY_CLICK)
+            wait_for(proc, lambda: state('visible'), 'tray restore during startup', timeout=3, interval=0.02)
+            elapsed = round((time.monotonic() - clicked) * 1000)
+            same_notice = pending and user.GetDlgItem(main, 0x4654) == child and bool(user.IsWindowVisible(child))
+            sample.update(status='restored during notice' if same_notice else 'handoff not timed',
+                          restoreMs=elapsed, sameNoticeVisible=same_notice,
+                          foregroundAtRestore=user.GetForegroundWindow() == main)
+            if not same_notice:
+                break
+
+    def presented():
+        if not state('visible'):
+            return False
+        startup.setdefault('visibleMs', round((time.monotonic() - started) * 1000))
+        if not opening_notice(proc, main, startup):
+            return True
+        if startup['noticeVerified'] and 'noticeMs' not in startup:
+            startup['noticeMs'] = round((time.monotonic() - started) * 1000)
+            startup['foregroundAtNotice'] = user.GetForegroundWindow() == main
+            if 'trayDuringNotice' in startup:
+                check_loading_reopen()
+        return False
+
     try:
-        wait_for(proc, lambda: state('visible'), 'visible native control')
-        startup['visibleMs'] = round((time.monotonic() - started) * 1000)
+        wait_for(proc, presented, 'visible native control after startup feedback')
+        startup['withoutNoticeMs'] = round((time.monotonic() - started) * 1000)
+        if not startup['noticeVerified'] and startup['visibleMs'] > 1000:
+            print('::warning::Slow first window; no verified startup feedback observed.', flush=True)
     except SystemExit:
         # Keep startup diagnostics even before the first capture, without
         # exporting window titles, user paths, process arguments or launch keys.
@@ -874,6 +941,11 @@ def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
         else:
             surface = wait_for(proc, lambda: release_surface(proc, main, profile), 'responsive native WebView2 child')
             dimensions = {'responsiveSurface': surface}
+        require(not user.GetDlgItem(main, 0x4654), 'Startup feedback remained over the control window.')
+        if label in ('launch', 'tray-menu-baseline'):
+            key = 'verifiedStartButtonMs' if render else 'responsiveSurfaceMs'
+            startup[key] = round((time.monotonic() - started) * 1000)
+            print('Startup handoff:', json.dumps(startup), flush=True)
         rect = W.RECT()
         require(user.GetClientRect(main, C.byref(rect)), 'Missing native client area.')
         dimensions['clientPixels'] = [rect.right, rect.bottom]
