@@ -119,6 +119,90 @@ export async function homeDownloads(page, desk, root, shot, record) {
   return { blockedWhilePending: true, matchedFiles: files.length, singleRemainingMatched: true, leases: requests.length, returnedHome: true }
 }
 
+// This is a change *inside* a shared directory. No new share is published and
+// the visitor should not have to back out, sign in again or reload the page.
+export async function refreshFolder(page, desk, root, shot) {
+  const folder = join(root, 'shared-folder')
+  const subdir = '行程'
+  const name = '车票-2.txt'
+  const bytes = Buffer.from('新车票：周五出发\n')
+  await mkdir(join(folder, subdir), { recursive: true })
+  await writeFile(join(folder, subdir, '车票-1.txt'), 'original')
+  await writeFile(join(folder, subdir, '地图.txt'), 'unrelated')
+  await configure(desk, 'open')
+  const library = await setResource(desk, { path: folder, name: '旅行资料', download: true, upload: false })
+  await startSharing(desk)
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.goto(desk.origin)
+  await tap(button(page, '打开 旅行资料'))
+  await tap(button(page, `打开 ${subdir}`))
+  const table = page.getByRole('table', { name: '文件列表', exact: true })
+  await button(table, '下载 地图.txt').waitFor()
+  const search = page.getByRole('searchbox', { name: '搜索名称' })
+  const sort = page.getByRole('combobox', { name: '排序方式' })
+  await search.fill('车票')
+  await sort.selectOption('nameDesc')
+  await tap(button(page, '切换到网格视图'))
+  await button(table, '下载 车票-1.txt').waitFor()
+  const downloadButton = button(table, `下载 ${name}`)
+  assert.equal(await downloadButton.count(), 0)
+  const url = page.url()
+  let navigations = 0, visits = 0
+  page.on('framenavigated', frame => { if (frame === page.mainFrame()) navigations++ })
+  page.on('request', request => { if (request.url() === `${desk.origin}/api/auth/visit`) visits++ })
+  await writeFile(join(folder, subdir, name), bytes, { flag: 'wx' })
+  const refresh = button(page, '刷新文件列表')
+  const box = await refresh.boundingBox()
+  assert(box && box.width >= 44 && box.height >= 44 && box.x >= 0 && box.x + box.width <= 320)
+  const [response] = await Promise.all([page.waitForResponse(`${desk.origin}/api/files/list?*`), tap(refresh)])
+  const params = new URL(response.url()).searchParams
+  assert(response.ok() && params.get('dirId') === library.id && params.get('path') === subdir && params.get('page') === '1')
+  assert((await response.json()).entries.some(row => row.name === name))
+  await downloadButton.waitFor()
+  assert.equal(page.url(), url)
+  assert.equal(navigations, 0)
+  assert.equal(visits, 0)
+  assert.equal(await search.inputValue(), '车票')
+  assert.equal(await sort.inputValue(), 'nameDesc')
+  assert.equal(await table.getAttribute('data-layout'), 'grid')
+  assert.equal(await button(table, '下载 地图.txt').count(), 0)
+  assert.deepEqual(await table.getByRole('button', { name: /^下载 车票-/ }).evaluateAll(items =>
+    items.map(item => item.getAttribute('aria-label'))), [`下载 ${name}`, '下载 车票-1.txt'])
+  await shot(page, 'visitor-folder-refresh', { fullPage: false })
+  const [download, issued] = await Promise.all([
+    page.waitForEvent('download'), page.waitForResponse(`${desk.origin}/api/files/download-lease`), tap(downloadButton),
+  ])
+  const target = issued.request().postDataJSON()
+  assert(issued.ok() && target.dirId === library.id && target.path === `${subdir}/${name}` && target.resourceVersion)
+  assert.deepEqual(await readFile(await download.path()), bytes)
+
+  // Let a second refresh finish only after the parent is on screen. A back
+  // button that waits for the old request cannot complete this sequence.
+  let resume
+  const held = new Promise(resolve => { resume = resolve })
+  const list = `${desk.origin}/api/files/list?*`
+  await page.route(list, async route => { await held; await route.continue() }, { times: 1 })
+  const child = button(table, `打开 ${subdir}`)
+  let late
+  try {
+    ;[late] = await Promise.all([page.waitForRequest(list), tap(refresh)])
+    assert.equal(new URL(late.url()).searchParams.get('path'), subdir)
+    const [parent] = await Promise.all([page.waitForResponse(list), tap(button(page, '返回上级'))])
+    const query = new URL(parent.url()).searchParams
+    assert(parent.ok() && query.get('dirId') === library.id && !query.get('path'))
+    await child.waitFor()
+  } finally {
+    resume()
+  }
+  const result = await late.response()
+  assert(result?.ok() && (await result.json()).entries.some(row => row.name === name))
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+  assert(await child.isVisible() && await downloadButton.count() === 0)
+  await page.goto('about:blank')
+  await stopSharing(desk)
+  return { sameLocation: true, viewPreserved: true, matchedBytes: bytes.length, returnedBeforeResponse: true }
+}
+
 // Use generated local files only, never a network image or a user's document.
 async function populate(page, folder) {
   await mkdir(folder)

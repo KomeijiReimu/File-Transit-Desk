@@ -10,6 +10,10 @@
   flex: none; display: grid; place-items: center; width: 44px; height: 44px; border: 1px solid var(--rim);
   border-radius: 15px; background: var(--raised); color: var(--brand); box-shadow: var(--shadow);
 }
+.file-list-refresh {
+  min-height: 44px; height: auto; padding: 4px 0; gap: 2px; line-height: 1.15;
+  font-size: .78rem; font-weight: 590; white-space: nowrap;
+}
 .file-target { flex: 1; min-width: 0; position: relative; }
 .file-destination { gap: 5px; width: fit-content; max-width: 100%; }
 .file-destination h2 { font-size: 1.14rem; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -30,7 +34,9 @@
   background: var(--textured); color: var(--brand); font-size: .925rem; font-weight: 590;
 }
 @media (hover: hover) {
-  .workspace-tabs.file-inbox-nav a:hover { background: var(--raised); border-color: var(--accent-line); }
+  .workspace-tabs.file-inbox-nav a:hover, .file-list-refresh:hover:not(:disabled) {
+    background: var(--raised); border-color: var(--accent-line);
+  }
 }
 
 /* Place actions next to the item they affect. No second sidebar or table headings. */
@@ -278,12 +284,17 @@ html:has(.file-sheet[open]) { overflow: hidden; }
 }
 @container desk (max-width: 340px) {
   .file-recipient { gap: 8px; }
-  .file-recipient:not(.inbox-only) .file-device, .file-search svg { display: none; }
+  .file-recipient:not(.inbox-only) .file-device:not(.file-list-refresh), .file-search svg { display: none; }
   .file-search input[type='search'] { padding-inline: 10px; }
   .file-send { font-size: .82rem; }
   .file-info { gap: 8px; }
   .file-tool { padding-inline: 4px; }
   .file-rows[data-layout='grid'] .file-entry { padding-inline: 4px; }
+}
+@container desk (max-width: 22rem) {
+  .file-recipient:has(.file-list-refresh) { flex-wrap: wrap; }
+  .file-list-refresh + .file-target { flex-basis: 6rem; }
+  .file-recipient:has(.file-list-refresh) .file-send { margin-left: auto; }
 }
 @media (max-width: 660px) {
   .file-sheet { margin: auto auto max(8px, env(safe-area-inset-bottom)); width: min(460px, 100% - 16px); max-height: 90dvh; }

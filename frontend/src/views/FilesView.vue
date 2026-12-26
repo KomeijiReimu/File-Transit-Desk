@@ -30,6 +30,8 @@ const selectedDirId = ref('')
 const currentPath = ref('')
 const entries = ref<FileEntry[]>([])
 const loading = ref(true)
+const refreshing = ref(false)
+const navigationBlocked = computed(() => loading.value && !refreshing.value)
 const loadingMore = ref(false)
 const listError = ref('')
 const appendError = ref('')
@@ -87,6 +89,8 @@ const uploadReady = computed(() => {
 const canDownload = computed(() => !!selectedDir.value && permitsDownload(selectedDir.value) && responseCanDownload.value !== false)
 // 管理员能核对只收目录的列表；预览、下载、多选仍只看下载权限。
 const canBrowse = computed(() => canDownload.value || (!!selectedDir.value && canInspectDirectory(selectedDir.value)))
+const folderListing = computed(() => !!selectedDir.value && selectedDir.value.type !== 'file' && canBrowse.value && !listError.value)
+const refreshBlocked = computed(() => loading.value || loadingMore.value || !!share.value || !!downloadingPath.value)
 const {
   layout, search, order, visibleEntries: filteredEntries, savePosition, restorePosition,
   canPreview, preview, openPreview, closePreview, mediaRef, previewFailed,
@@ -546,6 +550,7 @@ function rememberLocation() {
 function changeLocation(dirId: string, path: string) {
   locationId++
   filesRequestId++
+  refreshing.value = false
   selectedDirId.value = dirId
   currentPath.value = path
   closeDetails()
@@ -591,10 +596,23 @@ async function restoreLocation() {
   saved.applyScroll()
 }
 
+// 共享位置通知不扫描文件夹。主动刷新只读取当前位置的第一页，不恢复旧分页和选择。
+function refreshFiles() {
+  if (!folderListing.value || refreshBlocked.value || disposed || route.name !== 'files' || !sameSession()) return
+  cancelPress()
+  pickerTarget = undefined
+  changeLocation(selectedDirId.value, currentPath.value)
+  // 刷新不锁住已有的上级路径。离开时 changeLocation 会作废本次读取。
+  refreshing.value = true
+  focusSummaryAfterLoad = true
+  void loadFiles()
+}
+
 async function loadFiles(nextPage = 1, append = false, pageSizeOverride?: number) {
-  if (!selectedDirId.value || binding !== currentSessionBinding()) return
+  if (!selectedDirId.value || disposed || route.name !== 'files' || !sameSession()) return
   if (append && (!hasMore.value || loading.value || loadingMore.value)) return
   const requestId = ++filesRequestId
+  const current = () => requestId === filesRequestId && !disposed && route.name === 'files' && sameSession()
   const targetDirId = selectedDirId.value
   const targetPath = currentPath.value
   const requestPageSize = pageSizeOverride ?? (append ? effectivePageSize.value : defaultPageSize)
@@ -618,7 +636,7 @@ async function loadFiles(nextPage = 1, append = false, pageSizeOverride?: number
   let focusTarget: 'summary' | 'load-more' | 'list-error' | 'append-error' | null = null
   try {
     const result = await api.listFiles(targetDirId, targetPath, nextPage, requestPageSize)
-    if (requestId !== filesRequestId || binding !== currentSessionBinding()) return
+    if (!current()) return
     if (typeof result.canUpload === 'boolean') responseCanUpload.value = result.canUpload
     if (typeof result.canDownload === 'boolean') responseCanDownload.value = result.canDownload
     if (!canBrowse.value) {
@@ -643,7 +661,7 @@ async function loadFiles(nextPage = 1, append = false, pageSizeOverride?: number
       focusTarget = 'summary'
     }
   } catch (err) {
-    if (requestId !== filesRequestId || binding !== currentSessionBinding()) return
+    if (!current()) return
     if (append) {
       failedAppendRequest.value = { page: nextPage, pageSize: requestPageSize }
       appendError.value = err instanceof ApiError ? err.message : '后续文件加载失败。'
@@ -656,11 +674,12 @@ async function loadFiles(nextPage = 1, append = false, pageSizeOverride?: number
       focusTarget = 'list-error'
     }
   } finally {
-    if (requestId === filesRequestId) {
+    if (current()) {
+      refreshing.value = false
       if (append) loadingMore.value = false
       else loading.value = false
       await nextTick()
-      if (requestId !== filesRequestId) return
+      if (!current()) return
       if (focusTarget === 'summary') focusAfterLoad(listSummaryRef.value, { preventScroll: true })
       else if (focusTarget === 'load-more') focusAfterLoad(loadMoreButtonRef.value)
       else if (focusTarget === 'list-error') focusAfterLoad(listStateRef.value)
@@ -675,7 +694,7 @@ function openDir(entry: FileEntry) {
 }
 
 function navigateToPath(path: string, dirId = selectedDirId.value) {
-  if (loading.value || (dirId === selectedDirId.value && path === currentPath.value)) return
+  if (navigationBlocked.value || (dirId === selectedDirId.value && path === currentPath.value)) return
   // 位置在原址被替换时，刷新不改 URL。用户再次明确打开它时不依赖重复导航。
   if (dirId && !selectedDir.value && route.query.dirId === dirId && !route.query.path && !path) {
     void restoreLocation()
@@ -850,7 +869,11 @@ onBeforeUnmount(() => {
     <p class="visually-hidden" aria-live="polite">{{ liveMessage }}</p>
     <div class="files-pane" :class="{ 'is-dragging': dragging }" @dragover="dragOver" @dragleave="dragLeave" @drop.prevent="dropFiles">
       <header v-if="dirs.length" class="file-recipient files-toolbar" :class="{ 'inbox-only': inboxOnly }">
-        <button v-if="visitor && !hasParent" class="file-device" type="button" title="刷新共享位置" aria-label="刷新共享位置"
+        <button v-if="folderListing" class="file-device file-list-refresh" type="button" title="刷新文件列表" aria-label="刷新文件列表"
+          :aria-description="targetName" :disabled="refreshBlocked" :aria-busy="loading" @click="refreshFiles">
+          <AppIcon name="refresh" :size="18" /><span>刷新</span>
+        </button>
+        <button v-else-if="visitor && !hasParent" class="file-device" type="button" title="刷新共享位置" aria-label="刷新共享位置"
           :disabled="!watchReady" @click="refreshDirectories(true)"><AppIcon name="refresh" :size="21" /></button>
         <span v-else class="file-device"><AppIcon :name="inboxOnly ? 'inbox' : 'monitor'" :size="25" /></span>
         <div class="file-target">
@@ -880,7 +903,7 @@ onBeforeUnmount(() => {
 
       <div v-if="hasParent" class="file-trail">
         <div class="toolbar-actions">
-          <button class="file-tool file-back" type="button" aria-label="返回上级" :disabled="loading"
+          <button class="file-tool file-back" type="button" aria-label="返回上级" :disabled="navigationBlocked"
             @click="currentPath ? navigateToPath(parentPath(currentPath)) : navigateToPath('', '')">
             <FileToolIcon name="back" /><span>返回上级</span>
           </button>
@@ -888,7 +911,7 @@ onBeforeUnmount(() => {
         <nav v-if="currentPath" :key="currentPath" class="file-crumbs" aria-label="当前位置">
           <button v-for="(crumb, index) in crumbs" :key="crumb.path" type="button" :style="{ '--crumb-order': -index }"
             :aria-current="crumb.path === currentPath ? 'location' : undefined"
-            :title="crumb.name" :disabled="loading" @click="navigateToPath(crumb.path)">{{ crumb.name }}</button>
+            :title="crumb.name" :disabled="navigationBlocked" @click="navigateToPath(crumb.path)">{{ crumb.name }}</button>
         </nav>
       </div>
 
