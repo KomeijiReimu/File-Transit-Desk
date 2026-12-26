@@ -189,7 +189,7 @@ function submit() {
               </li>
             </ul>
           </section>
-          <p v-if="settings.access === 'open'" class="hd-tip">{{ localOnly ? '仅本机可访问，无需密码。' : '访客打开共享地址即可访问共享内容。' }}</p>
+          <p v-if="settings.access === 'open'" class="hd-tip">{{ state.running ? '保存后' : '保存并开启共享后' }}，{{ localOnly ? '仅本机可访问，无需密码。' : '访客无需密码即可访问。' }}</p>
           <label v-else-if="settings.access === 'password'">访问密码
             <input v-model="accessPassword" type="password" autocomplete="new-password" :placeholder="hasPassword ? '留空保留原密码' : '输入访问密码'" :aria-required="!hasPassword" />
           </label>

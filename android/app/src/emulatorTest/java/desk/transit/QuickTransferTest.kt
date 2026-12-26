@@ -859,6 +859,12 @@ class QuickTransferTest {
         val task = ImportProgress()
         val importing = moving.copy(importProgress = task)
         check(!importing.canImport && !moving.copy(draining = true).canImport)
+        val preparing = importing.copy(host = Loopback, addresses = listOf(base))
+        check(preparing.copyAccessHint.startsWith("导入后，只有本机能下载副本。"))
+        val lan = moving.copy(host = "192.0.2.10")
+        check(lan.copyAccessHint == "导入后，访客就能下载副本。")
+        check(lan.copy(running = false, serviceId = null).copyAccessHint == "开启共享后，访客就能下载副本。")
+        check(lan.copy(networkHint = "未连接").copyAccessHint.contains("确认地址后开启共享"))
         val claims = MutableStateFlow(importing)
         check(claims.claimImport("previous", ImportPhase.Cancelling) == null)
         check(claims.claimImport(task.id, ImportPhase.Publishing) != null)
@@ -989,7 +995,9 @@ class QuickTransferTest {
                     ui.onAllNodesWithText("确认导入").fetchSemanticsNodes().isNotEmpty()
                 }
                 check(ui.activity === activity)
+                check(state.canStart && state.host == Loopback)
                 ui.onNodeWithText("导入其他应用分享的 1 个文件？").assertIsDisplayed()
+                ui.onNodeWithText("文件会复制到应用内。开启共享后，只有本机能下载副本。要让其他设备访问，请在网络设置中选择 Wi-Fi 地址。").assertIsDisplayed()
                 ui.onNodeWithText("确认导入").assertIsEnabled()
                 check(state.canStart && state.files == before && copies().isEmpty())
             }

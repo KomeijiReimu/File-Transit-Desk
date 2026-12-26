@@ -103,8 +103,8 @@ internal fun SettingsSheet(
                 }
                 SettingsPage.Password -> PasswordSettings(state, actions, close) { navigate(SettingsPage.ClearPassword) }
                 SettingsPage.ClearPassword -> {
-                    Hint(if (state.running) "移除密码后，同一网络中的设备无需密码即可收发文件。"
-                        else "开启共享后，同一网络中的设备无需密码即可收发文件。")
+                    Hint(if (state.host == Loopback) "移除后，打开共享页面无需密码。当前网络设置仅允许本机访问。"
+                        else "移除后，能连接到共享地址的设备无需密码即可收发文件。")
                     EditHint(state)
                     DeskButton("移除密码", Modifier.fillMaxWidth(), style = ButtonStyle.Destructive,
                         enabled = state.canEdit && state.passwordRequired) {
@@ -131,7 +131,7 @@ internal fun SettingsSheet(
 private fun PasswordSettings(state: DeskState, actions: DeskActions, close: () -> Unit, remove: () -> Unit) {
     // Never persist a draft password in the saved instance state.
     var password by remember { mutableStateOf("") }
-    Hint(if (state.running) "保存后，访客需输入密码才能访问。" else "开启共享后，同一网络中的设备需输入访问密码才能访问。")
+    Hint(if (state.running) "保存后，访客需输入密码才能访问。" else "开启共享后，访客需输入密码才能访问。")
     val issue = when {
         password.isNotEmpty() && password.isBlank() -> "密码不能全是空格。"
         password.toByteArray().size > 1024 -> "密码过长，请缩短到 1024 字节以内。"

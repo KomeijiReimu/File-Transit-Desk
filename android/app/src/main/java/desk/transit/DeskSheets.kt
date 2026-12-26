@@ -261,8 +261,7 @@ internal fun FileSheet(
                 }
             }
             FilePage.Publish -> {
-                Hint(if (state.running) "访客将能下载这个文件的副本。原文件会保留在收件箱。"
-                    else "开启共享后，访客就能下载副本。原文件会保留在收件箱。")
+                Hint("原文件会保留在收件箱。${state.copyAccessHint}")
                 DeskButton("添加到共享文件", Modifier.fillMaxWidth(), enabled = state.canImport) { publish(name) }
             }
         }

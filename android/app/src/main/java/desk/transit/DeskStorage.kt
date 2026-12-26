@@ -41,11 +41,20 @@ internal fun StorageSettings(state: DeskState, actions: DeskActions, close: () -
     }
 }
 
+internal val DeskState.copyAccessHint: String
+    get() {
+        val whenAvailable = if (running && !stopping) "导入后" else "开启共享后"
+        return when {
+            host == Loopback -> "$whenAvailable，只有本机能下载副本。要让其他设备访问，请在网络设置中选择 Wi-Fi 地址。"
+            networkHint != null || host.isBlank() -> "要让其他设备下载副本，请连接 Wi-Fi，在网络设置中确认地址后开启共享。"
+            else -> "$whenAvailable，访客就能下载副本。"
+        }
+    }
+
 @Composable
 internal fun AddFiles(state: DeskState, actions: DeskActions, dismiss: () -> Unit) {
     DeskSheet("添加文件", dismiss) {
-        Hint(if (state.running) "文件会复制到应用内。导入后，访客就能下载副本。"
-            else "文件会复制到应用内。开启共享后，访客就能下载副本。")
+        Hint("文件会复制到应用内。${state.copyAccessHint}")
         DeskButton("选择文件", Modifier.fillMaxWidth(), Symbol.File, enabled = state.canImport) {
             dismiss(); actions.pick()
         }

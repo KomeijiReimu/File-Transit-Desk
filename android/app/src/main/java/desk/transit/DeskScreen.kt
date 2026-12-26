@@ -341,8 +341,7 @@ private fun ImportSheet(state: DeskState, actions: DeskActions, accept: () -> Un
             state.stopping -> "共享停止后即可导入。"
             state.importing -> "正在导入其他文件，请稍候。"
             state.busy || state.storageBusy -> "正在处理其他操作，请稍后再导入。"
-            state.running -> "应用会保存文件副本。导入后，访客就能下载这些文件。"
-            else -> "应用会在本机保存文件副本。开启共享后，访客就能下载这些文件。"
+            else -> "文件会复制到应用内。${state.copyAccessHint}"
         })
         state.error?.let { Hint(it, error = true) }
         DeskButton("确认导入", Modifier.fillMaxWidth(), enabled = state.canImport, onClick = accept)
