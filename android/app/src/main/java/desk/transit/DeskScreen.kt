@@ -141,15 +141,15 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
         val file = selection
         // A single priority decision controls both the foreground dialog and its message slot.
         val sheet: SheetContent? = when {
-            state.pending > 0 -> @Composable {
+            state.pending > 0 -> (@Composable {
                 ImportSheet(state, actions) {
                     tab = Folder.Files
                     selection = null
                     settings = null
                     actions.acceptShare()
                 }
-            }
-            owner != null && upload != null -> @Composable {
+            })
+            owner != null && upload != null -> (@Composable {
                 DeskSheet("取消上传？", dismiss = { cancelId = null }) {
                     if (upload.fileName.isNotBlank()) Hint(upload.fileName)
                     Hint("将尝试停止上传。未完成的文件需要重新上传。")
@@ -160,8 +160,8 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                     }
                     DeskButton("继续上传", Modifier.fillMaxWidth(), style = ButtonStyle.Quiet) { cancelId = null }
                 }
-            }
-            stopping && state.running && !state.stopping -> @Composable {
+            })
+            stopping && state.running && !state.stopping -> (@Composable {
                 DeskSheet("停止共享？", dismiss = { stopping = false }) {
                     val copying = state.importProgress?.canCancel == true
                     if (copying) Hint("停止共享时会尝试取消当前导入。")
@@ -178,27 +178,27 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                         actions.stopNow(owner)
                     }
                 }
-            }
-            link != null && state.running && !state.stopping -> @Composable {
+            })
+            link != null && state.running && !state.stopping -> (@Composable {
                 key(link) { TemporaryLink(link, state, actions::dismissLink) }
-            }
-            state.importFolder != null -> @Composable { ImportSelection(state, actions) }
-            addFiles -> @Composable { AddFiles(state, actions) { addFiles = false } }
-            exportFiles -> @Composable { ExportSelection(state, actions) { exportFiles = false } }
-            reviewExports -> @Composable {
+            })
+            state.importFolder != null -> (@Composable { ImportSelection(state, actions) })
+            addFiles -> (@Composable { AddFiles(state, actions) { addFiles = false } })
+            exportFiles -> (@Composable { ExportSelection(state, actions) { exportFiles = false } })
+            reviewExports -> (@Composable {
                 PendingExports(state, actions, dismiss = { reviewExports = false }, settings = {
                     reviewExports = false
                     settings = SettingsPage.Storage
                 })
-            }
-            page != null -> @Composable { SettingsSheet(page, state, actions, appearance, applyAppearance) { settings = it } }
-            file != null -> @Composable {
+            })
+            page != null -> (@Composable { SettingsSheet(page, state, actions, appearance, applyAppearance) { settings = it } })
+            file != null -> (@Composable {
                 FileSheet(file, state, actions, publish = {
                     selection = null
                     tab = Folder.Files
                     actions.shareIncoming(it)
                 }, dismiss = { selection = null })
-            }
+            })
             else -> null
         }
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -349,7 +349,7 @@ private fun ConnectionCard(
             }
         }
         when {
-            state.draining -> DeskButton("立即停止", Modifier.fillMaxWidth(), Symbol.Stop,
+            state.waitingForTransfers -> DeskButton("立即停止", Modifier.fillMaxWidth(), Symbol.Stop,
                 ButtonStyle.Stop, enabled = !state.busy && state.serviceId != null) { actions.stopNow(state.serviceId) }
             state.stopping -> DeskButton("正在停止", Modifier.fillMaxWidth(), Symbol.Stop, ButtonStyle.Stop, enabled = false) {}
             sharing -> DeskButton("停止共享", Modifier.fillMaxWidth(), Symbol.Stop, ButtonStyle.Stop,
