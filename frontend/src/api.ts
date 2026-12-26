@@ -466,6 +466,10 @@ export const api = {
     sessionRecovery: false,
   }),
   dirs: () => request<DirectoryInfo[]>('/api/dirs'),
+  watchDirs: (revision: string, signal: AbortSignal) =>
+    request<{ revision: string; dirs?: DirectoryInfo[] }>(`/api/dirs?watch=1&since=${encodeURIComponent(revision)}`, {
+      signal, cache: 'no-store', sessionRecovery: false,
+    }),
   uploadLimits: () => request<UploadLimits>('/api/upload-policy'),
   listFiles: (dirId: string, path = '', page = 1, pageSize = 100) =>
     request<ListFilesResponse>(`/api/files/list${query({ dirId, path, page, pageSize })}`),
@@ -548,8 +552,8 @@ export const api = {
     request<DirectoryInfo>('/api/config/resources', { method: 'POST', body: JSON.stringify(payload) }),
   updateResource: (id: string, payload: ResourcePayload) =>
     request<DirectoryInfo>(`/api/config/resources/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
-  deleteResource: (id: string) =>
-    request<{ ok: boolean }>(`/api/config/resources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  deleteResource: (id: string, resourceVersion?: string) =>
+    request<{ ok: boolean }>(`/api/config/resources/${encodeURIComponent(id)}${query({ resourceVersion })}`, { method: 'DELETE' }),
   // 公开分享接口不带登录态要求，全部依赖 token 或下载票据授权。
   publicTokenInfo: (token: string) =>
     publicRequest<TokenInfo>(`/t/${encodeURIComponent(token)}/info`),

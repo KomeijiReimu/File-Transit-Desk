@@ -1,4 +1,5 @@
 import { computed, onBeforeUnmount, ref, shallowReactive, shallowRef } from 'vue'
+import { accessChange, copyAccountAccess } from '@/features/settings/resource'
 import {
   clearSession, control, ControlError, messageFor, SessionError,
   type Access, type HostState, type LinkOptions, type Mode, type Resource, type SaveRequest,
@@ -20,7 +21,7 @@ const unconfirmedLink = '未能确认临时链接是否已创建。请先到主�
 function sameContent(a: Resource, b: Resource) {
   return a.type === b.type && a.path === b.path && a.name === b.name
     && a.allowDownload === b.allowDownload && a.allowUpload === b.allowUpload
-    && !!a.disabled === !!b.disabled
+    && !!a.disabled === !!b.disabled && !accessChange(a.accountAccess, b.accountAccess)
 }
 
 // Draft objects are immutable and have no ID yet. Persisted items require both
@@ -33,7 +34,8 @@ function resourceIndex(resources: Resource[], target: Resource) {
 }
 
 function snapshot(resource: Resource) {
-  return resource.id ? { ...resource } : resource
+  if (!resource.id) return resource
+  return resource.accountAccess ? { ...resource, accountAccess: copyAccountAccess(resource.accountAccess) } : { ...resource }
 }
 
 // Go groups directories before files and assigns IDs during save. Never guess
@@ -64,6 +66,11 @@ export function useHost(launchKey: string | null) {
   const importFile = computed(() => importFiles.value[0])
   const importedPath = computed(() => importedPaths.value[0] ?? '')
   const notice = ref('')
+  const lastAddition = shallowRef<{ revision: string; ids: Set<string>; message: string }>()
+  const undoable = computed(() => {
+    const added = lastAddition.value
+    return added && added.message === notice.value && state.value?.settings.revision === added.revision ? added : undefined
+  })
   const locked = computed(() => Boolean(state.value?.stopping))
   const busy = computed(() => Boolean(pending.value || connectionError.value))
   const waitingForExit = computed(() => pending.value === 'quit' && Boolean(state.value?.running || locked.value))
@@ -217,6 +224,10 @@ export function useHost(launchKey: string | null) {
       const last = state.value
       const previous = last?.settings
       state.value = next
+      if (lastAddition.value && !undoable.value) {
+        if (notice.value === lastAddition.value.message) notice.value = ''
+        lastAddition.value = undefined
+      }
       const changedDomain = previous && previous.access !== next.settings.access
       const replaced = last?.running && last.managementId !== next.managementId
       // Older desktops have no revision. Keep following reorderings by full
@@ -329,6 +340,7 @@ export function useHost(launchKey: string | null) {
     delete drafts.quick
     delete drafts.server
     choice.value = undefined
+    lastAddition.value = undefined
     link.value = undefined
     notice.value = ''
     error.value = ''
@@ -429,8 +441,37 @@ export function useHost(launchKey: string | null) {
     if (!canSaveResource()) return
     const change = resourceChange(resource)
     if (!change) return
+    const before = state.value!.settings
     await run('save', async () => {
-      await persist(change.profile, change.target)
+      const saved = await persist(change.profile, change.target)
+      if (saved && resource && !resource.id) rememberAddition(before, change.profile, saved, `已添加「${resource.name}」。`)
+    })
+  }
+
+  // The server assigns IDs and reorders resources. Offer undo only for an
+  // exact, unambiguous addition, bound to the version we actually read back.
+  function rememberAddition(before: Settings, submitted: Settings, saved: HostState, message: string) {
+    const { revision, resources } = saved.settings
+    if (!revision || saved.settings.access !== before.access || resources.length !== submitted.resources.length) return
+    const added = submitted.resources.filter(entry => !entry.id)
+    const ids = new Set(added.map(entry => savedTarget(entry, submitted.resources, before.resources, resources)?.id))
+    if (!added.length || ids.has(undefined) || ids.size !== added.length) return
+    if (before.resources.some(entry => resourceIndex(resources, entry) < 0)) return
+    notice.value = message
+    lastAddition.value = { revision, ids: new Set([...ids].filter((id): id is string => !!id)), message }
+  }
+
+  function undoAddition() {
+    const added = undoable.value
+    const profile = state.value?.settings
+    if (!added || !profile || !canSaveResource() || panel.value) return
+    const resources = profile.resources.filter(entry => !added.ids.has(entry.id))
+    if (resources.length + added.ids.size !== profile.resources.length) return
+    return run('save', async () => {
+      const saved = await persist({ ...profile, resources }, resources[0])
+      if (saved && !saved.settings.resources.some(entry => added.ids.has(entry.id))) {
+        notice.value = '已撤销添加，本机文件已保留。'
+      }
     })
   }
 
@@ -493,8 +534,12 @@ export function useHost(launchKey: string | null) {
         importedPaths.value.push(path)
       }
       const copies = files.map((file, i) => readOnlyFile(importedPaths.value[i], file.name))
-      const saved = await persist({ ...profile, resources: [...profile.resources, ...copies] }, copies[0])
-      if (saved && item.value) notice.value = `已添加 ${copies.length} 个文件副本。`
+      const submitted = { ...profile, resources: [...profile.resources, ...copies] }
+      const saved = await persist(submitted, copies[0])
+      if (saved && item.value) {
+        notice.value = `已添加 ${copies.length} 个文件副本。`
+        rememberAddition(profile, submitted, saved, notice.value)
+      }
     })
   }
 
@@ -666,7 +711,7 @@ export function useHost(launchKey: string | null) {
   return {
     state, storage, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError: connectionAlert, expired, exited,
     selected, item, sharePath, panel, editing, waitingForExit,
-    acceptPending, ignorePending, offerImport, importCopy, importFiles, importFile, importedPath, notice,
+    acceptPending, ignorePending, offerImport, importCopy, importFiles, importFile, importedPath, notice, undoable, undoAddition,
     refresh, open, discard, fail, switchAccess, selectResource, editResource, saveResource, setHost, setStorage,
     save, start, generateLink, stop, quit, toggleIntegration,
   }

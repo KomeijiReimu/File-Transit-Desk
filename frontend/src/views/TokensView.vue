@@ -66,7 +66,10 @@ const selectedDir = computed(() => dirs.value.find((dir) => dir.id === form.dirI
 const selectedDirIsFile = computed(() => selectedDir.value?.type === 'file')
 const pathPlaceholder = computed(() => selectedDirIsFile.value ? '已选择文件' : form.type === 'download' ? '例如 report.pdf 或 documents/report.pdf' : '留空则保存到共享位置')
 const pathHelp = computed(() => selectedDirIsFile.value ? '' : form.type === 'download' ? '填写此共享位置下的文件路径。' : '填写接收文件的子文件夹路径。')
-const usableDirs = computed(() => dirs.value.filter((dir) => form.type === 'download' ? dir.canDownload !== false && dir.allowDownload !== false : dir.type !== 'file' && Boolean(dir.canUpload || dir.allowUpload)))
+const possibleDirs = computed(() => dirs.value.filter((dir) => form.type === 'download' ? dir.canDownload !== false && dir.allowDownload !== false : dir.type !== 'file' && Boolean(dir.canUpload || dir.allowUpload)))
+const usableDirs = computed(() => possibleDirs.value.filter(dir => dir.accountAccess?.mode !== 'selected'))
+const unavailableTarget = ref('')
+const restrictedMessage = '仅指定账号可访问的位置不能创建公开链接。'
 const dirOptions = computed(() => usableDirs.value.map((dir) => ({
   label: dir.label || dir.name,
   value: dir.id,
@@ -155,12 +158,25 @@ const deleteDialogMessage = computed(() => pendingDelete.value && canRevoke(pend
   : '此分享链接已不可用。删除后将移除记录，并使其已生成的下载链接失效。')
 const deleteDialogDetail = computed(() => pendingDelete.value ? tokenTarget(pendingDelete.value) : '')
 
+function clearUnavailableTarget(id: string) {
+  unavailableTarget.value = dirs.value.some(dir => dir.id === id && dir.accountAccess?.mode === 'selected')
+    ? restrictedMessage : '原共享位置已不可用，请重新选择。'
+  form.dirId = ''
+  form.path = ''
+  resetPathError()
+}
+
 function applyRouteQuery(force = false) {
   if (!force && appliedInitialQuery) return
   const queryType = route.query.type === 'upload' ? 'upload' : route.query.type === 'download' ? 'download' : ''
   if (queryType) form.type = queryType
   const queryDir = String(route.query.dirId || '')
-  if (queryDir && usableDirs.value.some((dir) => dir.id === queryDir)) form.dirId = queryDir
+  if (queryDir && !usableDirs.value.some(dir => dir.id === queryDir)) {
+    clearUnavailableTarget(queryDir)
+    appliedInitialQuery = true
+    return
+  }
+  if (queryDir) form.dirId = queryDir
   else if (!form.dirId || !usableDirs.value.some((dir) => dir.id === form.dirId)) form.dirId = usableDirs.value[0]?.id || ''
   if ('path' in route.query) {
     form.path = String(route.query.path || '')
@@ -185,7 +201,8 @@ async function load() {
     tokens.value = tokenList
     if (rowCopy.value) clearCopyFeedback()
     shareOrigins.value = originList
-    applyRouteQuery(false)
+    if (appliedInitialQuery && form.dirId && !usableDirs.value.some(dir => dir.id === form.dirId)) clearUnavailableTarget(form.dirId)
+    else applyRouteQuery(false)
     lastSuccessfulAt.value = new Date()
     dataStale.value = false
   } catch (err) {
@@ -284,10 +301,13 @@ function selectReadonlyText(event: FocusEvent) {
 }
 
 watch(() => form.type, () => {
-  if (!usableDirs.value.some((dir) => dir.id === form.dirId)) form.dirId = usableDirs.value[0]?.id || ''
+  if (!unavailableTarget.value && !usableDirs.value.some((dir) => dir.id === form.dirId)) form.dirId = usableDirs.value[0]?.id || ''
   if (selectedDirIsFile.value) form.path = ''
 })
-watch(() => form.dirId, () => { fieldErrors.dirId = '' })
+watch(() => form.dirId, id => {
+  fieldErrors.dirId = ''
+  if (id) unavailableTarget.value = ''
+})
 watch(selectedDirIsFile, (file) => {
   if (file) {
     form.path = ''
@@ -386,10 +406,11 @@ onBeforeUnmount(() => {
           <GlassSelect v-model="form.type" :options="typeOptions" aria-label="分享用途" />
         </label>
         <div v-if="!usableDirs.length" class="alert info state-error" role="status">
-          <span>{{ form.type === 'download' ? '没有允许下载的共享位置。' : '没有允许上传的共享位置。' }}</span>
+          <span>{{ possibleDirs.length ? restrictedMessage : form.type === 'download' ? '没有允许下载的共享位置。' : '没有允许上传的共享位置。' }}</span>
           <RouterLink class="ghost-btn" to="/config">前往设置</RouterLink>
         </div>
         <template v-else>
+        <p v-if="unavailableTarget" role="status">{{ unavailableTarget }}</p>
         <label>共享位置
           <GlassSelect ref="dirSelectRef" v-model="form.dirId" :options="dirOptions" aria-label="选择共享位置" placeholder="选择共享位置" :invalid="Boolean(fieldErrors.dirId)" described-by="token-dir-error" />
           <small v-if="fieldErrors.dirId" id="token-dir-error" class="field-error">{{ fieldErrors.dirId }}</small>
@@ -419,7 +440,7 @@ onBeforeUnmount(() => {
             <small v-if="fieldErrors.maxUses" id="token-uses-error" class="field-error">{{ fieldErrors.maxUses }}</small>
           </div>
         </div>
-        <button class="primary-btn" type="submit" :disabled="saving || !!uncertainTarget || !usableDirs.length">{{ uncertainTarget ? '等待核对' : saving ? '创建中…' : '生成链接' }}</button>
+        <button class="primary-btn" type="submit" :disabled="saving || !!uncertainTarget || !usableDirs.length || !form.dirId">{{ uncertainTarget ? '等待核对' : saving ? '创建中…' : '生成链接' }}</button>
         </template>
 
         <div v-if="createdLink" class="created-link">

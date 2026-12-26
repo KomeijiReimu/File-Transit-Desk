@@ -1,7 +1,10 @@
+import type { AccountAccess } from '@/types'
+
 export type Mode = 'quick' | 'server'
 export type Access = 'open' | 'password' | 'accounts'
 
 export interface Resource {
+  accountAccess?: AccountAccess
   id: string
   name: string
   type: 'directory' | 'file'
@@ -68,6 +71,7 @@ export interface InboxItem {
 
 export interface HostAccount {
   id: number
+  accessKey?: string
   username: string
   displayName: string
   status: string
@@ -255,6 +259,7 @@ export const control = {
   pick: (type: Resource['type'], signal?: AbortSignal) => request<{ path: string }>('pick', { type }, signal),
   async link(expected: Resource, kind: 'upload' | 'download', managementId: string, options?: LinkOptions, signal?: AbortSignal) {
     if (expected.disabled) throw new ControlError('已暂停共享，请先恢复共享。')
+    if (expected.accountAccess?.mode === 'selected') throw new ControlError('仅指定账号可访问，不能创建公开链接。')
     return request<{ path: string }>('link', { id: expected.id, kind, expected, managementId, ttlMinutes: options?.ttlMinutes, maxUses: options?.maxUses }, signal)
   },
   inbox: (signal?: AbortSignal) => request<{ items: InboxItem[]; path: string; truncated: boolean }>('inbox', undefined, signal),

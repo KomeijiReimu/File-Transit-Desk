@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
+import AccountAccessPicker from '@/components/AccountAccessPicker.vue'
+import { accessChange, copyAccountAccess } from '@/features/settings/resource'
 import { isResourcePathText } from '@/utils/resourcePath'
 import HostDialog from './HostDialog.vue'
 import { control, messageFor, type HostState, type Resource } from './control'
@@ -21,6 +23,11 @@ const path = ref(props.resource?.path ?? '')
 const name = ref(props.resource?.name ?? '')
 const download = ref(props.resource?.allowDownload ?? true)
 const upload = ref(props.resource?.allowUpload ?? false)
+const accountAccess = ref(copyAccountAccess(props.resource?.accountAccess))
+const accountMode = props.state.settings.access === 'accounts'
+const managementId = props.state.managementId
+const loadAccessPage = (page: number, signal: AbortSignal) => control.accounts(managementId, page, signal)
+const changedAccess = computed(() => accountMode ? accessChange(props.resource?.accountAccess, accountAccess.value) : '')
 const error = ref('')
 const selectionError = ref('')
 const picking = ref(false)
@@ -31,13 +38,14 @@ onBeforeUnmount(() => lifetime.abort())
 const invalidPath = '路径首尾不能有空白，也不能包含换行或无效字符。请重新选择或输入。'
 const pathError = computed(() => selectionError.value || (path.value && !isResourcePathText(path.value) ? invalidPath : ''))
 const fallbackName = computed(() => pathError.value ? '' : pathName(path.value))
-const allowDownload = computed(() => file.value || download.value)
+const blockedFile = props.resource?.type === 'file' && props.resource.allowDownload === false
+const allowDownload = computed(() => (file.value && !blockedFile) || download.value)
 const allowUpload = computed(() => !file.value && upload.value)
 const impact = computed(() => {
   const original = props.resource
   const changed = original && !original.disabled && (original.path !== path.value || original.type !== type.value
-    || original.allowDownload !== allowDownload.value || original.allowUpload !== allowUpload.value)
-  return resourceNotice(props.state, !!changed)
+    || original.allowDownload !== allowDownload.value || original.allowUpload !== allowUpload.value || changedAccess.value)
+  return resourceNotice(props.state, !!changed && !changedAccess.value)
 })
 
 function clearPath(problem = '') {
@@ -99,13 +107,22 @@ function apply() {
     return
   }
   if (!allowDownload.value && !allowUpload.value) {
-    error.value = '请至少选择一项权限。'
+    error.value = file.value && blockedFile ? '此文件已禁止下载。要保持禁止下载，请取消编辑。' : '请至少选择一项权限。'
+    return
+  }
+  if (accountMode && accountAccess.value.mode === 'selected' && !accountAccess.value.members?.length) {
+    error.value = '请至少选择一个已启用的个人账号。'
+    return
+  }
+  if (managementId !== props.state.managementId || accountMode !== (props.state.settings.access === 'accounts')) {
+    error.value = '服务已更改，请关闭后重新打开。'
     return
   }
   emit('apply', {
     id: props.resource?.id ?? '', type: type.value, path: fullPath,
     name: name.value.trim() || fallbackName.value || fullPath, allowDownload: allowDownload.value, allowUpload: allowUpload.value,
     ...(props.resource?.disabled ? { disabled: true } : {}),
+    ...(accountMode && (props.resource?.accountAccess || changedAccess.value) ? { accountAccess: copyAccountAccess(accountAccess.value) } : {}),
   })
 }
 </script>
@@ -138,10 +155,15 @@ function apply() {
           <label><input v-model="download" type="checkbox" />允许浏览和下载</label>
           <label><input v-model="upload" type="checkbox" />允许上传</label>
         </div>
+        <div v-else-if="blockedFile" class="hd-permissions">
+          <label><input v-model="download" type="checkbox" />允许下载</label>
+        </div>
         <p v-else class="hd-tip">文件仅供下载。</p>
+        <AccountAccessPicker v-if="accountMode && managementId === state.managementId" v-model="accountAccess" :load-page="loadAccessPage" />
       </fieldset>
       <p v-if="blocked || pathError || error || problem" id="hd-editor-error" class="hd-error" role="alert">{{ blocked || pathError || error || problem }}</p>
       <p v-if="impact && !blocked && !pathError" class="hd-tip" role="status">{{ impact }}</p>
+      <p v-if="resource && changedAccess && !blocked" class="hd-tip" role="status">访问范围：{{ changedAccess }}。此位置已签发的上传和下载链接将失效。</p>
       <div class="hd-actions">
         <button class="hd-button" type="button" :disabled="picking || pending" @click="emit('close')">取消</button>
         <button class="hd-primary" type="submit" :disabled="pending || picking || !!blocked || !!pathError || needsFolder">{{ pending ? '正在保存…' : '应用' }}</button>

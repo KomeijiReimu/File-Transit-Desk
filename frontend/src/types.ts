@@ -56,6 +56,7 @@ export type AccountUserStatus = 'pending' | 'active' | 'disabled' | 'deleted'
 
 export interface AccountUser {
   id: number
+  accessKey?: string
   username: string
   displayName: string
   status: AccountUserStatus
@@ -87,9 +88,17 @@ export interface UpdateUserPayload {
   status?: 'active' | 'disabled' | 'pending'
 }
 
+// Omission preserves an existing selection. Only an explicit edit to 'all'
+// can remove one. Member keys are opaque and are never display names.
+export interface AccountAccess {
+  mode: 'all' | 'selected'
+  members?: string[]
+}
+
 // 目录字段兼容新旧后端命名：canUpload/canDownload 与 allowUpload/allowDownload 均可渲染。
 export interface DirectoryInfo {
   resourceVersion?: string
+  accountAccess?: AccountAccess
   id: string
   name: string
   type?: 'directory' | 'file' | string
@@ -196,6 +205,8 @@ export interface FilePickerSelection {
 
 export interface ResourcePayload {
   id: string
+  accountAccess?: AccountAccess
+  resourceVersion?: string
   name: string
   type: 'directory' | 'file'
   path: string

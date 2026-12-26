@@ -791,6 +791,7 @@ describe('本机控制中心', () => {
     await press(resourceSwitch(name))
     const confirm = dialog('暂停共享这项内容？')
     expect(confirm.text()).toContain(name)
+    expect(confirm.text()).toContain('其他共享位置仍按原设置开放')
     expect(confirm.text()).toContain('所有访客需重新连接')
     expect(confirm.text()).toContain('访客消息会清空')
     expect(confirm.text()).toContain('所有临时链接将失效')
@@ -896,6 +897,63 @@ describe('本机控制中心', () => {
     expect(restore.text()).not.toContain('失效')
     await click('确认恢复')
     expect(resourceSwitch('server.txt').element.checked).toBe(true)
+  })
+
+  it('修改旧单文件的名称不会替用户开启下载', async () => {
+    state.settings = server
+    server.resources[0].allowDownload = false
+    await openDesk()
+    expect(row('server.txt').find('[role="switch"]').exists()).toBe(false)
+    expect(button('移除', row('server.txt')).element.disabled).toBe(false)
+    await click('编辑', row('server.txt'))
+    await field('显示名称').setValue('改名.txt')
+    await click('应用')
+    expect(requests('save')).toHaveLength(0)
+    expect(dialog('编辑共享内容').text()).toContain('此文件已禁止下载')
+    await field('允许下载').setValue(true)
+    await click('应用')
+    expect(payload('save').resources[0].allowDownload).toBe(true)
+  })
+
+  it('在编辑时选定个人账号，撤下匿名链接入口；明确改回所有登录用户后才能再签发', async () => {
+    state.running = true
+    state.settings = server
+    server.revision = 'account-rev'
+    const accessKey = 'a'.repeat(32)
+    const accounts = 'accounts?managementId=generation-1&page=1'
+    const page = { page: 1, total: 1, users: [{ id: 7, username: 'lin', displayName: '林岚', status: 'active', accessKey }] }
+    delayed[accounts] = Promise.resolve(Response.json(page))
+    await openDesk()
+    await click('编辑', row('server.txt'))
+    expect(requests(accounts)).toHaveLength(0)
+    await press(radio('仅指定账号'))
+    await click('应用')
+    expect(requests('save')).toHaveLength(0)
+    const editor = dialog('编辑共享内容')
+    expect(editor.text()).toContain('请至少选择一个')
+    await editor.get('[aria-label="可选账号"] input[type="checkbox"]').setValue(true)
+    expect(editor.text()).toContain('链接将失效')
+    expect(editor.text()).not.toContain(accessKey)
+    await click('应用')
+    const saved = payload('save')
+    expect(saved.revision).toBe('account-rev')
+    expect(saved.resources[0].accountAccess).toEqual({ mode: 'selected', members: [accessKey] })
+    expect(row('server.txt').text()).toContain('仅指定账号')
+    expect(row('server.txt').find('.hd-link').exists()).toBe(false)
+    expect(shareKind(state.settings.resources[0])).toBeNull()
+    delayed[accounts] = Promise.resolve(Response.json(page))
+    await click('编辑', row('server.txt'))
+    await press(radio('所有登录用户'))
+    await click('应用')
+    expect(payload('save', 1).resources[0].accountAccess).toEqual({ mode: 'all' })
+    expect(button('生成下载链接', row('server.txt')).exists()).toBe(true)
+  })
+
+  it('访客主页添加文件不要求选人或加载账号', async () => {
+    await openDesk()
+    await click('添加共享内容')
+    expect(dialog('添加共享内容').text()).not.toContain('指定账号')
+    expect(calls.some(call => call.endpoint.startsWith('accounts?'))).toBe(false)
   })
 
   it('共享未启动时不提示重启；账号模式移除仍会撤销该项已有的链接', async () => {
@@ -1309,6 +1367,41 @@ describe('本机控制中心', () => {
     await click('开启共享')
     await issue(file.name, '下载')
     expectLink({ ...readOnlyFile('/data/copies/123.pdf', file.name), id: 'new2' })
+  })
+
+  it('撤销一次多文件导入只移除这批共享，保留旧项目和本机副本', async () => {
+    state.settings.revision = 'initial'
+    const original = [...state.settings.resources]
+    afterSave = () => { state.settings.revision = `saved-${requests('save').length}`; state.settings.resources.reverse() }
+    await openDesk()
+    const files = [new File(['a'], 'A & B.pdf'), new File(['b'], 'extra.txt')]
+    await wrapper.get('main').trigger('drop', { dataTransfer: { files } })
+    await click('导入')
+    expect(state.settings.resources).toHaveLength(4)
+    expect(wrapper.get('#hd-undo-impact').text()).toContain('不删除本机文件')
+    await click('撤销添加')
+    expect(payload('save', 1)).toMatchObject({ revision: 'saved-1', resources: original.slice().reverse() })
+    expect(state.settings.resources).toHaveLength(2)
+    expect(wrapper.text()).toContain('已撤销添加')
+    expect(wrapper.find('#hd-undo-impact').exists()).toBe(false)
+    expect(calls.filter(call => call.endpoint.startsWith('import?'))).toHaveLength(2)
+  })
+
+  it('添加后提示撤销带来的重启，其他窗口更改设置后不能撤销旧操作', async () => {
+    state.settings.revision = 'initial'
+    state.running = true
+    state.settings.visitorChat = true
+    await openDesk()
+    await click('添加共享内容')
+    await field('文件路径').setValue('/home/photos.png')
+    await click('应用')
+    expect(wrapper.get('#hd-undo-impact').text()).toContain('访客消息会清空')
+    const undo = button('撤销添加')
+    state.settings.revision = 'changed'
+    await poll()
+    expect(wrapper.find('#hd-undo-impact').exists()).toBe(false)
+    await undo.trigger('click')
+    expect(requests('save')).toHaveLength(1)
   })
 
   it('拖入文件后取消，不上传或保存副本', async () => {

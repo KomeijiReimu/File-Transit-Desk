@@ -2,7 +2,7 @@ import { isResourcePathText } from '@/utils/resourcePath'
 import type { HostState, Mode, Resource, Settings } from './control'
 
 export function shareKind(item?: Resource) {
-  if (item?.disabled) return null
+  if (item?.disabled || item?.accountAccess?.mode === 'selected') return null
   if (item?.type === 'file' && item.allowDownload) return 'download'
   if (item?.type === 'directory' && item.allowUpload) return 'upload'
   return null

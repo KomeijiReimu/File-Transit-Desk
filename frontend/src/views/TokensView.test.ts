@@ -47,6 +47,21 @@ describe('分享创建结果', () => {
     return wrapper
   }
 
+  it.each([true, false])('指定账号的位置不能创建公开链接，也不能套用路径到其他位置（还有其他位置：%s）', async other => {
+    api.dirs.mockResolvedValueOnce([
+      { id: 'desk', name: '资料', canDownload: true, accountAccess: { mode: 'selected', members: ['internal'] } },
+      ...(other ? [{ id: 'other', name: '其他位置', canDownload: true }] : []),
+    ])
+    const wrapper = await mountForm()
+    const form = wrapper.get('.token-create-form')
+    expect(form.text()).toContain('不能创建公开链接')
+    expect(form.get('button[type=submit]').attributes('disabled')).toBeDefined()
+    if (other) expect(form.get<HTMLInputElement>('input[aria-describedby="token-path-help token-path-error"]').element.value).toBe('')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(api.createToken).not.toHaveBeenCalled()
+  })
+
   it.each([
     { address: 'http://127.1.2.3:4433', local: true },
     { address: 'https://127.example.com', local: false },

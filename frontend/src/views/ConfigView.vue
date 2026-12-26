@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { onBeforeRouteLeave } from 'vue-router'
 import { ApiError, api } from '@/api'
 import { authState } from '@/auth'
-import { authorizationChanges, resourceDraft, resourceTypeLabel } from '@/features/settings/resource'
+import { authorizationChanges, copyAccountAccess, resourceDraft, resourceTypeLabel } from '@/features/settings/resource'
+import AccountAccessPicker from '@/components/AccountAccessPicker.vue'
 import { hasInvalidPathCharacters, isResourcePathText, resourcePathError, resourcePathPasteError } from '@/utils/resourcePath'
 import AppIcon from '@/components/AppIcon.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -12,7 +13,7 @@ import GlassSelect from '@/components/GlassSelect.vue'
 import ServiceAddressesCard from '@/components/ServiceAddressesCard.vue'
 import ServerFilePicker from '@/components/ServerFilePicker.vue'
 import StateBlock from '@/components/StateBlock.vue'
-import type { DirectoryInfo, FilePickerSelection, ResourcePayload, SafeConfig, UploadPolicyPayload } from '@/types'
+import type { AccountAccess, DirectoryInfo, FilePickerSelection, ResourcePayload, SafeConfig, UploadPolicyPayload } from '@/types'
 
 const configData = ref<SafeConfig | null>(null)
 const binding = authState.user?.sessionBinding
@@ -46,6 +47,8 @@ const accountBaseline = ref(JSON.stringify(accountPolicy))
 const accountDirty = computed(() => JSON.stringify(accountPolicy) !== accountBaseline.value)
 const resourceFormRef = ref<HTMLFormElement | null>(null)
 const idInputRef = ref<HTMLInputElement | null>(null)
+const advancedRef = ref<HTMLDetailsElement | null>(null)
+const accessErrorRef = ref<HTMLElement | null>(null)
 const nameInputRef = ref<HTMLInputElement | null>(null)
 const pathInputRef = ref<HTMLInputElement | null>(null)
 let pathPasteRejected = false
@@ -54,27 +57,36 @@ const pendingEdit = ref<DirectoryInfo | null>(null)
 const pendingDiscardAction = ref<'leave' | 'reset' | 'reload' | ''>('')
 let resolveLeave: ((allow: boolean) => void) | undefined
 
-const form = reactive<ResourcePayload>({
+const form = reactive<ResourcePayload & { accountAccess: AccountAccess }>({
   id: '',
   name: '',
   type: 'directory',
   path: '',
   allowDownload: true,
   allowUpload: false,
+  accountAccess: { mode: 'all' },
 })
 
 const uploadPolicy = reactive({
   allowedText: '',
   blockedText: '',
 })
-const fieldErrors = reactive({ id: '', name: '', path: '', permissions: '' })
+const fieldErrors = reactive({ id: '', name: '', path: '', permissions: '', access: '' })
 
 const resources = computed(() => configData.value?.resources || [])
 const storage = computed(() => configData.value?.storage)
 const tokens = computed(() => configData.value?.tokens)
 const downloads = computed(() => configData.value?.downloads)
 const editing = computed(() => Boolean(editingId.value))
-const formSignature = computed(() => JSON.stringify(form))
+const previouslyBlockedFile = computed(() => {
+  const current = resources.value.find(item => item.id === editingId.value)
+  return current?.type === 'file' && !resourceDraft(current).allowDownload
+})
+const formSignature = computed(() => {
+  const accountAccess = copyAccountAccess(form.accountAccess)
+  accountAccess.members?.sort()
+  return JSON.stringify({ ...form, accountAccess })
+})
 const policySignature = computed(() => JSON.stringify(uploadPolicy))
 const formBaseline = ref(formSignature.value)
 const policyBaseline = ref(policySignature.value)
@@ -95,13 +107,20 @@ function resourceType(resource: DirectoryInfo) {
   return resource.type === 'file' ? 'file' : 'directory'
 }
 
+async function loadAccessPage(page: number, signal: AbortSignal) {
+  if (disposed || !activeAdmin.value || signal.aborted) throw new DOMException('请求已取消', 'AbortError')
+  const result = await api.users({ page, pageSize: 20 }, signal)
+  if (disposed || !activeAdmin.value || signal.aborted) throw new DOMException('请求已取消', 'AbortError')
+  return result
+}
+
 function resetForm() {
   pathPasteRejected = false
   error.value = ''
   resourceFormOpen.value = false
   editingId.value = null
-  Object.assign(form, { id: '', name: '', type: 'directory', path: '', allowDownload: true, allowUpload: false })
-  Object.assign(fieldErrors, { id: '', name: '', path: '', permissions: '' })
+  Object.assign(form, resourceDraft({ id: '', name: '' }))
+  Object.assign(fieldErrors, { id: '', name: '', path: '', permissions: '', access: '' })
   formBaseline.value = formSignature.value
 }
 
@@ -118,7 +137,7 @@ function applyEditResource(resource: DirectoryInfo) {
   Object.assign(form, resourceDraft(resource))
   success.value = ''
   error.value = ''
-  Object.assign(fieldErrors, { id: '', name: '', path: '', permissions: '' })
+  Object.assign(fieldErrors, { id: '', name: '', path: '', permissions: '', access: '' })
   formBaseline.value = formSignature.value
   void nextTick(() => {
     const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -185,18 +204,21 @@ async function load(preserveEdits = false) {
 }
 
 async function validateResourceForm() {
-  fieldErrors.id = !form.id.trim()
-    ? '请输入资源 ID。'
-    : /^[a-zA-Z0-9_-]+$/.test(form.id.trim()) ? '' : '资源 ID 只能包含字母、数字、短横线和下划线。'
+  fieldErrors.id = !editing.value && form.id && !/^[a-zA-Z0-9_-]+$/.test(form.id)
+    ? '共享标识只能包含字母、数字、短横线和下划线。' : ''
+  if (fieldErrors.id && advancedRef.value) advancedRef.value.open = true
   fieldErrors.name = form.name.trim() ? '' : '请输入显示名称。'
   fieldErrors.path = pathPasteRejected ? resourcePathPasteError
     : !form.path ? '请输入或选择服务器路径。' : isResourcePathText(form.path) ? '' : resourcePathError
   fieldErrors.permissions = form.type === 'file' || form.allowDownload || form.allowUpload ? '' : '目录资源至少需要允许下载或上传其中一项。'
+  fieldErrors.access = form.accountAccess?.mode === 'all' || (form.accountAccess?.mode === 'selected' && form.accountAccess.members?.length)
+    ? '' : '请至少选择一个可访问此位置的账号。'
   await nextTick()
   if (fieldErrors.id) idInputRef.value?.focus()
   else if (fieldErrors.name) nameInputRef.value?.focus()
   else if (fieldErrors.path) pathInputRef.value?.focus()
   else if (fieldErrors.permissions) permissionGroupRef.value?.focus()
+  else if (fieldErrors.access) accessErrorRef.value?.focus()
   return !Object.values(fieldErrors).some(Boolean)
 }
 
@@ -283,11 +305,6 @@ function handlePick(selection: FilePickerSelection) {
   form.path = selection.absolutePath
   const leaf = selection.absolutePath.split(/[\\/]/).filter(Boolean).pop() || selection.rootId
   if (!form.name.trim()) form.name = leaf
-  if (!form.id.trim()) form.id = leaf.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || selection.rootId
-  if (selection.type === 'file') {
-    form.allowDownload = true
-    form.allowUpload = false
-  }
 }
 
 async function submitResource() {
@@ -295,10 +312,9 @@ async function submitResource() {
   error.value = ''
   success.value = ''
   if (!(await validateResourceForm())) return
-  const payload: ResourcePayload = { ...form }
+  const payload: ResourcePayload = { ...form, accountAccess: copyAccountAccess(form.accountAccess) }
   if (payload.type === 'file') {
-    // 单文件资源只作为下载入口，避免把上传目标误写到文件路径上。
-    payload.allowDownload = true
+    // Changing a legacy file's name or audience must not re-enable downloads.
     payload.allowUpload = false
   }
   const current = resources.value.find((item) => item.id === editingId.value)
@@ -308,7 +324,7 @@ async function submitResource() {
   }
   const detail = current && authorizationChanges(current, payload)
   if (detail) {
-    pendingResource.value = { payload, detail }
+    pendingResource.value = { payload, detail: current?.root === payload.path ? `${payload.path} · ${detail}` : detail }
     return
   }
   await saveResource(payload)
@@ -364,7 +380,8 @@ async function confirmDelete() {
   deleteError.value = ''
   saving.value = true
   try {
-    await api.deleteResource(resource.id)
+    if (resource.resourceVersion) await api.deleteResource(resource.id, resource.resourceVersion)
+    else await api.deleteResource(resource.id)
     if (disposed || !activeAdmin.value) return
     if (editingId.value === resource.id) resetForm()
     if (configData.value) configData.value.resources = resources.value.filter((item) => item.id !== resource.id)
@@ -398,12 +415,13 @@ async function saveAccountPolicy() {
 
 watch(() => form.type, (type) => {
   if (type === 'file') {
-    form.allowDownload = true
+    form.allowDownload = !previouslyBlockedFile.value
     form.allowUpload = false
   }
-})
+}, { flush: 'sync' })
 watch(() => form.id, () => { fieldErrors.id = '' })
 watch(() => form.name, () => { fieldErrors.name = '' })
+watch(() => form.accountAccess, () => { fieldErrors.access = '' }, { deep: true })
 watch(() => [form.allowDownload, form.allowUpload], () => { fieldErrors.permissions = '' })
 
 watch(policyDirty, (dirty) => { if (dirty) policySuccess.value = '' })
@@ -460,11 +478,6 @@ onBeforeUnmount(() => {
           <label>类型
             <GlassSelect v-model="form.type" :options="typeOptions" aria-label="选择资源类型" />
           </label>
-          <label>标识
-            <input ref="idInputRef" v-model.trim="form.id" :disabled="editing" placeholder="例如 photos 或 manual" :aria-invalid="Boolean(fieldErrors.id)" aria-describedby="resource-id-help resource-id-error" />
-            <small id="resource-id-help">字母、数字、短横线或下划线</small>
-            <small v-if="fieldErrors.id" id="resource-id-error" class="field-error">{{ fieldErrors.id }}</small>
-          </label>
           <label>显示名称
             <input ref="nameInputRef" v-model.trim="form.name" placeholder="例如 照片 或 使用说明" :aria-invalid="Boolean(fieldErrors.name)" aria-describedby="resource-name-error" />
             <small v-if="fieldErrors.name" id="resource-name-error" class="field-error">{{ fieldErrors.name }}</small>
@@ -477,11 +490,21 @@ onBeforeUnmount(() => {
           </div>
           <small v-if="fieldErrors.path" id="resource-path-error" class="field-error">{{ fieldErrors.path }}</small>
         </label>
+        <details v-if="!editing" ref="advancedRef" class="disclosure">
+          <summary>高级设置</summary>
+          <label>共享标识（可选）
+            <input ref="idInputRef" v-model.trim="form.id" placeholder="留空自动生成" :aria-invalid="Boolean(fieldErrors.id)" aria-describedby="resource-id-help resource-id-error" />
+            <small id="resource-id-help">可用字母、数字、短横线和下划线。保存后无法修改。</small>
+            <small v-if="fieldErrors.id" id="resource-id-error" class="field-error">{{ fieldErrors.id }}</small>
+          </label>
+        </details>
+        <AccountAccessPicker :key="editingId ?? ''" v-model="form.accountAccess" :load-page="loadAccessPage" />
+        <small v-if="fieldErrors.access" ref="accessErrorRef" class="field-error" role="alert" tabindex="-1">{{ fieldErrors.access }}</small>
         <div class="resource-form-footer">
         <fieldset ref="permissionGroupRef" class="permission-fieldset" tabindex="-1" :aria-invalid="Boolean(fieldErrors.permissions)" aria-describedby="resource-permission-error">
           <legend>访问权限</legend>
           <div class="permission-row">
-          <label class="switch-line"><input v-model="form.allowDownload" type="checkbox" :disabled="form.type === 'file'" /> 允许下载</label>
+          <label class="switch-line"><input v-model="form.allowDownload" type="checkbox" :disabled="form.type === 'file' && !previouslyBlockedFile" /> {{ form.type === 'file' ? '允许下载' : '允许浏览和下载' }}</label>
           <label class="switch-line"><input v-model="form.allowUpload" type="checkbox" :disabled="form.type === 'file'" /> 允许上传</label>
           </div>
           <small v-if="fieldErrors.permissions" id="resource-permission-error" class="field-error">{{ fieldErrors.permissions }}</small>
@@ -506,12 +529,12 @@ onBeforeUnmount(() => {
           <div class="resource-head">
             <div :id="`resource-target-${index}`">
               <h2>{{ resource.name }}</h2>
-              <p>{{ resource.id }}</p>
+              <p>{{ resource.root || resource.id }}</p>
             </div>
             <span class="pill" :class="resourceType(resource) === 'file' ? 'ok' : ''">{{ resourceTypeLabel(resource) }}</span>
           </div>
-          <code>{{ resource.root || resource.id }}</code>
           <div class="pill-row">
+            <span class="pill">{{ resource.accountAccess?.mode === 'selected' ? `仅限指定账号（${resource.accountAccess.members?.length ?? 0}）` : '所有登录用户' }}</span>
             <span class="pill" :class="resource.allowDownload !== false && resource.canDownload !== false ? 'ok' : 'muted'">{{ resource.allowDownload !== false && resource.canDownload !== false ? '可下载' : '禁止下载' }}</span>
             <span class="pill" :class="resource.allowUpload || resource.canUpload ? 'ok' : 'muted'">{{ resource.allowUpload || resource.canUpload ? '可上传' : '禁止上传' }}</span>
           </div>
@@ -594,7 +617,7 @@ onBeforeUnmount(() => {
       :open="discardDialogOpen"
       title="放弃未保存的修改？"
       :message="`${pendingEdit || pendingDiscardAction === 'reset' ? '共享位置' : dirtySections}有未保存的修改。`"
-      :detail="pendingEdit ? `放弃后将编辑“${pendingEdit.name}”。` : pendingDiscardAction === 'leave' ? '离开设置页后，这些修改会丢失。' : pendingDiscardAction === 'reload' ? '刷新后将显示服务器上的设置。' : '放弃后将关闭当前表单。'"
+      :detail="pendingEdit ? `放弃后将编辑“${pendingEdit.name}” · ${pendingEdit.root || pendingEdit.id}` : pendingDiscardAction === 'leave' ? '离开设置页后，这些修改会丢失。' : pendingDiscardAction === 'reload' ? '刷新后将显示服务器上的设置。' : '放弃后将关闭当前表单。'"
       confirm-label="放弃修改"
       cancel-label="继续编辑"
       :danger="true"
@@ -605,7 +628,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       :open="Boolean(pendingResource)"
       :title="`修改共享位置“${pendingResource?.payload.name}”？`"
-      message="此位置已有的分享链接和传输授权将失效，正在上传的任务将取消。"
+      :message="`保存后，此位置已有的分享链接和传输授权将失效，正在上传的任务将取消。${pendingResource?.payload.accountAccess?.mode === 'selected' ? '限制为指定账号后，不能创建公开链接，管理员仍可管理此位置。' : ''}`"
       :detail="pendingResource?.detail"
       confirm-label="确认保存"
       cancel-label="继续编辑"

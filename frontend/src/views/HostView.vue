@@ -24,7 +24,7 @@ import '@/features/host/host.css'
 const {
   state, storage, settings, system, pending, locked, busy, hasDrafts, error, connectionError, expired, exited,
   selected, item, sharePath, panel, editing, waitingForExit, acceptPending, ignorePending, offerImport,
-  importCopy, importFiles, importedPath, notice, refresh, open, fail, switchAccess, selectResource,
+  importCopy, importFiles, importedPath, notice, undoable, undoAddition, refresh, open, fail, switchAccess, selectResource,
   saveResource, setStorage, save, start, generateLink, stop, quit, toggleIntegration,
 } = useHost(takeLaunchKey())
 const router = inject(routerKey, null)
@@ -56,7 +56,7 @@ const resourceAction = computed(() => {
   if (panel.value === 'toggle') return {
     title: resource.disabled ? '恢复共享这项内容？' : '暂停共享这项内容？',
     label: resource.disabled ? '确认恢复' : '确认暂停', impact,
-    text: resource.disabled ? `将重新共享「${resource.name}」。` : `暂停后，其他设备将无法访问「${resource.name}」。`,
+    text: resource.disabled ? `将重新共享「${resource.name}」。` : `暂停「${resource.name}」后，其他设备将看不到这个共享入口。其他共享位置仍按原设置开放。`,
     confirm: () => saveResource({ ...resource, disabled: !resource.disabled }),
   }
 })
@@ -170,7 +170,10 @@ async function closeTransfers() {
           </div>
         </section>
         <div v-if="notice" class="hd-banner" role="status">
-          <HostIcon name="check" /><p>{{ notice }}</p>
+          <HostIcon name="check" /><div><p>{{ notice }}</p>
+            <small v-if="undoable" id="hd-undo-impact">撤销只移除本次添加的共享项，不删除本机文件。<template v-if="state.running">撤销后，{{ resourceNotice(state, true) }}</template></small>
+          </div>
+          <button v-if="undoable" :key="undoable.revision" type="button" class="hd-button" aria-describedby="hd-undo-impact" :disabled="busy || locked || !!panel" @click="undoAddition">撤销添加</button>
           <button type="button" class="hd-icon-button" aria-label="关闭提示" @click="notice = ''"><AppIcon name="close" :size="17" /></button>
         </div>
         <div v-if="connectionError || (!panel && (error || state.error))" class="hd-error hd-row" role="alert">
@@ -200,14 +203,14 @@ async function closeTransfers() {
             <ul v-if="rows.length" class="hd-items" aria-label="共享文件">
               <li v-for="{ resource, index } in rows" :key="resource.id || index" class="hd-item" data-testid="host-resource"
                 :class="{ 'is-selected': selected === index, 'is-disabled': resource.disabled }">
-                <button class="hd-resource" type="button" :aria-label="resource.name" :aria-pressed="selected === index" :disabled="busy" :title="resource.path" @click="selectResource(index)">
+                <button class="hd-resource" type="button" :aria-label="resource.name" :aria-describedby="`hd-scope-${index}`" :aria-pressed="selected === index" :disabled="busy" :title="resource.path" @click="selectResource(index)">
                   <FileGlyph :name="resource.name" :directory="resource.type === 'directory'" />
-                  <span class="hd-item-copy"><strong :id="`hd-item-${index}`">{{ resource.name }}</strong><small>{{ resource.disabled ? '已暂停 · ' : '' }}{{ permissionLabel(resource, settings.mode) }}</small>
+                  <span class="hd-item-copy"><strong :id="`hd-item-${index}`">{{ resource.name }}</strong><small :id="`hd-scope-${index}`">{{ resource.disabled ? '已暂停 · ' : '' }}{{ resource.accountAccess?.mode === 'selected' ? '仅指定账号 · ' : '' }}{{ permissionLabel(resource, settings.mode) }}</small>
                     <span v-if="selected === index" :title="resource.path">{{ resource.path }}</span>
                   </span>
                 </button>
                 <div class="hd-item-tools">
-                  <label class="hd-switch" :title="resource.disabled ? '恢复共享' : '暂停共享'">
+                  <label v-if="resource.allowDownload || resource.allowUpload" class="hd-switch" :title="resource.disabled ? '恢复共享' : '暂停共享'">
                     <input class="ft-switch" role="switch" type="checkbox" :aria-label="`共享 ${resource.name}`" :checked="!resource.disabled" :disabled="busy || locked" @click.prevent="toggleResource(resource, index)" />
                   </label>
                   <button v-if="state.running && shareKind(resource)" class="hd-icon-button hd-link" type="button" :aria-label="resource.type === 'file' ? '生成下载链接' : '生成收件链接'"

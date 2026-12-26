@@ -1,5 +1,5 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { authState } from '@/auth'
@@ -10,6 +10,7 @@ import ConfigView from '@/views/ConfigView.vue'
 
 const api = vi.hoisted(() => ({
   safeConfig: vi.fn(), updateAccountPolicy: vi.fn(), updateUploadPolicy: vi.fn(), updateResource: vi.fn(), createResource: vi.fn(),
+  users: vi.fn(), deleteResource: vi.fn(),
 }))
 vi.mock('@/api', () => ({ api, ApiError: class extends Error {} }))
 vi.mock('@/auth', async () => {
@@ -18,6 +19,13 @@ vi.mock('@/auth', async () => {
 })
 
 enableAutoUnmount(afterEach)
+
+const AccessPicker = defineComponent({
+  name: 'AccountAccessPicker',
+  props: ['modelValue', 'loadPage'],
+  emits: ['update:modelValue'],
+  template: '<div />',
+})
 
 function config(): SafeConfig {
   return {
@@ -42,7 +50,7 @@ async function openSettings(attachTo?: HTMLElement) {
   await router.push('/config')
   const wrapper = mount(RouterView, {
     attachTo,
-    global: { plugins: [router], stubs: { ServiceAddressesCard: true, ServerFilePicker: true } },
+    global: { plugins: [router], stubs: { ServiceAddressesCard: true, ServerFilePicker: true, AccountAccessPicker: AccessPicker } },
   })
   await flushPromises()
   const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
@@ -90,7 +98,7 @@ describe('ConfigView', () => {
     expect(api.updateUploadPolicy).not.toHaveBeenCalled()
   })
 
-  it('同名共享位置的编辑和删除按钮分别关联名称与资源 ID', async () => {
+  it('同名共享位置的编辑和删除按钮分别关联名称与服务器路径', async () => {
     const data = config()
     data.resources.push({ id: 'photos2', name: '照片', root: '/other' })
     api.safeConfig.mockResolvedValueOnce(data)
@@ -103,9 +111,208 @@ describe('ConfigView', () => {
       for (const button of buttons) {
         const target = card.get(`#${button.attributes('aria-describedby')}`)
         expect(target.get('h2').text()).toBe('照片')
-        expect(target.get('p').text()).toBe(data.resources[index].id)
+        expect(target.get('p').text()).toBe(data.resources[index].root)
       }
     })
+  })
+
+  it('添加同名位置时保留空标识，不从所选文件名推断标识', async () => {
+    const { wrapper, button } = await openSettings()
+    await button('添加共享位置').trigger('click')
+    expect(wrapper.get<HTMLDetailsElement>('.resource-form details').element.open).toBe(false)
+    const picker = wrapper.getComponent({ name: 'ServerFilePicker' })
+    const data = config()
+    for (const dir of ['a', 'b']) {
+      const root = `/${dir}/照片`
+      picker.vm.$emit('confirm', { valid: true, type: 'directory', rootId: 'root', absolutePath: root })
+      await nextTick()
+      expect(wrapper.get<HTMLInputElement>('.resource-form details input').element.value).toBe('')
+      const added = { id: `r-${dir}`, name: '照片', root }
+      data.resources.push(added)
+      api.createResource.mockResolvedValueOnce(added)
+      api.safeConfig.mockResolvedValueOnce({ ...data, resources: [...data.resources] })
+      await wrapper.get('.resource-form').trigger('submit')
+      await flushPromises()
+      expect(api.createResource).toHaveBeenLastCalledWith(expect.objectContaining({ id: '', name: '照片', path: root }))
+      if (dir === 'a') await button('添加共享位置').trigger('click')
+    }
+    expect(wrapper.findAll('.resource-head p').map(item => item.text())).toEqual(['/photos', '/a/照片', '/b/照片'])
+  })
+
+  it('自定义标识无效时展开高级设置，定位到输入框', async () => {
+    const { wrapper, button } = await openSettings(document.body)
+    await button('添加共享位置').trigger('click')
+    const input = wrapper.get<HTMLInputElement>('.resource-form details input')
+    await input.setValue('not valid')
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(api.createResource).not.toHaveBeenCalled()
+    expect(wrapper.get<HTMLDetailsElement>('.resource-form details').element.open).toBe(true)
+    expect(document.activeElement).toBe(input.element)
+  })
+
+  it('旧单文件改名和指定账号都不自动开放下载，主动开启才提示下载权限变化', async () => {
+    const data = config()
+    Object.assign(data.resources[0], { type: 'file', canDownload: false, allowDownload: false, resourceVersion: 'v1' })
+    api.safeConfig.mockResolvedValueOnce(data)
+    const { wrapper, button } = await openSettings(document.body)
+    await button('编辑').trigger('click')
+    const download = wrapper.get<HTMLInputElement>('.permission-row input')
+    expect(download.element.checked).toBe(false)
+    expect(warnsOnUnload()).toBe(false)
+    await wrapper.get('input[aria-describedby="resource-name-error"]').setValue('登记表')
+    api.updateResource.mockRejectedValueOnce(new ApiError('设置已被其他管理员修改', 409))
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(api.updateResource).toHaveBeenCalledWith('photos', expect.objectContaining({ allowDownload: false, allowUpload: false }))
+    wrapper.getComponent(AccessPicker).vm.$emit('update:modelValue', { mode: 'selected', members: ['one'] })
+    await nextTick()
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(dialog().textContent).not.toContain('允许下载')
+    await answer('继续编辑')
+    expect(download.element.checked).toBe(false)
+    await download.setValue(true)
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(dialog().textContent).toContain('允许下载')
+    await answer('继续编辑')
+  })
+
+  it('旧限制随原始版本和标识提交，改名不撤权；保存失败保留范围', async () => {
+    const data = config()
+    const accountAccess = { mode: 'selected' as const, members: ['one', 'two'] }
+    Object.assign(data.resources[0], { accountAccess, resourceVersion: 'v1' })
+    api.safeConfig.mockResolvedValueOnce(data)
+    const { wrapper, button } = await openSettings()
+    expect(wrapper.get('.resource-card').text()).toContain('仅限指定账号（2）')
+    await button('编辑').trigger('click')
+    expect(wrapper.find('.resource-form details').exists()).toBe(false)
+    const picker = wrapper.getComponent(AccessPicker)
+    expect(picker.props('modelValue')).toEqual(accountAccess)
+    const controller = new AbortController()
+    await picker.props('loadPage')(3, controller.signal)
+    expect(api.users).toHaveBeenCalledWith({ page: 3, pageSize: 20 }, controller.signal)
+    await wrapper.get('input[aria-describedby="resource-name-error"]').setValue('重命名')
+    api.updateResource.mockRejectedValueOnce(new ApiError('设置已被其他管理员修改', 409))
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(dialog()).toBeNull()
+    expect(api.updateResource).toHaveBeenCalledWith('photos', expect.objectContaining({
+      id: 'photos', name: '重命名', resourceVersion: 'v1', accountAccess,
+    }))
+    expect(picker.props('modelValue')).toEqual(accountAccess)
+    expect(wrapper.text()).toContain('设置已被其他管理员修改')
+    expect(warnsOnUnload()).toBe(true)
+  })
+
+  it('禁止空名单，撤销成员需确认，取消后仍保留草稿，改回所有人必须显式提交', async () => {
+    const data = config()
+    data.resources[0].accountAccess = { mode: 'selected', members: ['one', 'two'] }
+    api.safeConfig.mockResolvedValueOnce(data)
+    const { wrapper, button } = await openSettings(document.body)
+    await button('编辑').trigger('click')
+    const picker = wrapper.getComponent(AccessPicker)
+    const submit = async () => {
+      await wrapper.get('.resource-form').trigger('submit')
+      await flushPromises()
+    }
+    picker.vm.$emit('update:modelValue', { mode: 'selected', members: [] })
+    await nextTick()
+    await submit()
+    expect(wrapper.get('.resource-form [role="alert"]').text()).toContain('至少选择一个')
+    expect(dialog()).toBeNull()
+    expect(api.updateResource).not.toHaveBeenCalled()
+    const selected = { mode: 'selected', members: ['two'] }
+    picker.vm.$emit('update:modelValue', selected)
+    await nextTick()
+    await submit()
+    expect(dialog().textContent).toContain('移除 1 个账号')
+    expect(dialog().textContent).toContain('不能创建公开链接')
+    expect(dialog().textContent).toContain('管理员仍可管理')
+    expect(dialog().textContent).toContain('/photos')
+    await answer('继续编辑')
+    expect(api.updateResource).not.toHaveBeenCalled()
+    expect(picker.props('modelValue')).toEqual(selected)
+    expect(data.resources[0].accountAccess.members).toEqual(['one', 'two'])
+    picker.vm.$emit('update:modelValue', { mode: 'all' })
+    await nextTick()
+    await submit()
+    expect(dialog().textContent).toContain('所有登录用户')
+    api.updateResource.mockResolvedValueOnce(config().resources[0])
+    await answer('确认保存')
+    expect(api.updateResource).toHaveBeenCalledWith('photos', expect.objectContaining({ accountAccess: { mode: 'all' } }))
+    expect(warnsOnUnload()).toBe(false)
+  })
+
+  it('切换同名位置需确认放弃，重建选择器并清除旧成员和版本', async () => {
+    const data = config()
+    Object.assign(data.resources[0], { resourceVersion: 'v1', accountAccess: { mode: 'selected', members: ['one'] } })
+    data.resources.push({ id: 'other', name: '照片', root: '/other' })
+    api.safeConfig.mockResolvedValueOnce(data)
+    const { wrapper } = await openSettings()
+    const [first, second] = wrapper.findAll('.resource-card .row-actions button:first-child')
+    await first.trigger('click')
+    const previous = wrapper.getComponent(AccessPicker)
+    previous.vm.$emit('update:modelValue', { mode: 'selected', members: ['two'] })
+    await nextTick()
+    expect(warnsOnUnload()).toBe(true)
+    await second.trigger('click')
+    expect(dialog().textContent).toContain('/other')
+    await answer('放弃修改')
+    const next = wrapper.getComponent(AccessPicker)
+    expect(next.vm).not.toBe(previous.vm)
+    expect(next.props('modelValue')).toEqual({ mode: 'all' })
+    expect(warnsOnUnload()).toBe(false)
+    await wrapper.get('input[aria-describedby="resource-name-error"]').setValue('副本')
+    api.updateResource.mockResolvedValueOnce(data.resources[1])
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(api.updateResource).toHaveBeenCalledWith('other', expect.objectContaining({ id: 'other', accountAccess: { mode: 'all' } }))
+    expect(api.updateResource.mock.calls[0][1].resourceVersion).toBeUndefined()
+  })
+
+  it.each(['v1', undefined])('删除时使用配置快照的版本 %s，失败保留编辑内容，成功后清空', async (resourceVersion) => {
+    const data = config()
+    data.resources[0].resourceVersion = resourceVersion
+    data.resources[0].accountAccess = { mode: 'selected', members: ['one'] }
+    api.safeConfig.mockResolvedValueOnce(data)
+    const { wrapper, button } = await openSettings()
+    await button('编辑').trigger('click')
+    wrapper.getComponent(AccessPicker).vm.$emit('update:modelValue', { mode: 'all' })
+    await button('删除').trigger('click')
+    expect(dialog().textContent).toContain('/photos')
+    expect(dialog().textContent).toContain('未保存的修改')
+    api.deleteResource.mockRejectedValueOnce(new ApiError('删除失败', 409))
+    await answer('删除共享位置')
+    expect(api.deleteResource.mock.calls[0]).toEqual(resourceVersion ? ['photos', resourceVersion] : ['photos'])
+    expect(dialog().textContent).toContain('删除失败')
+    expect(warnsOnUnload()).toBe(true)
+    api.deleteResource.mockResolvedValueOnce({ ok: true })
+    api.safeConfig.mockResolvedValueOnce({ ...data, resources: [] })
+    await answer('删除共享位置')
+    expect(wrapper.find('.resource-form').exists()).toBe(false)
+    expect(wrapper.find('.resource-card').exists()).toBe(false)
+    expect(warnsOnUnload()).toBe(false)
+    await button('添加共享位置').trigger('click')
+    expect(wrapper.getComponent(AccessPicker).props('modelValue')).toEqual({ mode: 'all' })
+  })
+
+  it('切换身份后旧选择器不能再读取账号或提交修改', async () => {
+    const { wrapper, button } = await openSettings()
+    await button('编辑').trigger('click')
+    const picker = wrapper.getComponent(AccessPicker)
+    const read = picker.props('loadPage')
+    picker.vm.$emit('update:modelValue', { mode: 'selected', members: ['one'] })
+    await wrapper.get('.resource-form').trigger('submit')
+    await flushPromises()
+    expect(dialog()).toBeTruthy()
+    authState.user!.sessionBinding = 'admin-b'
+    await nextTick()
+    expect(dialog()).toBeNull()
+    await expect(read(1, new AbortController().signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(api.users).not.toHaveBeenCalled()
+    expect(api.updateResource).not.toHaveBeenCalled()
   })
 
   it('checks path text without requiring a value or rejecting Unicode pairs', () => {
