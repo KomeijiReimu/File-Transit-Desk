@@ -9,15 +9,21 @@ export const button = (scope, name) => scope.getByRole('button', { name, exact: 
 export const dialog = (page, name) => page.getByRole('dialog', { name, exact: true })
 export const resource = (page, name) => page.getByTestId('host-resource').filter({ has: button(page, name) })
 
-export async function connectDesk(page, control, root) {
-  const endpoint = await guardLoopback(page, control)
+export async function connectDesk(page, control, root, previousPort) {
+  const endpoint = await guardLoopback(page, control, previousPort)
   const api = `${control.origin}/control/api`
   const [response] = await Promise.all([page.waitForResponse(`${api}/state`), page.goto(control.href)])
   assert(response.ok())
   const state = await response.json()
   await button(page, '开启共享').waitFor()
   assert(!new URL(page.url()).hash)
-  assert(state.settings.mode === 'quick' && state.settings.access === 'open' && !state.running)
+  assert(!state.running && !state.stopping)
+  if (previousPort === undefined) {
+    assert(state.settings.mode === 'quick' && state.settings.access === 'open')
+  } else {
+    assert(state.settings.mode === 'server' && state.settings.access === 'accounts' && !state.settings.remoteAdmin)
+    assert(!state.settings.autoHost && state.settings.host === endpoint.host && state.settings.port === previousPort)
+  }
   assert(state.inbox.startsWith(join(root, 'data') + sep))
   const desk = { page, api, ...endpoint, inbox: state.inbox, outbox: join(root, 'data', 'outbox'), state, issued: 0 }
   page.on('request', request => {
@@ -173,6 +179,57 @@ export async function setInboxAccess(desk, username, shot) {
   }, { localOnly: true })
   await form.waitFor({ state: 'hidden' })
   assert.equal((await row.innerText()).includes('仅指定账号'), !!username)
+}
+
+// Check both the initial submission and the committed selection. A later
+// corrective save must not hide a first publication to all signed-in users.
+export async function savePrivateFile(desk, trigger, item, { previous, paused = false, changeMember = false, original } = {}) {
+  const writes = []
+  const observe = request => {
+    if (request.url() === `${desk.api}/save` && request.method() === 'POST') writes.push(request.postDataJSON())
+  }
+  desk.page.on('request', observe)
+  try {
+    const revision = desk.state.settings.revision
+    const [response, next] = await Promise.all([
+      desk.page.waitForResponse(`${desk.api}/save`),
+      transition(desk, 'save', trigger, state => state.running && state.settings.revision !== revision &&
+        state.settings.resources.some(entry => entry.name === item.name), { localOnly: true }),
+    ])
+    assert.equal(writes.length, 1)
+    const receipt = await response.json()
+    assert.equal(receipt.ok, true)
+    const submissions = writes[0].resources.filter(entry => entry.name === item.name)
+    assert.equal(submissions.length, 1)
+    const [submitted] = submissions
+    const copies = next.settings.resources.filter(entry => entry.name === item.name)
+    assert.equal(copies.length, 1)
+    const [saved] = copies
+    assert(saved.id && saved.type === 'file' && saved.allowDownload && !saved.allowUpload)
+    assert.equal(!!saved.disabled, paused)
+    assert(saved.accountAccess?.mode === 'selected' && saved.accountAccess.members.length === 1)
+    assert.deepEqual(submitted.accountAccess, saved.accountAccess)
+    if (previous) {
+      assert.equal(saved.id, previous.id)
+      assert.equal(saved.path, previous.path)
+      assert.equal(saved.accountAccess.members[0] !== previous.accountAccess.members[0], changeMember)
+    } else {
+      assert(!submitted.id)
+      if (original) assert.equal(saved.path, original)
+      else assert(saved.path.startsWith(desk.outbox + sep))
+      assert.deepEqual(receipt.added, [{ inputPath: submitted.path, path: saved.path, id: saved.id }])
+    }
+    assert.deepEqual(await readFile(saved.path), item.buffer)
+    await desk.page.getByRole('dialog').waitFor({ state: 'hidden' })
+    const row = resource(desk.page, item.name)
+    await row.getByText(/仅指定账号/).waitFor()
+    if (!previous) assert.equal(await button(row, item.name).getAttribute('aria-pressed'), 'true')
+    assert.equal(await button(row, '生成下载链接').count(), 0)
+    assert.equal(await row.getByRole('switch', { name: `共享 ${item.name}` }).isChecked(), !paused)
+    return saved
+  } finally {
+    desk.page.off('request', observe)
+  }
 }
 
 export async function confirmDelivery({ page, inbox }, name) {

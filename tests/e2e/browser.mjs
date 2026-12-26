@@ -4,7 +4,7 @@ import { request } from 'node:http'
 import { join } from 'node:path'
 import { chromium } from 'playwright'
 import { password, scratch, withDesktop } from './desktop.mjs'
-import { adminUsername, button, checkUndoAddition, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
+import { adminUsername, button, checkUndoAddition, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, savePrivateFile, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
 import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
 import { mobileWorkspace, staleDelivery } from './mobile.mjs'
 import { homeDownloads, previewLibrary, refreshFolder } from './previews.mjs'
@@ -860,10 +860,7 @@ async function importedDownload(browser, desk, { dropRoot } = {}) {
   await stopSharing(desk)
 }
 
-async function localAccount(browser, desk) {
-  const { page, origin } = desk
-  await configure(desk, 'accounts', { localOnly: true })
-  const username = 'desk-member'
+async function createDeskMember(page, username) {
   const secret = password()
   await button(page, '账号').click()
   const accounts = dialog(page, '账号')
@@ -875,6 +872,14 @@ async function localAccount(browser, desk) {
   await create.waitFor({ state: 'hidden' })
   await text(accounts, username).waitFor()
   await button(accounts, '关闭').click()
+  await accounts.waitFor({ state: 'hidden' })
+  return { username, secret }
+}
+
+async function localAccount(browser, desk) {
+  const { page, origin } = desk
+  await configure(desk, 'accounts', { localOnly: true })
+  const { username, secret } = await createDeskMember(page, 'desk-member')
 
   await setInboxAccess(desk, username, shot)
   const inbox = desk.state.inbox
@@ -925,6 +930,130 @@ async function localAccount(browser, desk) {
   await stopSharing(desk)
   await setInboxAccess(desk, null, shot)
   return { username, secret }
+}
+
+async function privateCopy(browser, desk, root, restart) {
+  const { page, origin } = desk
+  await configure(desk, 'accounts', { localOnly: true })
+  const first = await createDeskMember(page, 'reader-one')
+  const second = await createDeskMember(page, 'reader-two')
+  await startSharing(desk)
+  const item = file('单独发送.txt', '只发给选中的账号。\n')
+  const log = report.at(-1).privateCopy = { phases: [] }
+  async function checkPhones(phase, saved, recipient, expected = item) {
+    const stage = { phase, visible: [], matchedBytes: 0 }
+    log.phases.push(stage)
+    for (const [index, account] of [first, second].entries()) {
+      const mobile = await newPage(browser, phone)
+      try {
+        await mobile.goto(`${origin}/account`)
+        await login(mobile, account.username, account.secret, '/account')
+        const { user } = await accountSession(mobile, origin)
+        assert(user.username === account.username && user.authMethod === 'account')
+        const [response] = await Promise.all([mobile.waitForResponse(`${origin}/api/dirs`), mobile.goto(`${origin}/files`)])
+        assert(response.ok() && await response.request().headerValue('X-Session-Binding') === user.sessionBinding)
+        const dirs = await response.json()
+        const entry = dirs.find(dir => dir.id === saved.id)
+        assert(dirs.some(dir => dir.id === 'inbox') && dirs.every(dir => !dir.root && !dir.accountAccess))
+        assert.equal(!!entry, account === recipient)
+        const download = button(mobile, `下载 ${expected.name}`)
+        if (!entry) {
+          await text(mobile.locator('.file-target'), '收件箱').waitFor()
+          assert.equal(await download.count(), 0)
+          continue
+        }
+        stage.visible.push(index + 1)
+        const [lease, copy] = await Promise.all([
+          mobile.waitForResponse(`${origin}/api/files/download-lease`), mobile.waitForEvent('download'), tap(download),
+        ])
+        const target = lease.request().postDataJSON()
+        assert(lease.ok() && target.dirId === saved.id && target.path === '' && entry.resourceVersion && entry.resourceVersion === target.resourceVersion)
+        assert.equal(await lease.request().headerValue('X-Session-Binding'), user.sessionBinding)
+        assert.deepEqual(await readFile(await copy.path()), expected.buffer)
+        stage.matchedBytes = expected.buffer.length
+      } finally {
+        await mobile.close()
+      }
+    }
+  }
+
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, '拖入文件，或点此导入副本').click()])
+  await chooser.setFiles(item)
+  const form = dialog(page, '导入文件')
+  const picker = panel => panel.getByRole('group', { name: '访问范围', exact: true })
+  const choose = (panel, account) => picker(panel).getByRole('checkbox', { name: account.username, exact: true }).check()
+  const submit = button(form, '导入')
+  await picker(form).getByRole('radio', { name: '仅指定账号', exact: true }).check()
+  assert(await submit.isDisabled())
+  await choose(form, first)
+  await shot(page, 'desk-private-import')
+  const saved = await savePrivateFile(desk, submit, item)
+  log.initialReceiptAndSelectionMatched = true
+  await checkPhones('imported', saved, first)
+  const row = resource(page, item.name)
+  const toggle = row.getByRole('switch', { name: `共享 ${item.name}`, exact: true })
+  await toggle.click()
+  const paused = await savePrivateFile(desk, button(dialog(page, '暂停共享这项内容？'), '确认暂停'), item,
+    { previous: saved, paused: true })
+  await button(row, '更改访问范围').click()
+  const editor = dialog(page, '更改访问范围')
+  const apply = button(editor, '应用')
+  await button(picker(editor), `移除 ${first.username}`).click()
+  assert(await apply.isDisabled())
+  await choose(editor, second)
+  await shot(page, 'desk-paused-audience')
+  const changed = await savePrivateFile(desk, apply, item, { previous: paused, paused: true, changeMember: true })
+  await checkPhones('changed-while-paused', changed, null)
+  await stopSharing(desk)
+  await button(page, '退出程序').click()
+  const [quit] = await Promise.all([
+    page.waitForResponse(`${desk.api}/quit`), button(dialog(page, '退出文件传输台？'), '确认退出').click(),
+  ])
+  assert(quit.ok() && quit.request().method() === 'POST' && (await quit.json()).ok === true)
+  await page.getByRole('heading', { name: '程序已退出', exact: true }).waitFor()
+  await page.close()
+  const control = await restart()
+  const reopened = await newPage(browser)
+  try {
+    const next = await connectDesk(reopened, control, root, desk.port)
+    assert.equal(next.origin, origin)
+    assert.deepEqual(next.state.settings.resources.filter(entry => entry.id === saved.id), [changed])
+    const resume = resource(reopened, item.name).getByRole('switch', { name: `共享 ${item.name}`, exact: true })
+    assert(!await resume.isChecked())
+    log.pausedSelectionSurvivedRestart = true
+    await startSharing(next)
+    await checkPhones('reopened-while-paused', changed, null)
+    await resume.click()
+    const active = await savePrivateFile(next, button(dialog(reopened, '恢复共享这项内容？'), '确认恢复'), item, { previous: changed })
+    await checkPhones('resumed', active, second)
+
+    // Only the incoming shell selection is simulated. The file, accounts,
+    // confirmation, save receipt and both readers use the running desktop.
+    const source = file('只共享原件.txt', 'Shared in place.\n')
+    const original = join(root, source.name)
+    await writeFile(original, source.buffer, { flag: 'wx' })
+    const before = await readdir(next.outbox)
+    await reopened.route(`${next.api}/system`, async route => {
+      const response = await route.fetch()
+      await route.fulfill({ response, json: { ...await response.json(), pendingFile: original } })
+    }, { times: 1 })
+    await button(reopened, '添加到共享文件').click()
+    const confirm = dialog(reopened, '共享原文件')
+    await text(confirm, original).waitFor()
+    await picker(confirm).getByRole('radio', { name: '仅指定账号', exact: true }).check()
+    await choose(confirm, first)
+    await confirm.getByText(/所选账号和管理员可下载/).waitFor()
+    await shot(reopened, 'desk-original-audience')
+    const direct = await savePrivateFile(next, button(confirm, '确认添加'), source, { original })
+    await reopened.locator('[aria-label="待分享文件"]').waitFor({ state: 'hidden' })
+    assert.deepEqual((await readdir(next.outbox)).sort(), before.sort())
+    assert.notEqual(direct.accountAccess.members[0], active.accountAccess.members[0])
+    await checkPhones('simulated-shell-original', direct, first, source)
+    log.originalPathMatchedWithoutCopy = true
+    await stopSharing(next)
+  } finally {
+    await reopened.close()
+  }
 }
 
 async function startService(desk, root) {
@@ -1537,6 +1666,19 @@ async function run() {
       } catch (error) {
         failures.push(error)
       }
+    }
+    try {
+      await step('Desktop: restrict an imported copy before sharing and correct its audience while paused', () =>
+        withDesktop(async (control, root, restart) => {
+          const page = await newPage(browser)
+          try {
+            await privateCopy(browser, await connectDesk(page, control, root), root, restart)
+          } finally {
+            if (!page.isClosed()) await page.close()
+          }
+        }))
+    } catch (error) {
+      failures.push(error)
     }
     await step('Offline QR fixture: keyboard, motion and theme', () => qrPreview(browser))
     for (const [name, stopFault] of [

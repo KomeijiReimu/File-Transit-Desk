@@ -12,14 +12,14 @@ const host = '127.0.0.1'
 export const scratch = fileURLToPath(new URL('../../.slim/temp', import.meta.url))
 export const password = () => `Ab9!${randomBytes(18).toString('hex')}`
 
-// Each desktop launch gets a fresh data directory and single-use control URL.
+// Each scenario owns its data directory. An explicit restart reuses only that
+// directory, never a control URL or a browser session from the first process.
 export async function withDesktop(run) {
   const binary = resolve(process.env.DESKTOP_BIN || '../../backend/bin/desktop')
   const root = await mkdtemp(join(scratch, 'transit-e2e-'))
   const data = join(root, 'data')
   let child
-  try {
-    await mkdir(data)
+  async function launch() {
     child = spawn(binary, ['-no-open', '-data', data], {
       cwd: root, stdio: ['ignore', 'pipe', 'ignore'],
     })
@@ -31,15 +31,30 @@ export async function withDesktop(run) {
     const control = new URL(first)
     assert(control.protocol === 'http:' && control.hostname === host && control.pathname === '/control')
     assert(new URLSearchParams(control.hash.slice(1)).get('key'))
-    return await run(control, root)
-  } finally {
+    return control
+  }
+  async function close() {
     if (child?.pid && child.exitCode === null && child.signalCode === null) {
       const force = setTimeout(() => child.kill('SIGKILL'), 5_000)
       const exited = once(child, 'exit')
       child.kill()
-      await exited
-      clearTimeout(force)
+      try { await exited } finally { clearTimeout(force) }
     }
+  }
+  async function restartAfterQuit() {
+    // The UI must have requested the exit. Never mask a stuck shutdown by
+    // sending SIGTERM here; only failure cleanup may terminate the process.
+    if (child.exitCode === null && child.signalCode === null) {
+      await once(child, 'exit', { signal: AbortSignal.timeout(10_000) })
+    }
+    assert.equal(child.exitCode, 0)
+    return launch()
+  }
+  try {
+    await mkdir(data)
+    return await run(await launch(), root, restartAfterQuit)
+  } finally {
+    await close()
     await rm(root, { recursive: true, force: true })
   }
 }
@@ -56,8 +71,8 @@ async function freePort() {
 // The UI must submit the manual binding itself. Reject unsafe saves (which can
 // restart a running service) and verify the persisted endpoint before any start.
 // This guard never rewrites a request or starts a listener on the UI's behalf.
-export async function guardLoopback(page, control) {
-  const port = await freePort()
+export async function guardLoopback(page, control, previousPort) {
+  const port = previousPort ?? await freePort()
   const api = `${control.origin}/control/api`
   const safe = settings => settings.autoHost === false && settings.host === host && settings.port === port
     && ['open', 'password', 'accounts'].includes(settings.access)
