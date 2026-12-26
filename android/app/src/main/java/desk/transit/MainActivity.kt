@@ -10,20 +10,59 @@ import android.os.Process
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.IntentCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
+import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 // A non-exported Activity gives a tile tap a visible, permission-aware launch
 // path. An external SEND intent must never be able to start a listener.
 class TileStartActivity : MainActivity()
+
+// Activity-scoped and deliberately not backed by SavedStateHandle. The registry
+// may restore a request key in another process, but never its publication target.
+internal class FilePickerState : ViewModel() {
+    var key: String? = null
+        private set
+    private var target: ImportTarget? = null
+
+    fun restore(savedKey: String?): String? {
+        // After process death keep listening through onResume, but only to
+        // reject the old result. Never reconstruct a target from the key.
+        if (key == null) key = savedKey
+        return key
+    }
+
+    fun begin(original: ImportTarget): String? {
+        // An explicit new selection may supersede a key with no live target.
+        if (target != null) return null
+        val request = "pick-${UUID.randomUUID()}"
+        target = original
+        key = request
+        return request
+    }
+
+    fun consume(request: String): ImportTarget? {
+        if (key != request) return null
+        key = null
+        return target.also { target = null }
+    }
+
+    override fun onCleared() {
+        key = null
+        target = null
+    }
+}
 
 open class MainActivity : ComponentActivity(), DeskActions {
     private val desk get() = (application as DeskApplication).desk
@@ -33,16 +72,22 @@ open class MainActivity : ComponentActivity(), DeskActions {
     private var requestedPort = 0
     private var networkOwner: String? = null
 
-    // ActivityResultRegistry can redeliver a result after recreation. Restore
-    // only the outstanding slot, never reconstruct its target from current state.
-    private var pickerWaiting = false
-    private var pickerTarget: ImportTarget? = null
+    private val pickerState by lazy { ViewModelProvider(this)[FilePickerState::class.java] }
+    private var picker: ActivityResultLauncher<Array<String>>? = null
 
-    private val picker = registerForActivityResult(OpenMultipleDocuments()) { uris ->
-        val target = pickerTarget
-        pickerWaiting = false
-        pickerTarget = null
-        desk.includePicked(uris, target)
+    init {
+        // Keep the old auto-numbered result slot reserved. An outstanding file
+        // result from an older version must not reach the tree or save launchers.
+        registerForActivityResult(OpenMultipleDocuments()) { desk.includePicked(it, null) }
+    }
+
+    private fun attachPicker(key: String): ActivityResultLauncher<Array<String>> {
+        picker?.unregister()
+        // OpenMultipleDocuments doesn't echo a nonce. Use a fresh registry key
+        // per launch so a late delivery cannot consume the next selection.
+        return activityResultRegistry.register(key, OpenMultipleDocuments()) { uris ->
+            desk.includePicked(uris, pickerState.consume(key))
+        }.also { picker = it }
     }
     private val importTree = registerForActivityResult(StartActivityForResult()) { result ->
         val data = result.data
@@ -87,8 +132,9 @@ open class MainActivity : ComponentActivity(), DeskActions {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val request = pickerState.restore(savedInstanceState?.getString("pickerKey"))
+        if (request != null) attachPicker(request)
         if (savedInstanceState != null) {
-            pickerWaiting = savedInstanceState.getBoolean("pickerWaiting")
             exportToken = savedInstanceState.getString("exportToken")
             requestedHost = savedInstanceState.getString("requestedHost")
             requestedPort = savedInstanceState.getInt("requestedPort")
@@ -113,7 +159,7 @@ open class MainActivity : ComponentActivity(), DeskActions {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean("pickerWaiting", pickerWaiting)
+        outState.putString("pickerKey", pickerState.key)
         outState.putString("exportToken", exportToken)
         outState.putString("requestedHost", requestedHost)
         outState.putInt("requestedPort", requestedPort)
@@ -124,10 +170,15 @@ open class MainActivity : ComponentActivity(), DeskActions {
 
     override fun onResume() {
         super.onResume()
+        if (pickerState.key == null) {
+            picker?.unregister()
+            picker = null
+        }
         desk.refresh()
     }
 
     override fun onDestroy() {
+        picker?.unregister()
         if (isFinishing) exportToken?.let { desk.cancelSaveAs(it) }
         super.onDestroy()
     }
@@ -220,15 +271,15 @@ open class MainActivity : ComponentActivity(), DeskActions {
     override fun refresh() = desk.refresh()
     override fun pick() {
         val state = desk.state.value
-        if (pickerWaiting || !state.canImport) {
+        val request = if (state.canImport) pickerState.begin(state.importTarget) else null
+        if (request == null) {
             desk.message("暂时无法导入文件，请稍后再试。")
             return
         }
-        pickerTarget = state.importTarget
-        pickerWaiting = true
-        runCatching { picker.launch(arrayOf("*/*")) }.onFailure {
-            pickerWaiting = false
-            pickerTarget = null
+        runCatching { attachPicker(request).launch(arrayOf("*/*")) }.onFailure {
+            pickerState.consume(request)
+            picker?.unregister()
+            picker = null
             desk.message("无法打开文件选择器。")
         }
     }

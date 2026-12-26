@@ -13,8 +13,13 @@ import android.os.OperationCanceledException
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.FutureTask
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
@@ -138,6 +143,60 @@ internal fun checkFolderAccess(app: Context) {
     checkExportRecovery()
     checkDocumentCleanup()
     checkStorageSerialization()
+    checkFilePickerRetention()
+}
+
+private fun checkFilePickerRetention() {
+    // Exercise the real ViewModel store with a different owner after rotation.
+    // Keep failed checks on the instrumentation thread, not the app main loop.
+    val checks = FutureTask<Unit> {
+        fun owner(store: ViewModelStore) = object : ViewModelStoreOwner {
+            override val viewModelStore = store
+        }
+        fun picker(store: ViewModelStore) = ViewModelProvider(owner(store))[FilePickerState::class.java]
+        val retained = ViewModelStore()
+        val separate = ViewModelStore()
+        try {
+            val original = DeskState(ready = true, running = true, serviceId = "service", managementId = "first")
+            val changed = original.copy(managementId = "second")
+            val first = picker(retained)
+            val request = checkNotNull(first.begin(original.importTarget))
+            val recreated = picker(retained)
+            check(recreated.restore("stale-key") == request)
+            check(recreated.key == request && recreated.begin(changed.importTarget) == null)
+            val other = picker(separate)
+            // A fresh process has only the registry key. onResume must not
+            // detach the callback before a delayed result can be rejected.
+            check(other.restore(request) == request && other.key == request)
+            check(picker(separate).restore(null) == request)
+            check(other.consume(request) == null && other.key == null)
+
+            // A new choice can abandon the orphan even if it never returns.
+            check(other.restore(request) == request)
+            val otherRequest = checkNotNull(other.begin(changed.importTarget))
+            check(otherRequest != request && other.key == otherRequest)
+            check(other.consume(request) == null && recreated.consume(otherRequest) == null)
+            val result = checkNotNull(recreated.consume(request))
+            check(original.sameImportTarget(result) && !changed.sameImportTarget(result))
+            check(recreated.consume(request) == null && other.consume(otherRequest) == changed.importTarget)
+
+            // Both an empty result and a failed launch consume their own slot.
+            val stopped = ImportTarget(null, false, null)
+            repeat(2) {
+                val next = checkNotNull(recreated.begin(stopped))
+                check(recreated.consume(request) == null && recreated.consume(next) == stopped)
+                check(recreated.key == null)
+            }
+            val abandoned = checkNotNull(recreated.begin(original.importTarget))
+            retained.clear()
+            check(recreated.consume(abandoned) == null && picker(retained).consume(abandoned) == null)
+        } finally {
+            retained.clear()
+            separate.clear()
+        }
+    }
+    InstrumentationRegistry.getInstrumentation().runOnMainSync(checks)
+    checks.get()
 }
 
 private fun checkImportCopies(context: Context, root: File, outbox: File) = runBlocking {
