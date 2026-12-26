@@ -112,12 +112,15 @@ async function exerciseStop(page, desk, root, shot, streaming, record) {
     const details = button(dock, '查看上传记录')
     await details.waitFor()
     const summary = await dock.getByRole('status').innerText()
+    const skipped = '本轮已停止，1 个未发送'
+    await dock.getByText(skipped, { exact: true }).waitFor()
     record.dockStatus = summary === '1 个已取消' ? 'cancelled' : summary === '1 个失败' ? 'error'
       : summary === '1 个结果待确认' ? 'unknown' : 'other'
     await tap(details)
     const history = dialog(page, '上传记录')
     const rows = history.getByRole('listitem')
     await rows.first().waitFor()
+    await history.getByText(skipped, { exact: true }).waitFor()
     const status = await rows.first().getAttribute('data-status')
     record.firstUploadStatus = ['queued', 'uploading', 'success', 'error', 'cancelled', 'unknown', 'blocked'].includes(status) ? status : 'unexpected'
     await shot(page, `${screenshot}-result`, { fullPage: false })

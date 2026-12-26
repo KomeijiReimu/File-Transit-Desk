@@ -51,7 +51,7 @@ export async function staleDelivery(page, desk, root, shot, record) {
   await page.waitForURL(previous)
   const destination = page.getByRole('combobox', { name: '选择保存位置' })
   await destination.waitFor()
-  await page.getByRole('alert').filter({ hasText: '重新选择' }).waitFor()
+  await page.getByRole('alert').filter({ hasText: '文件不会自动发到别处。请重新选择位置和文件。' }).waitFor()
   assert(await original.evaluate(doc => doc === document))
   assert.equal(await page.locator('.upload-queue [data-status], input[type=file]:enabled').count(), 0)
   assert(!(await destination.innerText()).includes(inbox.name))

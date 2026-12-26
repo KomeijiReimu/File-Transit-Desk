@@ -92,7 +92,7 @@ function applyRouteTarget() {
   const staged = takeStagedFiles(dir, path, target?.resourceVersion)
   if (!target) {
     if (preferred !== undefined) {
-      error.value = dirs.value.length ? '原保存位置不可用，请重新选择位置和文件。' : '原保存位置不可用，目前没有可上传的共享位置。'
+      error.value = dirs.value.length ? '原保存位置不可用，文件不会自动发到别处。请重新选择位置和文件。' : '原保存位置不可用，目前没有可上传的共享位置。'
     }
     return
   }

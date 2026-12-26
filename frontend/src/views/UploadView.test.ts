@@ -357,7 +357,7 @@ describe('UploadView upload identity lifecycle', () => {
         expect(apiMocks.uploadByLease).toHaveBeenCalledOnce()
         expect(wrapper.get('[data-status="cancelled"] strong').text()).toBe('第一份.txt')
         expect(wrapper.get('[data-status="cancelled"] .q-status').text()).toBe('已取消')
-        expect(wrapper.get('.upload-summary [role="status"]').text()).toBe('已完成 0 / 2 · 1 个已取消')
+        expect(wrapper.get('.upload-summary [role="status"]').text()).toBe('已完成 0 / 2 · 1 个已取消 · 本轮已停止，1 个未发送')
         expect(wrapper.text()).not.toContain('失败')
         expect(wrapper.get('[data-status="queued"] strong').text()).toBe('第二份.txt')
         expect(wrapper.find('.upload-stop').exists()).toBe(false)
@@ -365,6 +365,7 @@ describe('UploadView upload identity lifecycle', () => {
         await flushPromises()
         expect(apiMocks.createUploadLease.mock.calls.map(([request]) => request.fileName)).toEqual(['第一份.txt', '第一份.txt'])
         expect(wrapper.get('[data-status="success"] strong').text()).toBe('第一份.txt')
+        expect(wrapper.text()).not.toContain('本轮已停止')
         expect(wrapper.get('[data-status="queued"] strong').text()).toBe('第二份.txt')
       } finally {
         wrapper.unmount()
@@ -505,6 +506,7 @@ describe('UploadView upload identity lifecycle', () => {
     const wrapper = await mountView()
     try {
       expect(wrapper.get('[role="alert"]').text()).toContain('原保存位置不可用')
+      expect(wrapper.get('[role="alert"]').text()).toContain('文件不会自动发到别处')
       const dropzone = wrapper.get('.dropzone')
       await dropzone.trigger('dragover')
       expect(dropzone.classes()).not.toContain('over')

@@ -101,7 +101,7 @@ describe('ShareView upload lifecycle', () => {
         expect(api.publicUpload.mock.calls.map(([, file]) => file.name)).toEqual(['第一份.txt'])
         expect(wrapper.get('[data-status="cancelled"] strong').text()).toBe('第一份.txt')
         expect(wrapper.get('[data-status="cancelled"] .q-status').text()).toBe('已取消')
-        expect(wrapper.get('.upload-summary [role="status"]').text()).toBe('已完成 0 / 2 · 1 个已取消')
+        expect(wrapper.get('.upload-summary [role="status"]').text()).toBe('已完成 0 / 2 · 1 个已取消 · 本轮已停止，1 个未发送')
         expect(wrapper.text()).not.toContain('失败')
         expect(wrapper.get('[data-status="queued"] strong').text()).toBe('第二份.txt')
         expect(wrapper.find('.upload-stop').exists()).toBe(false)

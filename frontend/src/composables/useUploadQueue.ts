@@ -1,4 +1,4 @@
-import { computed, ref, type Ref } from 'vue'
+import { computed, ref, shallowRef, type Ref } from 'vue'
 import type { CancelSource, UploadCheckResult } from '@/services/transferTransport'
 
 export type UploadStatus = 'queued' | 'uploading' | 'success' | 'error' | 'cancelled' | 'unknown' | 'blocked'
@@ -94,6 +94,15 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
   const queue = ref<T[]>([]) as Ref<T[]>
   const batchActive = ref(false)
   const stopRequested = ref(false)
+  // Only count untouched entries from the stopped batch. A later selection
+  // is not part of it, and removing a row must release its File immediately.
+  const skipped = shallowRef<WeakSet<T>>()
+  const stoppedNote = computed(() => {
+    const batch = skipped.value
+    if (!batch) return ''
+    const count = queue.value.filter(item => item.status === 'queued' && batch.has(item)).length
+    return count ? `本轮已停止，${count} 个未发送` : ''
+  })
   let disposed = false
   let activeRelease: (() => void) | undefined
 
@@ -139,7 +148,7 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
     if (!queue.value.length) return ''
     if (uploading.value) return `上传中 ${overallProgress.value}%`
     if (finishedCount.value === queue.value.length) return `上传完成，共 ${finishedCount.value} 个文件。`
-    return [`已完成 ${finishedCount.value} / ${queue.value.length}`, outcomeSummary.value].filter(Boolean).join(' · ')
+    return [`已完成 ${finishedCount.value} / ${queue.value.length}`, outcomeSummary.value, stoppedNote.value].filter(Boolean).join(' · ')
   })
   const currentSpeed = computed(() => queue.value.reduce((sum, item) => sum + (item.status === 'uploading' ? item.speedBps || 0 : 0), 0))
 
@@ -335,6 +344,7 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
     stopRequested.value = false
     const context = captureRunContext()
     if (!identityIsCurrent(context)) return false
+    if (!checkOnly) skipped.value = undefined
     batchActive.value = true
     const release = acquireRunHold()
     try {
@@ -369,6 +379,7 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
       }
       return true
     } finally {
+      if (!checkOnly && stopRequested.value) skipped.value = new WeakSet(pending.filter(item => item.status === 'queued'))
       batchActive.value = false
       release()
       if (activeRelease === release) activeRelease = undefined
@@ -447,6 +458,7 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
     cancelledCount,
     unknownCount,
     outcomeSummary,
+    stoppedNote,
     batchAction,
     summary,
     overallProgress,

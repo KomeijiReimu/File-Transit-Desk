@@ -10,7 +10,7 @@ import { formatBytes, formatSpeed } from '@/utils'
 const route = useRoute()
 const {
   queue, busy, uploading, currentUpload, overallProgress, finishedCount,
-  failedCount, unknownCount, outcomeSummary, currentSpeed, cancel, retry, recheck,
+  failedCount, unknownCount, outcomeSummary, stoppedNote, currentSpeed, cancel, retry, recheck,
 } = useSessionTransfers()
 
 const dismissed = shallowRef<Set<string>>()
@@ -95,6 +95,7 @@ watchEffect(() => {
           <span>已上传 {{ finishedCount }} / {{ queue.length }}</span>
         </div>
         <AppIcon name="chevron-down" :size="19" class="dock-disclosure" />
+        <span v-if="stoppedNote && !active" class="dock-stop-note" aria-live="polite">{{ stoppedNote }}</span>
         <bdi v-if="currentUpload" class="dock-filename" aria-live="polite" aria-atomic="true">{{ currentUpload.file.name }}</bdi>
         <div v-if="active || complete" class="dock-row dock-progress">
           <span class="dock-progress-label" aria-hidden="true">总进度</span>
@@ -129,6 +130,7 @@ watchEffect(() => {
           <div class="dock-total" role="status">
             <strong>{{ status }}</strong>
             <span>已上传 {{ finishedCount }} / {{ queue.length }}</span>
+            <span v-if="stoppedNote && !active" class="dock-stop-note">{{ stoppedNote }}</span>
           </div>
           <div v-if="active" class="dock-row dock-progress">
             <span aria-hidden="true">总进度</span>
@@ -178,7 +180,8 @@ watchEffect(() => {
   background: var(--ft-fill); box-shadow: inset 0 1px 2px #ffffff91, 0 5px 14px -5px #414dd89c;
 }
 .dock-info { min-width: 0; display: grid; gap: 2px 4px; grid-template-columns: minmax(0, 1fr) auto; }
-.dock-filename, .dock-info .dock-progress { grid-column: 1 / -1; }
+.dock-filename, .dock-info .dock-progress, .dock-stop-note { grid-column: 1 / -1; }
+.dock-stop-note { flex-basis: 100%; }
 .dock-row, .dock-total { display: flex; align-items: center; gap: 2px 8px; flex-wrap: wrap; color: var(--quiet); }
 .dock-row strong, .dock-total strong { font-size: .92rem; color: var(--ink); overflow-wrap: anywhere; }
 .dock-disclosure { align-self: center; color: var(--brand); transform: rotate(180deg); }
