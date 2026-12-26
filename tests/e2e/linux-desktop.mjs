@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { access, constants, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 import { button, configure, dialog, startSharing, stopSharing } from './control.mjs'
 import { closeDesktop, guardLoopback } from './desktop.mjs'
@@ -42,7 +43,13 @@ exit "$rc"
   stage = 'profile'
   context = await chromium.launchPersistentContext(profile, {
     channel: 'chrome', headless: false, locale: 'zh-CN', viewport: { width: 1280, height: 800 },
+    // Chrome's ProcessSingletonNotificationCallback rejects ordinary second
+    // launches if either instance has this switch (crbug.com/377940848).
+    // Keep Playwright's pipe and the dedicated profile; only this test needs
+    // the desktop's external URL dispatch to reach an existing browser.
+    ignoreDefaultArgs: ['--enable-automation'],
   })
+  console.log(`Linux xdg-open: Chrome ${context.browser()?.version() ?? 'unknown'}`)
   context.setDefaultTimeout(15_000)
   const anchor = await context.newPage() // closing the control tab must not quit Chrome
   const errors = []
@@ -59,6 +66,7 @@ exit "$rc"
     const phase = reopen ? 'reopen' : 'initial'
     stage = `${phase}-dispatch`
     events.document = events.exchange = events.state = 0
+    const opened = context.waitForEvent('page')
     const loaded = context.waitForEvent('response', response => {
       const url = new URL(response.url())
       return url.hostname === '127.0.0.1' && url.pathname === '/control/api/state'
@@ -70,13 +78,12 @@ exit "$rc"
     if (reopen) sender = child
     else desktop = child
     const dispatched = reopen ? once(child, 'exit', { signal: AbortSignal.timeout(10_000) }) : once(child, 'spawn')
-    const [response] = await Promise.all([loaded, dispatched.then(([code]) => {
+    const [response, page] = await Promise.all([loaded, opened, dispatched.then(([code]) => {
       if (reopen) assert.equal(code, 0)
       stage = `${phase}-state`
     })])
     stage = `${phase}-profile`
-    const page = response.frame().page()
-    assert(response.ok() && page !== anchor && desktop.exitCode === null)
+    assert(response.ok() && response.frame().page() === page && page !== anchor && desktop.exitCode === null)
     const state = await response.json()
     assert(Boolean(state.running) === reopen && !state.stopping && state.settings.access === 'open')
     stage = `${phase}-button`
@@ -85,7 +92,18 @@ exit "$rc"
     assert(url.href === `${new URL(response.url()).origin}/control`)
     assert.equal(events.exchange, 200)
     assert.equal(events.state, 200)
-    console.log(`Linux xdg-open: ${phase} exchange=200 state=200 button=visible`)
+    // The new tab can finish loading before the forwarding process exits.
+    // Observe its own receipt before dispatching another launch or quitting.
+    stage = `${phase}-handoff`
+    const expected = 'enter\nexit=0\n'.repeat(reopen ? 2 : 1)
+    const signal = AbortSignal.timeout(5_000)
+    for (;;) {
+      const receipt = await readFile(trace, 'utf8')
+      if (receipt === expected) break
+      assert(expected.startsWith(receipt))
+      await delay(50, undefined, { signal })
+    }
+    console.log(`Linux xdg-open: ${phase} new-tab exchange=200 state=200 button=visible launcher=0`)
     return { page, state, api: `${url.origin}/control/api` }
   }
   const first = await launch(false)
@@ -130,7 +148,10 @@ exit "$rc"
   assert(exit === 0 && reply.ok() && (await reply.json()).ok === true)
   assert.equal(errors.length, 0)
   assert.equal(events.ready, 3)
-  console.log('Linux xdg-open: same listener and management generation, stopped, UI quit, exit=0')
+  stage = 'handoffs'
+  assert.equal(events.openerError, false)
+  assert.equal(events.pages, 2)
+  console.log('Linux xdg-open: two successful handoffs, same listener and management generation, stopped, UI quit, exit=0')
 } catch (error) {
   // Neither exception bodies nor browser URLs belong in Actions logs.
   const marks = (await readFile(trace, 'utf8').catch(() => '')).split('\n').filter(line => /^(enter|exit=\d{1,3})$/.test(line))
