@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import traceback
-from uuid import UUID
+from uuid import UUID, uuid4
 
 if not (sys.platform == 'win32' and os.getenv('GITHUB_ACTIONS') == 'true'
         and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and os.getenv('RUNNER_ARCH') == 'X64'):
@@ -922,6 +922,108 @@ WATCH_SAVE = '''button => {
 }'''
 
 
+# Shell.Windows is read-only here except for Quit on a unique, newly registered
+# Explorer window. Never enumerate folder contents or return paths to the log.
+SHELL_INBOX = r'''
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject Shell.Application
+if ($env:FTD_PHASE -eq 'before') {
+    foreach ($window in $shell.Windows()) { [long]$window.HWND }
+    exit 0
+}
+$old = $env:FTD_OLD -split ','
+$deadline = [DateTime]::UtcNow.AddSeconds(10)
+do {
+    $windows = @($shell.Windows())
+    $found = @(foreach ($window in $windows) {
+        if (!$window.HWND -or $old -contains [string]$window.HWND) { continue }
+        if ($window.FullName -ne "$env:SystemRoot\explorer.exe") { continue }
+        $folder = $window.Document.Folder
+        if ($folder.Self.Path -ne $env:FTD_INBOX) { continue }
+        if ($folder.ParseName($env:FTD_MARKER).Path -eq $env:FTD_FILE) { $window }
+    })
+    if ($found.Count -gt 1) { exit 2 }
+    if ($found.Count -eq 1) {
+        $target = $found[0]
+        $handle = [long]$target.HWND
+        if ($env:FTD_PHASE -eq 'find') { $handle; exit 0 }
+        # Refuse a reused frame or another tab sharing the same top-level HWND.
+        if ($env:FTD_PHASE -ne 'close' -or $handle -ne [long]$env:FTD_TARGET -or
+            @($windows | Where-Object { $_.HWND -eq $handle }).Count -ne 1 -or
+            $target.Document.Folder.Self.Path -ne $env:FTD_INBOX) { exit 3 }
+        $target.Quit()
+        exit 0
+    }
+    Start-Sleep -Milliseconds 150
+} while ([DateTime]::UtcNow -lt $deadline)
+exit 4
+'''
+
+
+def check_inbox(proc, page, origin, data, state, output, evidence):
+    inbox = data / 'desk-inbox'
+    require(control_origin(proc) == origin and Path(state['inbox']) == inbox
+            and inbox.resolve(strict=True) == inbox and inbox.is_dir() and not any(inbox.iterdir()),
+            'Refusing to write outside the fresh, empty guest inbox.')
+    marker = inbox / f'smoke-{uuid4().hex}.txt'
+    with marker.open('x', encoding='ascii') as f:
+        f.write('Disposable inbox check.\n')
+
+    def shell(phase, old='', target=0):
+        ps = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        env = dict(os.environ, FTD_PHASE=phase, FTD_INBOX=str(inbox), FTD_MARKER=marker.name,
+                   FTD_FILE=str(marker), FTD_OLD=old, FTD_TARGET=str(target))
+        run = subprocess.run([ps, '-NoProfile', '-NonInteractive', '-Command', SHELL_INBOX],
+                             env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        require(run.returncode == 0, f'Explorer {phase} check failed ({run.returncode}).')
+        return [int(line) for line in run.stdout.splitlines() if line.strip()]
+
+    result = evidence['inboxReveal'] = {'native': 'not verified'}
+    try:
+        group = page.get_by_role('group', name='文件与传输', exact=True)
+        group.get_by_role('button', name='收件箱', exact=True).click(timeout=5000)
+        dialog = page.get_by_role('dialog', name='收件箱', exact=True)
+        dialog.get_by_role('listitem').get_by_text(marker.name, exact=True).wait_for(state='visible', timeout=5000)
+        path = dialog.locator('p.hd-path')
+        require(path.is_visible() and Path(path.inner_text()) == inbox, 'Unexpected inbox dialog path.')
+        result.update(markerRow=True, pathMatched=True)
+        user.GetShellWindow.restype = W.HWND
+        desktop = bool(user.GetShellWindow())
+        result['shellDesktop'] = desktop
+        old = ','.join(map(str, shell('before'))) if desktop else ''
+        with page.expect_response(origin + '/control/api/reveal', timeout=10000) as response:
+            dialog.get_by_role('button', name='打开收件箱文件夹', exact=True).click(timeout=5000)
+        reply = response.value
+        result['postStatus'] = reply.status
+        require(reply.request.method == 'POST' and reply.request.post_data_json == {}
+                and reply.status == 200 and reply.json().get('ok') is True, 'Inbox reveal POST failed.')
+        result['postConfirmed'] = True
+        if desktop:
+            hwnd, = shell('find', old)
+            name = C.create_unicode_buffer(64)
+            require(user.GetClassNameW(hwnd, name, len(name)) and name.value in ('CabinetWClass', 'ExploreWClass'),
+                    'Unexpected Explorer window class.')
+            result.update(newWindow=True, folderAndMarkerMatched=True)
+            try:
+                wait_for(proc, lambda: user.IsWindowVisible(hwnd) and not user.IsIconic(hwnd),
+                         'visible Explorer inbox', timeout=5)
+                result['visible'] = True
+            finally:
+                shell('close', old, hwnd)
+                wait_for(proc, lambda: not user.IsWindow(hwnd), 'verified Explorer window closure', timeout=5)
+                result['closed'] = True
+            result['native'] = 'verified'
+        else:
+            require(not user.GetShellWindow(), 'Shell desktop appeared without a safe pre-click window baseline.')
+            result['native'] = 'unavailable: no shell desktop'
+            print('::warning::Inbox UI and POST only; native Explorer unavailable (GetShellWindow returned NULL).')
+        dialog.get_by_role('button', name='关闭', exact=True).click(timeout=5000)
+        dialog.wait_for(state='hidden', timeout=5000)
+    finally:
+        (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+        print('Inbox reveal:', json.dumps(result), flush=True)
+
+
 def measure_loopback(exe, data, output, playwright, evidence):
     # New, empty smoke profile only. No captures here, and no direct API calls or credentials.
     data.mkdir()
@@ -991,8 +1093,9 @@ def measure_loopback(exe, data, output, playwright, evidence):
                     require(control_origin(proc) == origin and stopped.is_visible(), 'Sharing did not stop.')
                 timing[action].append(sample)
             (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
-        quit_from_tray(proc, pair)
         print('Loopback button timing:', json.dumps(timing), flush=True)
+        check_inbox(proc, page, origin, data, state, output, evidence)
+        quit_from_tray(proc, pair)
     finally:
         if proc.poll() is None:
             proc.kill()
