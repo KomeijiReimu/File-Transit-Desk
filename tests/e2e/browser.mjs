@@ -81,44 +81,106 @@ const pathChecks = {
   'desk-paused-audience': ['dialog .hd-path'],
 }
 
-async function checkPathMasks(page, name, png, underPicker = false) {
-  const selectors = underPicker ? [cardPath] : pathChecks[name]
-  if (!selectors) return
-  const counts = await page.evaluate(async ({ selectors, cardPath, encoded, underPicker }) => {
+// Measure the masked layout, not the page after screenshot styles have been
+// removed. The five fixtures are desktop, full-page captures at 1 CSS px/px.
+async function pathRegions(page, name, underPicker) {
+  return page.evaluate(({ selectors, cardPath, picker, underPicker }) => {
     if (devicePixelRatio !== 1 || scrollX || scrollY) throw new Error('Unexpected path screenshot origin')
-    const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0))
-    const image = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
-    const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d', { willReadFrequently: true })
-    ctx.drawImage(image, 0, 0)
-    image.close()
-    const scrim = !underPicker && document.querySelector('.picker-backdrop')?.getBoundingClientRect()
+    const scrim = document.querySelector('.picker-backdrop')
+    if (picker && (!scrim || getComputedStyle(scrim).opacity !== (underPicker ? '0' : '1'))) {
+      throw new Error('Unexpected picker visibility')
+    }
     return selectors.map(selector => {
       const fields = document.querySelectorAll(selector)
-      if (!fields.length || (selector === cardPath && fields.length !== document.querySelectorAll('.resource-card').length)) return 0
-      let verified = 0
-      for (const field of fields) {
-        const rect = field.getBoundingClientRect()
-        const clip = field.closest('.picker-current-location')?.getBoundingClientRect()
-        // The fixed, blurred backdrop covers only the top viewport in a
-        // full-page image. Check the exposed card pixels below it, not blur.
-        const below = selector === cardPath && scrim ? scrim.bottom : 0
-        if (below && Math.floor(rect.bottom) - 2 <= Math.ceil(below)) continue
-        const left = Math.ceil(Math.max(0, rect.left, clip?.left ?? 0)) + 2
-        const top = Math.max(Math.ceil(below), Math.ceil(Math.max(rect.top, clip?.top ?? 0)) + 2)
-        const right = Math.floor(Math.min(ctx.canvas.width, rect.right, clip?.right ?? Infinity)) - 2
-        const bottom = Math.floor(Math.min(ctx.canvas.height, rect.bottom, clip?.bottom ?? Infinity)) - 2
-        if (right <= left || bottom <= top) return 0
-        const pixels = ctx.getImageData(left, top, right - left, bottom - top).data
-        if (pixels.some((v, i) => v !== (i % 4 === 3 ? 255 : 115))) return 0
-        verified++
-      }
-      return verified || 'behind-scrim'
+      const expected = selector === cardPath ? document.querySelectorAll('.resource-card').length : 1
+      if (!expected || fields.length !== expected) throw new Error('Missing path field')
+      return Array.from(fields, field => {
+        if (selector === cardPath && (getComputedStyle(field).webkitTextFillColor !== 'rgba(0, 0, 0, 0)' ||
+          getComputedStyle(field).textShadow !== 'none')) throw new Error('Card path not hidden at source')
+        let { left, top, right, bottom } = field.getBoundingClientRect()
+        for (let p = field.parentElement; p && p !== document.body; p = p.parentElement) {
+          const style = getComputedStyle(p)
+          const rect = p.getBoundingClientRect()
+          if (style.overflowX !== 'visible') {
+            left = Math.max(left, rect.left + p.clientLeft)
+            right = Math.min(right, rect.left + p.clientLeft + p.clientWidth)
+          }
+          if (style.overflowY !== 'visible') {
+            top = Math.max(top, rect.top + p.clientTop)
+            bottom = Math.min(bottom, rect.top + p.clientTop + p.clientHeight)
+          }
+        }
+        if (right <= left || bottom <= top) throw new Error('Empty path field')
+        // Never paint over picker controls. The source text is also hidden
+        // before compositing; every card gets a separate, unoccluded check.
+        if (picker && !underPicker && selector === cardPath) {
+          top = Math.max(top, scrim.getBoundingClientRect().bottom)
+          if (top >= bottom) return null
+        }
+        // Check the actual CSS-masked card without painting or adding an
+        // overlay on this pass. Fractional exterior pixels can blend edges.
+        if (underPicker) {
+          if (right - left < 4 || bottom - top < 4) throw new Error('Insufficient card coverage')
+          return [Math.ceil(left), Math.ceil(top), Math.floor(right), Math.floor(bottom)]
+        }
+        return [Math.floor(left), Math.floor(top), Math.ceil(right), Math.ceil(bottom)]
+      })
     })
-  }, { selectors, cardPath, underPicker, encoded: png.toString('base64') })
+  }, { selectors: underPicker ? [cardPath] : pathChecks[name], cardPath, picker: name === 'picker-empty', underPicker })
+}
+
+async function capturePaths(page, name, options, underPicker = false) {
   const key = underPicker ? 'picker-background' : name
-  report.at(-1).pathMasks = { ...report.at(-1).pathMasks, [key]: counts }
-  assert(counts.every((count, i) => count > 0 ||
-    (!underPicker && name === 'picker-empty' && selectors[i] === cardPath && count === 'behind-scrim')))
+  const { style, ...capture } = options
+  const sheet = await page.addStyleTag({ content: style + (underPicker ? '\n.picker-backdrop { opacity: 0 !important; transition: none !important }' : '') })
+  try {
+    const regions = await pathRegions(page, name, underPicker)
+    const raw = await page.screenshot(capture)
+    assert.deepEqual(await pathRegions(page, name, underPicker), regions)
+    const record = report.at(-1)
+    record.pathRegions = { ...record.pathRegions, [key]: regions }
+    // Source CSS alone cannot guarantee a flat colour: focus rings, adjacent
+    // shadows and the fixed backdrop can change pixels inside the field.
+    const encoded = underPicker ? raw.toString('base64') : await page.evaluate(async ({ raw, regions }) => {
+      const image = await createImageBitmap(new Blob([Uint8Array.from(atob(raw), c => c.charCodeAt(0))], { type: 'image/png' }))
+      const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d')
+      ctx.drawImage(image, 0, 0)
+      image.close()
+      ctx.fillStyle = '#737373'
+      for (const [x, y, right, bottom] of regions.flat().filter(Boolean)) {
+        if (x < 0 || y < 0 || right > ctx.canvas.width || bottom > ctx.canvas.height) throw new Error('Path outside screenshot')
+        ctx.fillRect(x, y, right - x, bottom - y)
+      }
+      const blob = await ctx.canvas.convertToBlob({ type: 'image/png' })
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result.split(',')[1])
+        reader.onerror = () => reject(reader.error)
+        reader.readAsDataURL(blob)
+      })
+    }, { raw: raw.toString('base64'), regions })
+    // Decode exactly the bytes destined for disk, including all boundary pixels.
+    const counts = await page.evaluate(async ({ encoded, regions }) => {
+      const image = await createImageBitmap(new Blob([Uint8Array.from(atob(encoded), c => c.charCodeAt(0))], { type: 'image/png' }))
+      const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d', { willReadFrequently: true })
+      ctx.drawImage(image, 0, 0)
+      image.close()
+      return regions.map(group => {
+        const visible = group.filter(Boolean)
+        for (const [x, y, right, bottom] of visible) {
+          const pixels = ctx.getImageData(x, y, right - x, bottom - y).data
+          if (pixels.some((v, i) => v !== (i % 4 === 3 ? 255 : 115))) return 0
+        }
+        return visible.length || 'behind-scrim'
+      })
+    }, { encoded, regions })
+    record.pathMasks = { ...record.pathMasks, [key]: counts }
+    assert(counts.every((count, i) => count > 0 ||
+      (!underPicker && name === 'picker-empty' && pathChecks[name][i] === cardPath && count === 'behind-scrim')))
+    return Buffer.from(encoded, 'base64')
+  } finally {
+    await sheet.evaluate(el => el.remove())
+  }
 }
 
 async function shot(page, name, { fullPage = true } = {}) {
@@ -150,21 +212,18 @@ async function shot(page, name, { fullPage = true } = {}) {
     .picker-breadcrumbs button, ${rootLabel} > * {
       visibility: hidden !important;
     }
+    ${cardPath} { position: relative !important; z-index: 1 !important; }
     .picker-breadcrumbs::-webkit-scrollbar, .picker-breadcrumbs::-webkit-scrollbar-thumb,
     .picker-breadcrumbs::-webkit-scrollbar-track, #hd-path::selection, #picker-address-input::selection {
       background: #737373 !important; color: transparent !important;
     }`,
     animations: demo ? 'allow' : 'disabled', caret: 'hide', mask,
   }
-  const png = await page.screenshot(options)
-  await checkPathMasks(page, name, png)
+  const png = pathChecks[name] ? await capturePaths(page, name, options) : await page.screenshot(options)
   if (name === 'picker-empty') {
     // The saved image includes a translucent blur. Verify every source card
     // separately without compositing the fixed picker. Never save this pass.
-    const background = await page.screenshot({
-      ...options, style: options.style + '\n.picker-backdrop { opacity: 0 !important; transition: none !important }',
-    })
-    await checkPathMasks(page, name, background, true)
+    await capturePaths(page, name, options, true)
   }
   await writeFile(join(output, `${name}-${width}x${height}-${scheme}.png`), png)
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
