@@ -4,7 +4,7 @@ import AppIcon from '@/components/AppIcon.vue'
 import HostDialog from './HostDialog.vue'
 import HostIcon from './HostIcon.vue'
 import type { Access, HostState, SaveRequest, Settings, StorageInfo, SystemInfo } from './control'
-import { interfaceName, permissionLabel, restartNotice, validPassword } from './sharing'
+import { interfaceName, isLoopbackHost, permissionLabel, restartNotice, validPassword } from './sharing'
 
 const props = defineProps<{
   settings: Settings; state: HostState; storage?: StorageInfo; system?: SystemInfo
@@ -22,6 +22,7 @@ const page = ref<string>(props.initialAccess ? '访问方式' : '网络')
 const methods = { open: '无需密码', password: '访问密码', accounts: '账号登录' } as const
 const auto = ref(props.settings.autoHost)
 const host = ref(props.settings.host)
+const localOnly = computed(() => !auto.value && isLoopbackHost(host.value))
 const port = ref(props.settings.port || 17878)
 const total = ref(props.settings.uploadMaxMB)
 const file = ref(props.settings.uploadMaxFileMB)
@@ -188,7 +189,7 @@ function submit() {
               </li>
             </ul>
           </section>
-          <p v-if="settings.access === 'open'" class="hd-tip">同一网络中的设备无需密码即可访问共享内容。</p>
+          <p v-if="settings.access === 'open'" class="hd-tip">{{ localOnly ? '仅本机可访问，无需密码。' : '访客打开共享地址即可访问共享内容。' }}</p>
           <label v-else-if="settings.access === 'password'">访问密码
             <input v-model="accessPassword" type="password" autocomplete="new-password" :placeholder="hasPassword ? '留空保留原密码' : '输入访问密码'" :aria-required="!hasPassword" />
           </label>
@@ -213,7 +214,7 @@ function submit() {
             </div>
           </template>
           <div v-if="settings.access !== 'accounts'">
-            <p class="hd-tip">{{ canUpload ? '访客只能向允许上传的共享文件夹发送文件。' : '访客暂时无法上传。请添加或启用共享文件夹，并勾选「允许上传」。' }}</p>
+            <p class="hd-tip">{{ canUpload ? '访客只能向允许上传的文件夹发送文件。' : '访客暂时无法上传。请添加或启用共享文件夹，并勾选「允许上传」。' }}</p>
             <label class="hd-toggle">允许访客发送消息<input v-model="policy.visitorChat" type="checkbox" class="ft-switch" role="switch" /></label>
             <small v-if="policy.visitorChat">本次共享的所有访客都能看到消息。停止或重启共享后，消息会清空。</small>
           </div>

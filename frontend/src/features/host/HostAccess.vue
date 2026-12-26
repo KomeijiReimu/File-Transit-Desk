@@ -6,7 +6,7 @@ import HostCode from './HostCode.vue'
 import HostCopy from './HostCopy.vue'
 import HostIcon from './HostIcon.vue'
 import type { HostState } from './control'
-import { isLoopback } from './sharing'
+import { isLoopback, isLoopbackHost } from './sharing'
 
 const props = defineProps<{
   state: HostState
@@ -18,9 +18,8 @@ const props = defineProps<{
 defineEmits<{ start: []; stop: []; select: [origin: string]; transmit: []; network: [] }>()
 const stopping = computed(() => props.state.stopping || ['quit', 'stop', 'stop-now'].includes(props.pending ?? ''))
 const active = computed(() => props.state.running && !stopping.value && !props.disconnected)
-const localHost = (host: string) => host === '::1' || isLoopback(`http://${host}`)
-const local = computed(() => active.value ? isLoopback(props.origin) : !props.state.settings.autoHost && localHost(props.state.settings.host))
-const noAddress = computed(() => active.value ? !props.origin : !props.state.interfaces?.some(ip => ip && !localHost(ip)))
+const local = computed(() => active.value ? isLoopback(props.origin) : !props.state.settings.autoHost && isLoopbackHost(props.state.settings.host))
+const noAddress = computed(() => active.value ? !props.origin : !props.state.interfaces?.some(ip => ip && !isLoopbackHost(ip)))
 const scan = computed(() => active.value && !noAddress.value && !local.value)
 const canManage = computed(() => active.value && props.origin && props.state.settings.access === 'accounts' && props.state.settings.remoteAdmin)
 const showNetwork = computed(() => !props.disconnected && !stopping.value && (local.value || noAddress.value))

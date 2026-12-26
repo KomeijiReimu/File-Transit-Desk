@@ -1,4 +1,5 @@
 import { isResourcePathText } from '@/utils/resourcePath'
+import { isLoopbackAddress } from '@/utils/shareAddress'
 import type { HostState, Mode, Resource, Settings } from './control'
 
 export function shareKind(item?: Resource) {
@@ -47,10 +48,17 @@ export function validPassword(password: string) {
 
 export const validAdminPassword = validPassword
 
+export { isLoopbackAddress as isLoopback }
+
+export function isLoopbackHost(host: string) {
+  const ip = host.trim()
+  return isLoopbackAddress(ip.includes(':') ? `http://[${ip}]` : `http://${ip}`)
+}
+
 export function interfaceName(host: string) {
   if (host === '0.0.0.0') return '全部 IPv4 网卡'
   if (host === '::') return '全部 IPv6 网卡'
-  return host === '127.0.0.1' || host === '::1' ? '仅本机' : host
+  return isLoopbackHost(host) ? '仅本机' : host
 }
 
 export function localOrigin(candidate: string) {
@@ -61,10 +69,6 @@ export function localOrigin(candidate: string) {
     }
   } catch { /* An unavailable interface is not a share target. */ }
   return ''
-}
-
-export function isLoopback(origin: string) {
-  return /^https?:\/\/(?:127\.|localhost(?:[:/]|$)|\[::1\])/.test(origin)
 }
 
 export function boundOrigin(settings: Settings, addresses: string[]) {

@@ -2044,15 +2044,22 @@ describe('本机控制中心', () => {
       expect(dialog('近期访问').findAll('li strong').map(entry => entry.text())).toEqual(['未命名会话', '未命名会话', 'reader'])
     })
 
-    it.each([true, false])('仅本机或无地址可直达网络设置，不显示扫码提示（回环：%s）', async local => {
+    it.each([
+      ['127.0.0.1', loopback],
+      ['::ffff:127.0.0.1', 'http://[::ffff:7f00:1]:17878'],
+      ['0.0.0.0', ''],
+    ])('仅本机或无地址可直达网络设置，不显示扫码提示（%s）', async (ip, url) => {
+      const local = !!url
       state.settings.autoHost = !local
-      state.settings.host = local ? '127.0.0.1' : '0.0.0.0'
-      state.interfaces = local ? ['127.0.0.1'] : []
-      state.addresses = local ? [loopback] : []
+      state.settings.host = ip
+      state.interfaces = local ? [ip] : []
+      state.addresses = local ? [url] : []
       await openDesk()
       expect(wrapper.get('.hd-access h3').text()).toBe(local ? '开启后仅本机可访问' : '暂无可用地址')
       await click('设置')
       await click('访问方式')
+      expect(dialog('设置').text()).not.toContain('同一网络')
+      if (local) expect(dialog('设置').text()).toContain('仅本机可访问，无需密码。')
       await click('取消')
       await click('开启共享')
       expect(wrapper.get('.hd-access h3').text()).toBe(local ? '仅本机可访问' : '暂无可用地址')
@@ -2075,7 +2082,8 @@ describe('本机控制中心', () => {
       await poll()
       await click('设置')
       await click('访问方式')
-      expect(dialog('设置').text()).toContain('访客只能向允许上传的共享文件夹发送文件')
+      expect(dialog('设置').text()).toContain('访客打开共享地址即可访问共享内容。')
+      expect(dialog('设置').text()).toContain('访客只能向允许上传的文件夹发送文件。')
       await click('取消')
       delayed.inbox = Promise.resolve(Response.json({ path: state.inbox, items: [] }))
       await click('收件箱', wrapper.get('[role="group"][aria-label="文件与传输"]'))
