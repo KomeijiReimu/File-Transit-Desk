@@ -119,8 +119,9 @@ func TestDeskAccountAccessLifecycle(t *testing.T) {
 	if c.State().Settings.Revision != paused.Revision {
 		t.Fatal("editing a paused draft changed the saved selection")
 	}
+	paused.Resources[0].Disabled = false
 	if c.Save(paused) == nil {
-		t.Fatal("paused selection was retargeted")
+		t.Fatal("resume also changed the audience")
 	}
 	edit = c.State().Settings
 	edit.Resources[0].Disabled = false
@@ -168,6 +169,77 @@ func TestDeskAccountAccessLifecycle(t *testing.T) {
 	if !strings.Contains(request(t, c, "GET", info, "", 200), `"valid":false`) {
 		t.Fatal("revoked link revived after removing restriction")
 	}
+}
+
+func TestDeskCorrectPausedAudience(t *testing.T) {
+	c := managementHost(t, service)
+	root := filepath.Dir(c.private)
+	alice := deskMember(t, c, "alice")
+	bob := deskMember(t, c, "bob")
+	edit := c.State().Settings
+	edit.Resources[0].AccountAccess = selectMembers(alice.AccessKey)
+	if err := c.Save(edit); err != nil {
+		t.Fatal(err)
+	}
+	edit = c.State().Settings
+	edit.Resources[0].Disabled = true
+	edit.Resources[0].AccountAccess = selectMembers(bob.AccessKey)
+	if c.Save(edit) == nil {
+		t.Fatal("pause also changed the audience")
+	}
+	edit.Resources[0].AccountAccess = nil // older client keeps Alice
+	if err := c.Save(edit); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	before := c.State()
+	for _, invalid := range []func(*Settings){
+		func(s *Settings) { s.Revision = "" },
+		func(s *Settings) { s.Resources[0].Name = "renamed" },
+		func(s *Settings) { s.Resources[0].Type = config.ResourceFile },
+		func(s *Settings) { s.Resources[0].Path = t.TempDir() },
+		func(s *Settings) { s.Resources[0].AllowDownload = !s.Resources[0].AllowDownload },
+		func(s *Settings) { s.Resources[0].AccountAccess = selectMembers(strings.Repeat("0", 32)) },
+	} {
+		edit = c.State().Settings
+		edit.Resources[0].AccountAccess = selectMembers(bob.AccessKey)
+		invalid(&edit)
+		if c.Apply(edit) == nil || c.State().ManagementID != before.ManagementID || c.State().Settings.Revision != before.Settings.Revision {
+			t.Fatal("invalid paused edit changed the service or its saved settings")
+		}
+	}
+	edit = c.State().Settings
+	edit.Resources[0].AccountAccess = selectMembers(bob.AccessKey)
+	if err := c.Apply(edit); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(c.Apply(before.Settings), errSettingsChanged) {
+		t.Fatal("stale editor undid the correction")
+	}
+	checkInboxVisible(t, c, "alice", false)
+	checkInboxVisible(t, c, "bob", false)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c = testDesk(t, root)
+	edit = c.State().Settings
+	want := before.Settings.Resources[0]
+	want.AccountAccess = selectMembers(bob.AccessKey)
+	if len(edit.Resources) != 1 || !config.SameDir(edit.Resources[0], want) || !want.Disabled {
+		t.Fatal("reopen did not retain the correction and paused state")
+	}
+	edit.Resources[0].Disabled = false
+	edit.Resources[0].AccountAccess = nil
+	if err := c.Save(edit); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	checkInboxVisible(t, c, "alice", false)
+	checkInboxVisible(t, c, "bob", true)
 }
 
 func TestDeskAccountAccessPreservesExistingKeys(t *testing.T) {

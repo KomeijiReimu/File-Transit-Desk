@@ -18,8 +18,8 @@ func (c *Controller) autoHost(mode string) bool {
 	return c.desk && (c.disk.Visitor == nil || c.disk.Visitor.AutoHost)
 }
 
-// A pause or resume may not retarget an old selection. Keep the original
-// record, including both permissions, without opening a paused location.
+// Pause and resume preserve the entire selection. Between those transitions
+// the owner can correct the audience without publishing the paused resource.
 func splitResources(current, requested []config.Dir) (active, paused []config.Dir, err error) {
 	old := make(map[string]config.Dir, len(current))
 	for _, d := range current {
@@ -35,6 +35,11 @@ func splitResources(current, requested []config.Dir) (active, paused []config.Di
 		}
 		previous, exists := old[d.ID]
 		if previous.Disabled || d.Disabled {
+			if previous.Disabled && d.Disabled {
+				// resolveResourceAccess has already checked the revision and
+				// retained omitted policies. Only the audience may differ.
+				previous.AccountAccess = d.AccountAccess
+			}
 			previous.Disabled = d.Disabled
 			if !exists || !config.SameDir(previous, d) {
 				return nil, nil, errors.New("共享内容已更改，请重新选择后再暂停或恢复。")
