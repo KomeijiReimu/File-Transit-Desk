@@ -72,6 +72,8 @@ type Server struct {
 	openDirectory              func(string) (fsutil.DirectoryReader, error)
 	downloadHashMu             sync.Mutex
 	downloadHashSlots          chan struct{}
+	previewSlots               chan struct{}
+	previewDecodeMu            sync.Mutex
 	downloadHashFlights        map[string]*downloadHashFlight
 	uploadCleanupMu            sync.Mutex
 	uploadCleanupRunning       bool
@@ -305,7 +307,7 @@ func capabilityResponseHeaders(c *fiber.Ctx) error {
 		sensitive = true
 	}
 	switch path {
-	case "/api/files/download-lease", "/api/files/download-by-lease", "/api/files/upload-lease", "/api/files/upload-raw-by-lease", "/api/files/upload-by-lease":
+	case "/api/files/preview", "/api/files/download-lease", "/api/files/download-by-lease", "/api/files/upload-lease", "/api/files/upload-raw-by-lease", "/api/files/upload-by-lease":
 		sensitive = true
 	}
 	if sensitive {
@@ -375,12 +377,16 @@ func (s *Server) routes(app *fiber.App) {
 }
 
 func (s *Server) sessionFileRoutes(app *fiber.App) {
+	// Allow a grid's two requests and one explicit preview, but allocate
+	// full-size decoder buffers for only one of them at a time.
+	s.previewSlots = make(chan struct{}, 3)
 	app.Get("/api/auth/me", s.auth(s.me))
 	app.Post("/api/auth/heartbeat", s.auth(s.heartbeat))
 	app.Post("/api/auth/logout", s.auth(s.logout))
 	app.Get("/api/dirs", s.auth(s.dirs))
 	app.Get("/api/upload-policy", s.auth(s.uploadPolicy))
 	app.Get("/api/files/list", s.auth(s.listFiles))
+	app.Get("/api/files/preview", s.auth(s.previewFile))
 	app.Get("/api/files/download", s.auth(s.downloadFile))
 	app.Post("/api/files/download-lease", s.auth(s.createDownloadLease))
 	app.Get("/api/files/download-by-lease", s.downloadByLease)
