@@ -107,6 +107,7 @@ class QuickTransferTest {
         LOOPBACK_UI, LOCAL_LINK, DARK_MODE, RESTORE_THEME, IMPORT_PROGRESS, IMPORT_CANCEL, IMPORT_CLEANUP,
         PICKER_BIND, PICKER_STALE, PICKER_SOURCE, PICKER_LAUNCH, PICKER_RECREATE, PICKER_IMPORT, PICKER_REPLAY, PICKER_CLEANUP,
         CHAT_RECOVERY,
+        RECOVERY_SCREEN, RECOVERY_DRAFT, RECOVERY_STOP, RECOVERY_UPLOAD, RECOVERY_NETWORK, RECOVERY_LIMIT,
     }
 
     private enum class NetworkStep { BUTTON, LOOPBACK, AUTO, RESTORE, CARD }
@@ -490,9 +491,11 @@ class QuickTransferTest {
         captureStep(CaptureStep.FIXTURE)
         check(state.host == "127.0.0.1" && !state.autoHost && state.link == null && !state.passwordRequired)
         check(state.addresses.all { it == base } && state.interfaces.all { it == "127.0.0.1" || it.startsWith("10.0.2.") })
-        check(state.exportFolder == null && state.importFolder == null && state.error == null)
+        check(state.exportFolder == null && state.importFolder == null)
+        if (name != "recovery") check(state.error == null)
         check(state.files.singleOrNull()?.name == "fixture.txt" && state.sessions.isEmpty() && state.messages.isEmpty())
         when (name) {
+            "recovery" -> checkRecoveryFrame()
             "compose", "visitor" -> check(cycle == 1 && state.running && state.incoming.isEmpty())
             "feedback" -> check(currentPhase == Phase.FEEDBACK_SCREEN && cycle == 1 && state.running &&
                 state.incoming.isEmpty() && state.message == rejectedPort && state.pending == 0 && !state.busy)
@@ -518,6 +521,7 @@ class QuickTransferTest {
         }
         captureStep(CaptureStep.FRAME)
         val anchor = when (name) {
+            "recovery" -> hasText(SNAPSHOT_RETRY)
             "compose" -> hasTestTag("copy-address")
             "visitor" -> hasText("上传限制")
             "feedback" -> sheet and hasAnyAncestor(hasTestTag("sheet-snackbar")) and hasText(rejectedPort)
@@ -532,6 +536,7 @@ class QuickTransferTest {
         try {
             check(appInFront())
             ui.onNode(anchor).assertIsDisplayed()
+            if (name == "recovery") checkRecoveryFrame()
             captureStep(CaptureStep.PIXELS)
             if (name == "inbox" || name == "pending") checkDarkPixels(image)
             captureStep(CaptureStep.ENCODE)
@@ -666,6 +671,8 @@ class QuickTransferTest {
             check(state.messages.single().mine && state.messages.single().author == "我")
             check(state.messageListHint == null)
             checkMessageComposer()
+            step(Phase.RECOVERY_DRAFT) { checkServiceDraft() }
+            currentPhase = Phase.VISITOR_CHAT
             desk.setVisitorChat(false)
             await { state.running && !state.busy && !state.visitorChat && state.messages.isEmpty() }
             check(state.messageRead == MessageRead.Unread)
@@ -911,11 +918,11 @@ class QuickTransferTest {
         return added
     }
 
-    private fun pauseUpload(socket: SocketChannel, upload: String) {
+    private fun pauseUpload(socket: SocketChannel, upload: String, operation: String = "paused-$cycle") {
         val size = 8 * 1024 * 1024
         val lease = step(Phase.PAUSE_LEASE) {
             val body = JSONObject().put("fileName", pausedName).put("fileSize", size)
-                .put("operationId", "paused-$cycle").toString().toByteArray()
+                .put("operationId", operation).toString().toByteArray()
             val ticket = JSONObject(request("$upload/upload-lease", body).decodeToString())
             check(ticket.getString("rawUploadUrl") == "/t/upload-raw-by-lease")
             ticket.getString("lease").also { check(it.matches(Regex("[A-Za-z0-9_-]+"))) }
@@ -1035,11 +1042,28 @@ class QuickTransferTest {
     }
 
     private fun checkRecoveryGuards() {
+        // Pure inputs only. No Wi-Fi address is ever passed to the real listener.
+        val wifi = "192.168.1.12"
+        val available = listOf(wifi, Loopback)
+        check(bindingIssue(wifi, available, permitted = true) == null)
+        check(bindingIssue(wifi, listOf(Loopback), permitted = true) == NO_WIFI)
+        check(bindingIssue(wifi, available, permitted = false)?.contains("没有局域网访问权限") == true)
+        check(bindingIssue(wifi, listOf("192.168.1.13", Loopback), permitted = true)?.contains("地址已不可用") == true)
+        check(bindingIssue(Loopback, listOf(Loopback), permitted = true) == null)
         val failed = DeskState(serviceId = "old", ready = false).releaseIfStopped("old")
         check(failed.serviceId == "old" && !failed.canStart)
         val running = failed.copy(ready = true, running = true).releaseIfStopped("old")
         check(running.serviceId == "old")
         val moving = running.copy(active = 1, managementId = "first")
+        val deadline = checkNotNull(moving.retryDeadline("old", 1L))
+        check(deadline == 4_501L && moving.retryDeadline("other", 1L) == null)
+        val loss = moving.copy(ready = false, retryUntilMs = deadline)
+        check(loss.retryDeadline("old", deadline - 1) == deadline && loss.retryDeadline("old", deadline) == null)
+        check(loss.copy(starting = true).retryDeadline("old", 1L) == null)
+        check(loss.copy(draining = true).retryDeadline("old", 1L) == null)
+        check(loss.copy(waitingForTransfers = true).retryDeadline("old", 1L) == null)
+        check(loss.copy(serviceId = "new").retryDeadline("old", 1L) == null)
+        check(moving.copy(activityError = "fixture").withInbox(null).let { it.ready && !it.retrying })
         check(moving.canImport && !moving.canEdit && moving.messageGeneration == null)
         check(!moving.copy(changing = true).canImport && !moving.copy(storageBusy = true).canImport)
         val task = ImportProgress()
@@ -1085,6 +1109,9 @@ class QuickTransferTest {
         check(!moving.copy(running = false, serviceId = null).sameImportTarget(target))
         val draining = running.copy(running = false, draining = true).releaseIfStopped("old")
         check(draining.serviceId == "old" && draining.canCancelUploads && !draining.canStart)
+        val unconfirmed = draining.copy(ready = false)
+        check(unconfirmed.transferNotice() == TransferNotice("文件传输台", "暂时无法确认共享是否已停止，正在重试。", false))
+        check(unconfirmed.transferTileInfo(true).subtitle == "停止状态待确认")
         val cleanup = draining.copy(active = 1)
         val waiting = cleanup.copy(waitingForTransfers = true)
         check(cleanup.transferNotice() == TransferNotice("文件传输台", "正在停止共享 · 1 项传输未结束", canStop = false))
@@ -1112,7 +1139,7 @@ class QuickTransferTest {
             sessions = listOf(DeskSession("fixture", "visitor", "", "")),
             events = listOf(DeskEvent("dirs", "", "", "", "")))
         val restored = unavailable.copy(ready = true, managementId = "current", error = null)
-        for (page in listOf(SettingsPage.Messages, SettingsPage.Activity)) {
+        for (page in listOf(SettingsPage.Messages, SettingsPage.Activity, SettingsPage.Network)) {
             check(loading.sharedStatusHint(page) == "正在读取共享状态…")
             check(unavailable.sharedStatusHint(page) == "暂时无法读取共享状态。")
             check(restored.sharedStatusHint(page) == null)
@@ -1786,6 +1813,230 @@ class QuickTransferTest {
         }
     }
 
+    private enum class ReadStep { START, LOST, NOTICE, HIDDEN, POLL, SAME, STALE, STOP, NETWORK, EXPIRED, DRAIN, CLOSED }
+    private fun readStep(part: ReadStep) = report.appendText("cycle=$cycle phase=$currentPhase readStep=$part\n")
+    private val faults get() = app as EmulatorApplication
+
+    // Only the read boundary is faulted. Every successful read, network
+    // request, ownership transition and notification comes from the live app.
+    private fun duringReadLoss(action: (String, Long, PendingIntent) -> Unit): DeskState {
+        val before = state
+        val owner = checkNotNull(before.serviceId)
+        val stop = checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent)
+        check(before.ready && before.running && !before.busy && before.managementId != null && before.currentAddress == base)
+        check(!faults.failReads && !faults.hideLoopback)
+        val count = faults.failedReads.get()
+        try {
+            faults.failReads = true
+            runBlocking { desk.poll(owner) }
+            val hidden = state
+            check(faults.failedReads.get() > count && hidden.serviceId == owner && hidden.retrying)
+            check(!hidden.ready && !hidden.canStart && !hidden.canEdit && !hidden.canImport && !hidden.canLink)
+            check(hidden.addresses.isEmpty() && hidden.sessions.isEmpty() && hidden.events.isEmpty() && hidden.link == null)
+            check(hidden.transfers.isEmpty() && !hidden.canCancelUploads && hidden.messages.isEmpty() && hidden.managementId == null)
+            readStep(ReadStep.LOST)
+            action(owner, checkNotNull(hidden.retryUntilMs), stop)
+        } finally {
+            faults.hideLoopback = false
+            faults.failReads = false
+        }
+        return before
+    }
+
+    private fun checkSameListener(before: DeskState) {
+        await { state.let { it.sameImportTarget(before.importTarget) && !it.busy && it.currentAddress == base } }
+        check(state.retryUntilMs == null && state.error == null && foreground != null)
+        request("/api/health")
+        readStep(ReadStep.SAME)
+    }
+
+    private fun retryAction(original: PendingIntent): PendingIntent {
+        var actual: PendingIntent? = null
+        ui.waitUntil(timeoutMillis = 4_500) {
+            val notice = foreground ?: return@waitUntil false
+            actual = notice.actions?.singleOrNull()?.actionIntent
+            notice.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() == SNAPSHOT_RETRY && actual == original
+        }
+        check(state.retrying)
+        readStep(ReadStep.NOTICE)
+        return checkNotNull(actual)
+    }
+
+    private fun checkRecoveryFrame() {
+        val s = state
+        check(currentPhase == Phase.RECOVERY_SCREEN && cycle == 1 && s.retrying && s.error == SNAPSHOT_RETRY)
+        check(s.host == Loopback && !s.autoHost && s.files.singleOrNull()?.name == "fixture.txt" && !s.passwordRequired)
+        check(s.link == null && s.message == null && s.pending == 0 && s.importFolder == null && s.exportFolder == null)
+        check(s.incoming.isEmpty() && !s.importing && !s.busy && s.transfers.isEmpty() && s.addresses.isEmpty())
+        check(s.messages.isEmpty() && s.sessions.isEmpty() && s.events.isEmpty() && s.interfaces.isEmpty())
+        ui.onAllNodes(isDialog()).assertCountEquals(0)
+        ui.onNodeWithTag("copy-address").assertDoesNotExist()
+        ui.onNodeWithText("停止共享").assertIsEnabled()
+        ui.onNodeWithContentDescription("刷新").assertIsEnabled()
+        assertNoQr()
+    }
+
+    private fun checkRecoveryScreen() {
+        cabinetList().performScrollToIndex(0)
+        ui.onNodeWithTag("copy-address").assertIsDisplayed()
+        val before = duringReadLoss { _, _, stop ->
+            retryAction(stop)
+            ui.onNodeWithText(SNAPSHOT_RETRY).performScrollTo().assertIsDisplayed()
+            readStep(ReadStep.HIDDEN)
+            screenshot("recovery")
+        }
+        // Let the existing service poll recover, without a manual refresh.
+        checkSameListener(before)
+        await { foreground?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() == "仅本机可访问 · $base" }
+        cabinetList().performScrollToIndex(0)
+        assertLoopbackCard()
+    }
+
+    private fun checkServiceDraft() {
+        val viewport = sheet and hasAnyAncestor(hasTestTag("sheet-viewport"))
+        val draft = "draft-fixture"
+        cabinetList().performScrollToIndex(0)
+        ui.onNodeWithTag("visitor-settings").assertIsDisplayed().performClick()
+        ui.onNode(viewport and hasText("查看消息") and hasClickAction()).performScrollTo().assertIsDisplayed().performClick()
+        val editor = ui.onNode(viewport and hasSetTextAction())
+        editor.performScrollTo().assertIsDisplayed().performTextReplacement(draft)
+        check(editor.fetchSemanticsNode().config[SemanticsProperties.EditableText].text == draft)
+        await { state.let { !it.busy && it.messageRead == MessageRead.Loaded } }
+        val before = duringReadLoss { _, _, _ ->
+            ui.onNode(viewport and hasText("暂时无法读取共享状态。")).performScrollTo().assertIsDisplayed()
+            editor.assertDoesNotExist()
+            ui.onNode(viewport and hasText("发送")).assertDoesNotExist()
+            ui.onNode(viewport and hasText("compose-fixture")).assertDoesNotExist()
+            readStep(ReadStep.HIDDEN)
+        }
+        checkSameListener(before)
+        await { state.let { !it.busy && it.messageRead == MessageRead.Loaded && it.messages == before.messages } }
+        check(editor.performScrollTo().assertIsDisplayed().fetchSemanticsNode().config[SemanticsProperties.EditableText].text == draft)
+        ui.onNode(viewport and hasContentDescription("关闭") and hasClickAction()).performScrollTo().performClick()
+        ui.onAllNodes(isDialog()).assertCountEquals(0)
+    }
+
+    private fun checkUploadRecovery(upload: String) {
+        val before = duringReadLoss { _, deadline, _ ->
+            val count = faults.failedReads.get()
+            ui.waitUntil(timeoutMillis = 4_500) { faults.failedReads.get() > count }
+            check(state.retryUntilMs == deadline && state.retrying)
+            readStep(ReadStep.POLL)
+            ui.onNode(cancelPaused).assertDoesNotExist()
+            check(JSONObject(request("$upload/info").decodeToString()).getBoolean("valid"))
+        }
+        checkSameListener(before)
+        val task = state.transfers.single()
+        check(task.id == before.transfers.single().id && task.canCancel && task.fileName == pausedName)
+    }
+
+    private fun checkClosingBlind(owner: String) {
+        await {
+            val s = state
+            val notice = foreground ?: return@await false
+            s.stopUnconfirmed && s.serviceId == owner && s.draining && !s.retrying && !s.canStart && s.error == STOP_UNCONFIRMED &&
+                notice.actions.isNullOrEmpty() && notice.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() == STOP_UNCONFIRMED
+        }
+        check(!serviceGone())
+        readStep(ReadStep.DRAIN)
+    }
+
+    // No upload is outstanding in the notification and network cases. Prove
+    // the listener closes before permitting a successful read or owner release.
+    private fun checkRefusedWhileBlind(owner: String, deadline: Long) {
+        ui.waitUntil(timeoutMillis = 4_500) {
+            java.net.Socket().use { probe ->
+                try {
+                    probe.connect(InetSocketAddress(Loopback, 17878), 1_000)
+                    false
+                } catch (_: java.net.ConnectException) { true }
+            }
+        }
+        check(SystemClock.elapsedRealtime() < deadline)
+        check(state.let { it.draining && !it.ready && it.serviceId == owner } && foreground != null)
+    }
+
+    private fun checkStopDuringLoss(stale: PendingIntent) {
+        duringReadLoss { owner, deadline, stop ->
+            val action = retryAction(stop)
+            check(stale != action)
+            try { stale.send() } catch (_: PendingIntent.CanceledException) { /* already invalidated */ }
+            ui.waitForIdle()
+            request("/api/health")
+            check(state.retryUntilMs == deadline && state.serviceId == owner)
+            readStep(ReadStep.STALE)
+            action.send()
+            readStep(ReadStep.STOP)
+            checkClosingBlind(owner)
+            checkRefusedWhileBlind(owner, deadline)
+        }
+    }
+
+    // Separate, explicit starts after all five normal cycles. A paused upload
+    // keeps graceful shutdown observable, even when the snapshot cannot be read.
+    private fun startRecoveryCase() {
+        check(state.canStart && state.host == Loopback && !state.autoHost && state.port == 17878)
+        cabinetList().performScrollToIndex(0)
+        ui.onNodeWithText("开启共享").assertIsEnabled().performClick()
+        await { state.let { it.running && it.canImport && it.currentAddress == base } &&
+            foreground?.actions?.singleOrNull()?.actionIntent != null }
+        request("/api/health")
+        readStep(ReadStep.START)
+    }
+
+    private fun checkClosed() {
+        await { state.canStart && foreground == null && serviceGone() }
+        java.net.Socket().use {
+            val failure = runCatching { it.connect(InetSocketAddress(Loopback, 17878), 2_000) }.exceptionOrNull()
+            check(failure is java.net.ConnectException)
+        }
+        readStep(ReadStep.CLOSED)
+    }
+
+    // The listener and all probes stay on loopback. Simulate the bound address
+    // disappearing from the eligibility check, not a physical Wi-Fi disconnect.
+    private fun checkBindingUnavailable() {
+        startRecoveryCase()
+        duringReadLoss { owner, deadline, _ ->
+            check(state.host == Loopback && !state.autoHost)
+            faults.hideLoopback = true
+            runBlocking { desk.poll(owner) }
+            check(state.draining && SystemClock.elapsedRealtime() < deadline)
+            readStep(ReadStep.NETWORK)
+            checkClosingBlind(owner)
+            checkRefusedWhileBlind(owner, deadline)
+        }
+        checkClosed()
+    }
+
+    private fun checkReadDeadline() {
+        startRecoveryCase()
+        val upload = token("inbox", "upload")
+        SocketChannel.open().use { socket ->
+            pauseUpload(socket, upload, "read-deadline")
+            currentPhase = Phase.RECOVERY_LIMIT
+            val before = duringReadLoss { owner, deadline, _ ->
+                val count = faults.failedReads.get()
+                ui.waitUntil(timeoutMillis = 4_500) { faults.failedReads.get() > count }
+                runBlocking { desk.poll(owner) }
+                check(state.retryUntilMs == deadline)
+                readStep(ReadStep.POLL)
+                ui.waitUntil(timeoutMillis = 7_000) { state.draining }
+                check(SystemClock.elapsedRealtime() in deadline..(deadline + POLL_MS))
+                readStep(ReadStep.EXPIRED)
+                checkClosingBlind(owner)
+                request("$upload/info", status = 503)
+            }
+            await { state.let { it.ready && it.waitingForTransfers && it.canCancelUploads } }
+            val draining = state
+            val task = draining.transfers.single()
+            check(task.canCancel && task.id == before.transfers.single().id && before.serviceId == draining.serviceId)
+            desk.cancel(checkNotNull(draining.serviceId), task.id)
+            checkClosed()
+            check(socket.isOpen && pausedName !in state.incoming)
+        }
+    }
+
     private enum class RecoveryStep { ATTACH, DRAFT, HIDDEN, RESTORE, SEND, RECEIPT, CLEARED, REPLACE, DISPOSED }
 
     private fun checkChatRecovery() = step(Phase.CHAT_RECOVERY) {
@@ -1940,6 +2191,7 @@ class QuickTransferTest {
         var baseline = 0
         repeat(5) { round ->
             cycle = round + 1
+            val staleStop = previousStop
             step(Phase.START) {
                 ui.onNodeWithText("开启共享").assertIsEnabled().performClick()
                 await {
@@ -1996,6 +2248,7 @@ class QuickTransferTest {
                         SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)).assertCountEquals(0)
                     check(state.running && state.files == previousFiles && state.host == "127.0.0.1" && !state.autoHost)
                 }
+                step(Phase.RECOVERY_SCREEN) { checkRecoveryScreen() }
                 checkImportCancellation()
                 // Copy only after all first-cycle captures, never capture the clipboard overlay.
                 step(Phase.LOOPBACK_UI) { copyLoopbackAddress() }
@@ -2020,12 +2273,13 @@ class QuickTransferTest {
             val paused = if (round == 2 || round == 4) step(Phase.PAUSE_OPEN) { SocketChannel.open() } else null
             paused.use { socket ->
                 if (socket != null) pauseUpload(socket, upload)
+                if (round == 2) step(Phase.RECOVERY_UPLOAD) { checkUploadRecovery(upload) }
                 val added = if (round == 2) step(Phase.LIVE_FILES) { addDuringUpload(name, upload) } else null
                 if (round % 2 == 0) step(Phase.STOP_UI) {
                     ui.onNodeWithText("停止共享").assertIsEnabled().performClick()
                     if (round == 2) ui.onNodeWithText("等待传输完成").assertIsEnabled().performClick()
                 } else if (round == 3) stopWhileImporting() else step(Phase.STOP_NOTIFICATION) {
-                    checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent).send()
+                    step(Phase.RECOVERY_STOP) { checkStopDuringLoss(checkNotNull(staleStop)) }
                 }
                 if (round == 2) cancelDuringDrain()
                 if (round == 4) step(Phase.IMMEDIATE_STOP) {
@@ -2074,5 +2328,7 @@ class QuickTransferTest {
         step(Phase.SAF_FOLDER) { checkFolderAccess(app) }
         checkRecreatedPicker()
         checkChatRecovery()
+        step(Phase.RECOVERY_NETWORK) { checkBindingUnavailable() }
+        step(Phase.RECOVERY_LIMIT) { checkReadDeadline() }
     }
 }

@@ -33,7 +33,7 @@ internal enum class SettingsPage(val title: String) {
 }
 
 internal fun DeskState.sharedStatusHint(page: SettingsPage): String? = when {
-    ready || (page != SettingsPage.Messages && page != SettingsPage.Activity) -> null
+    ready || (page != SettingsPage.Messages && page != SettingsPage.Activity && page != SettingsPage.Network) -> null
     error == null -> "正在读取共享状态…"
     else -> "暂时无法读取共享状态。"
 }
@@ -87,7 +87,7 @@ internal fun SettingsSheet(
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                        if (state.running && state.visitorChat && !state.stopping) {
+                        if (state.ready && state.running && state.visitorChat && !state.stopping) {
                             HorizontalDivider()
                             SheetRow(Symbol.Message, "查看消息") { navigate(SettingsPage.Messages) }
                         }
@@ -103,6 +103,7 @@ internal fun SettingsSheet(
                     }
                     Group {
                         SheetRow(Symbol.Wifi, "局域网", when {
+                            !state.ready -> "状态未知"
                             state.networkHint != null -> "未连接"
                             state.autoHost -> "自动选择"
                             state.host == Loopback -> "仅本机"
@@ -131,7 +132,10 @@ internal fun SettingsSheet(
                     }
                 }
                 SettingsPage.Limits -> LimitSettings(state, actions, close)
-                SettingsPage.Network -> NetworkSettings(state, actions, close)
+                SettingsPage.Network -> {
+                    val status = state.sharedStatusHint(page)
+                    if (status == null) NetworkSettings(state, actions, close) else SharedStatus(state, actions, status)
+                }
                 SettingsPage.Appearance -> AppearanceSettings(preference, applyAppearance)
                 SettingsPage.Activity -> RecentAccess(state, actions)
                 SettingsPage.Messages -> {

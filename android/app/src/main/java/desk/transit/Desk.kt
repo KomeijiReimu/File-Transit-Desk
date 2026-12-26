@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.OperationCanceledException
+import android.os.SystemClock
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -99,6 +100,7 @@ data class Transfer(
 
 data class DeskState(
     val ready: Boolean = false,
+    internal val retryUntilMs: Long? = null,
     val changing: Boolean = false,
     val serviceId: String? = null,
     val starting: Boolean = false,
@@ -146,6 +148,8 @@ data class DeskState(
     val importing get() = importProgress != null
     val busy get() = changing || starting || importProgress?.phase == ImportPhase.Publishing
     val stopping get() = draining || (serviceId != null && !starting && !running)
+    val stopUnconfirmed get() = !ready && stopping
+    val retrying get() = !ready && retryUntilMs != null && running && !stopping && serviceId != null
     val canStart get() = ready && !busy && !importing && !running && !stopping && serviceId == null
     val canEdit get() = ready && !busy && !importing && !stopping && active == 0
     val canImport get() = ready && !busy && !importing && !storageBusy && !stopping &&
@@ -232,8 +236,9 @@ interface DeskActions {
     fun clearMessage()
 }
 
-class DeskApplication : Application() {
-    val desk by lazy { Desk(this) }
+open class DeskApplication : Application() {
+    internal open fun createDesk() = Desk(this)
+    val desk by lazy { createDesk() }
 
     override fun onCreate() {
         super.onCreate()
@@ -251,7 +256,7 @@ private const val LOOPBACK = "127.0.0.1"
 // VPNs and cellular networks can also have private addresses. Only trust a
 // Wi-Fi link reported by Android, including LANs without Internet access.
 @Suppress("DEPRECATION")
-private fun Application.interfaces(): List<String> = runCatching {
+internal fun Application.interfaces(): List<String> = runCatching {
     val manager = checkNotNull(getSystemService(ConnectivityManager::class.java))
     val networks = (listOfNotNull(manager.activeNetwork) + manager.allNetworks).distinct()
     networks.flatMap { network ->
@@ -364,9 +369,35 @@ internal class StorageWork(private val scope: CoroutineScope, private val curren
     }
 }
 
-class Desk(private val app: Application) {
+internal fun bindingIssue(host: String, available: List<String>, permitted: Boolean): String? = when {
+    host.isBlank() || (host != LOOPBACK && available == listOf(LOOPBACK)) -> NO_WIFI
+    !permitted -> "没有局域网访问权限。请在系统设置中授权，或改用仅本机。"
+    available.none { sameIP(host, it) } -> "所选 IP 地址已不可用，请重新选择网络。"
+    else -> null
+}
+
+internal const val SNAPSHOT_RETRY = "暂时无法读取共享状态，正在重试。"
+internal const val STOP_UNCONFIRMED = "暂时无法确认共享是否已停止，正在重试。"
+internal const val POLL_MS = 1_500L
+internal const val SNAPSHOT_GRACE_MS = 3 * POLL_MS
+
+// Owned by operations. Only the last confirmed listener can earn a grace
+// period. Neither an extra refresh nor another failed poll starts a new one.
+internal fun DeskState.retryDeadline(owner: String?, now: Long): Long? {
+    if (owner == null || owner != serviceId || starting || !running || stopping || waitingForTransfers) return null
+    if (ready) return now + SNAPSHOT_GRACE_MS
+    return retryUntilMs?.takeIf { now < it }
+}
+
+class Desk internal constructor(
+    private val app: Application,
+    private val readSnapshot: (Client) -> String = { it.snapshot() },
+    private val availableAddresses: () -> List<String> = { app.interfaces() },
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val operations = Mutex()
+    private var confirmedOwner: String? = null
+    private var closingOwner: String? = null
     private val client: Client by lazy { Mobile.open(app.filesDir.canonicalPath) }
     private val storage by lazy { PrivateFiles(app, File(app.filesDir.canonicalFile, "transit")) }
     private val folders by lazy { DocumentFolders(app) }
@@ -397,17 +428,11 @@ class Desk(private val app: Application) {
 
     private fun networkIssue(host: String, available: List<String>): String? {
         val permission = lanPermission(host)
-        return when {
-            host.isBlank() || (host != LOOPBACK && available == listOf(LOOPBACK)) -> NO_WIFI
-            permission != null && app.checkSelfPermission(permission) != PERMISSION_GRANTED ->
-                "没有局域网访问权限。请在系统设置中授权，或改用仅本机。"
-            available.none { sameIP(host, it) } -> "所选 IP 地址已不可用，请重新选择网络。"
-            else -> null
-        }
+        return bindingIssue(host, available, permission == null || app.checkSelfPermission(permission) == PERMISSION_GRANTED)
     }
 
     private fun snapshot() {
-        val root = JSONObject(client.snapshot())
+        val root = JSONObject(readSnapshot(client))
         val settings = root.getJSONObject("settings")
         val sizes = root.optJSONObject("sizes")
         val files = settings.optJSONArray("resources").objects { it }
@@ -421,15 +446,19 @@ class Desk(private val app: Application) {
         // resolved automatically without treating an explicit loopback as LAN.
         val auto = settings.getBoolean("autoHost") || (bound != LOOPBACK &&
             network.getString("automaticAddress", null)?.let { sameIP(bound, it) } == true)
-        val available = app.interfaces().map { if (sameIP(bound, it)) bound else it }
+        val available = availableAddresses().map { if (sameIP(bound, it)) bound else it }
         val host = when {
             root.getBoolean("running") || root.getBoolean("stopping") || !auto -> bound
             else -> available.firstOrNull { it != LOOPBACK }.orEmpty()
         }
         val issue = if (root.getBoolean("running")) networkIssue(host, available) else null
-        if (issue != null) stopHost()
-        val running = root.getBoolean("running") && issue == null
-        val stopping = root.getBoolean("stopping") || issue != null
+        val prior = current.value
+        val expired = prior.retryUntilMs?.let { SystemClock.elapsedRealtime() >= it } == true
+        val close = issue != null || (root.getBoolean("running") &&
+            (expired || prior.draining || (closingOwner != null && closingOwner == prior.serviceId)))
+        if (close) stopHost()
+        val running = root.getBoolean("running") && !close
+        val stopping = root.getBoolean("stopping") || close
         val chat = settings.optBoolean("visitorChat")
         val managementId = root.optString("managementId").takeIf { !stopping && it.isNotBlank() }
         val generation = managementId.takeIf { running && chat }
@@ -452,7 +481,7 @@ class Desk(private val app: Application) {
         current.update {
             val sameChat = generation != null && generation == it.messageGeneration
             it.withInbox(incoming).copy(
-                ready = true, running = running, draining = stopping, active = root.optInt("active"),
+                ready = true, retryUntilMs = null, running = running, draining = stopping, active = root.optInt("active"),
                 waitingForTransfers = root.optBoolean("waitingForTransfers"),
                 starting = it.starting && !running && !stopping,
                 message = if (issue != null) "正在停止共享。$issue" else it.message,
@@ -479,20 +508,52 @@ class Desk(private val app: Application) {
         }
     }
 
+    // Under operations. Clear presentation and capabilities, not the bound
+    // interface or owner needed to police the listener while reads are down.
+    private fun unreadable() {
+        val before = current.value
+        val owner = before.serviceId
+        val deadline = before.retryDeadline(confirmedOwner, SystemClock.elapsedRealtime())
+        val networkOK = deadline != null && runCatching {
+            networkIssue(before.host, availableAddresses()) == null
+        }.getOrDefault(false)
+        val retry = deadline?.takeIf { networkOK && SystemClock.elapsedRealtime() < it }
+        if (owner != null && retry == null && closingOwner != owner) {
+            // Don't let an unconfirmed start or an expired read take down the
+            // foreground service first. Stop closes admission, not active uploads.
+            runCatching { stopHost() }
+        }
+        current.update {
+            it.copy(ready = false, retryUntilMs = retry, running = retry != null,
+                starting = false, draining = owner != null && retry == null, waitingForTransfers = false,
+                error = when {
+                    retry != null -> SNAPSHOT_RETRY
+                    owner != null -> STOP_UNCONFIRMED
+                    else -> "暂时无法读取共享状态，请刷新重试。"
+                },
+                active = 0, transfers = emptyList(), addresses = emptyList(), interfaces = emptyList(), link = null,
+                sessions = emptyList(), events = emptyList(), activityError = null,
+                messages = emptyList(), messageRead = MessageRead.Unread, managementId = null)
+        }
+    }
+
     // Under operations: only a fresh, successful host read can release ownership.
     private fun observe(releaseOwner: String? = null) {
         try {
+            val until = current.value.retryUntilMs
+            if (until != null && SystemClock.elapsedRealtime() >= until) stopHost()
             snapshot()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            current.update { it.copy(ready = false, error = "暂时无法读取共享状态，请刷新重试。", link = null,
-                messages = emptyList(), messageRead = MessageRead.Unread, managementId = null) }
+            unreadable()
             return
         }
         // Also handle a listener that stopped independently. Cancel before
         // releasing its owner, never an offline import that starts afterward.
         val observed = current.value
+        confirmedOwner = observed.serviceId.takeIf { observed.running && !observed.stopping && observed.managementId != null }
+        closingOwner = observed.serviceId.takeIf { observed.draining }
         if (observed.stopping) observed.importProgress?.let { cancelImport(it.id) }
         if (releaseOwner != null) current.update { it.releaseIfStopped(releaseOwner) }
     }
@@ -604,7 +665,8 @@ class Desk(private val app: Application) {
     }
 
     suspend fun start(owner: String, host: String, port: Int) = change(owner) {
-        networkIssue(host, app.interfaces())?.let { error(it) }
+        check(current.value.starting && current.value.ready) { "请刷新共享状态后再开启。" }
+        networkIssue(host, availableAddresses())?.let { error(it) }
         val state = current.value
         bind(host, port, state.autoHost && sameIP(state.host, host))
         client.start()
@@ -624,7 +686,7 @@ class Desk(private val app: Application) {
         if (automatic && !state.running) {
             client.configureAuto(port)
         } else {
-            val available = app.interfaces()
+            val available = availableAddresses()
             val address = if (automatic) available.firstOrNull { it != LOOPBACK }.orEmpty() else host
             if (state.running) networkIssue(address, available)?.let { error(it) }
             check(available.any { sameIP(address, it) }) { "所选 IP 地址已不可用，请重新选择。" }
@@ -635,7 +697,9 @@ class Desk(private val app: Application) {
     // Serialized with Start and publication by operations. Once Stop succeeds,
     // cancellation must not depend on a subsequent status read succeeding.
     private fun stopHost(immediate: Boolean = false) {
+        confirmedOwner = null
         if (immediate) client.stopNow() else client.stop()
+        closingOwner = current.value.serviceId
         current.value.importProgress?.let { cancelImport(it.id) }
     }
 
@@ -655,7 +719,7 @@ class Desk(private val app: Application) {
             delay(retryMs)
             operations.withLock {
                 if (current.value.serviceId != owner) return@launch
-                if (current.value.ready && current.value.running) runCatching { stopHost() }
+                if (current.value.running || (!current.value.ready && closingOwner != owner)) runCatching { stopHost() }
                 observe(owner)
                 retryMs = if (current.value.ready && current.value.draining) 500L else minOf(8000L, retryMs * 2)
             }
@@ -759,8 +823,10 @@ class Desk(private val app: Application) {
     private fun edit(action: () -> Unit) {
         scope.launch {
             change {
-                check(!current.value.stopping && !current.value.importing) { "请等当前操作结束后再试。" }
+                check(current.value.ready && !current.value.stopping && !current.value.importing) { "请等当前操作结束后再试。" }
                 check(current.value.active == 0) { "请等当前传输结束后再修改。" }
+                // Apply may bind a new listener, even under the same Android owner.
+                confirmedOwner = null
                 action()
                 dismissLink() // Applying settings replaces the temporary-link store.
             }

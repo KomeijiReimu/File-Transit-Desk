@@ -41,7 +41,7 @@ internal const val Loopback = "127.0.0.1"
 
 // Desk.link also uses the first advertised origin. Never encode a stale listener
 // or an address that is no longer on a Wi-Fi interface. Loopback is copy-only.
-private val DeskState.currentAddress: String?
+internal val DeskState.currentAddress: String?
     get() {
         if (!ready || !running || starting || stopping || host.isBlank() || port !in 1..65535) return null
         if (host != Loopback && (networkHint != null || host !in interfaces)) return null
@@ -98,8 +98,8 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
         var selection by remember { mutableStateOf<FileSelection?>(null) }
         // A confirmation from an earlier listener must never control its replacement.
         val owner = state.serviceId
-        var stopping by remember(owner) { mutableStateOf(false) }
-        var cancelId by remember(owner) { mutableStateOf<String?>(null) }
+        var stopping by remember(owner, state.ready) { mutableStateOf(false) }
+        var cancelId by remember(owner, state.ready) { mutableStateOf<String?>(null) }
         val openSettings = { settings = SettingsPage.Home }
         val connection: @Composable () -> Unit = {
             ConnectionCard(state, actions, network = { settings = SettingsPage.Network },
@@ -161,7 +161,7 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                     DeskButton("继续上传", Modifier.fillMaxWidth(), style = ButtonStyle.Quiet) { cancelId = null }
                 }
             })
-            stopping && state.running && !state.stopping -> (@Composable {
+            stopping && state.ready && state.running && !state.stopping -> (@Composable {
                 DeskSheet("停止共享？", dismiss = { stopping = false }) {
                     val copying = state.importProgress?.canCancel == true
                     if (copying) Hint("停止共享时会尝试取消当前导入。")
@@ -257,11 +257,12 @@ private fun ConnectionCard(
 ) {
     val field = LocalField.current
     val colors = field.colors
-    val sharing = state.running && !state.stopping
+    val sharing = state.ready && state.running && !state.stopping
     val address = state.currentAddress
     val local = state.host == Loopback
     val status = when {
         state.starting -> "正在开启"
+        state.stopUnconfirmed || state.retrying -> "正在重试"
         state.stopping -> "正在停止"
         !state.ready -> if (state.error == null) "正在准备" else "未就绪"
         sharing -> "共享中"
@@ -286,6 +287,7 @@ private fun ConnectionCard(
         }
         ConnectionScene(address.takeUnless { local })
         val title = when {
+            state.stopUnconfirmed || state.retrying -> "共享可能仍在运行"
             state.waitingForTransfers -> "正在等待传输完成"
             state.stopping -> "正在停止共享"
             !state.ready -> if (state.error == null) "正在准备共享" else "无法读取共享状态"
@@ -323,6 +325,7 @@ private fun ConnectionCard(
             Spacer(Modifier.height(5.dp))
         } else {
             val hint = when {
+                state.retrying && state.importProgress?.canCancel == true -> "停止共享时会尝试取消当前导入。"
                 state.draining && state.active > 0 -> "还有 ${state.active} 项传输未结束。"
                 state.stopping || !state.ready || state.starting -> null
                 state.networkHint != null -> state.networkHint
@@ -333,7 +336,7 @@ private fun ConnectionCard(
             }
             if (hint != null) Text(hint, Modifier.padding(top = 5.dp), style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
-            if (!state.stopping && !state.starting && (local || sharing || state.networkHint != null)) {
+            if (state.ready && !state.stopping && !state.starting && (local || sharing || state.networkHint != null)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     DeskButton("网络设置", icon = Symbol.Wifi, style = ButtonStyle.Quiet, onClick = network)
                     Tool("刷新地址和文件列表", Symbol.Refresh, !state.busy, onClick = actions::refresh)
@@ -351,7 +354,10 @@ private fun ConnectionCard(
         when {
             state.waitingForTransfers -> DeskButton("立即停止", Modifier.fillMaxWidth(), Symbol.Stop,
                 ButtonStyle.Stop, enabled = !state.busy && state.serviceId != null) { actions.stopNow(state.serviceId) }
-            state.stopping -> DeskButton("正在停止", Modifier.fillMaxWidth(), Symbol.Stop, ButtonStyle.Stop, enabled = false) {}
+            state.stopping -> DeskButton(if (state.stopUnconfirmed) "等待确认" else "正在停止",
+                Modifier.fillMaxWidth(), Symbol.Stop, ButtonStyle.Stop, enabled = false) {}
+            state.retrying -> DeskButton("停止共享", Modifier.fillMaxWidth(), Symbol.Stop, ButtonStyle.Stop,
+                enabled = !state.busy) { actions.stop(state.serviceId) }
             sharing -> DeskButton("停止共享", Modifier.fillMaxWidth(), Symbol.Stop, ButtonStyle.Stop,
                 enabled = !state.busy, onClick = stop)
             else -> DeskButton("开启共享", Modifier.fillMaxWidth(), Symbol.Power, enabled = state.canStart) {

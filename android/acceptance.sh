@@ -17,7 +17,7 @@ device() {
 mkdir -p acceptance
 # The workflow uploads these exact paths even on failure. Never leave a
 # previous run's public files in place if this run produces fewer captures.
-rm -f -- acceptance/{compose,visitor,feedback,import,inbox,pending}.png acceptance/checks.txt
+rm -f -- acceptance/{compose,visitor,feedback,import,inbox,pending,recovery}.png acceptance/checks.txt
 device INSTALL_APP install -t -r android/app/build/outputs/apk/debug/app-debug.apk
 device INSTALL_TEST install -t -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 device GRANT shell pm grant desk.transit android.permission.POST_NOTIFICATIONS
@@ -63,6 +63,7 @@ visitor='SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|FEEDBACK_DISMISS|IMPORT_PROGR
 extra='SHARE_SEND|SHARE_PENDING|SHARE_CONFIRM|SHARE_COPY|SHARE_CLEANUP|EXPORT_PICK|EXPORT_BYTES|EXPORT_CLEANUP|LEGACY_INBOX|IMMEDIATE_STOP|STOPPED|DARK_MODE|INBOX_SCREEN|PENDING_EXPORTS|PENDING_SCREEN|PENDING_SETTINGS|PENDING_CLEAR|RESTORE_THEME|SHARE_INCOMING|SAF_FOLDER'
 extra+='|PICKER_SOURCE|PICKER_LAUNCH|PICKER_RECREATE|PICKER_IMPORT|PICKER_REPLAY|PICKER_CLEANUP|CHAT_RECOVERY'
 phases="READY|NETWORK|IMPORT|START|HEALTH|QUICK_GUARD|OLD_TOKEN|UPLOAD_TOKEN|RAW_LEASE|RAW_UPLOAD|RAW_VALIDATE|RAW_RECEIPT|RAW_FAILURE_RECEIPT|MULTIPART|INBOX|DOWNLOAD_TOKEN|DOWNLOAD_LEASE|DOWNLOAD|INBOX_UI|STOP_UI|STOP_NOTIFICATION|STOP_IMPORT|STOPPED|GOROUTINES|PAUSE_OPEN|PAUSE_LEASE|PAUSE_SEND|PAUSE_REGISTER|DRAIN|CONFIRM_CANCEL|$visitor|$extra"
+phases+='|RECOVERY_SCREEN|RECOVERY_DRAFT|RECOVERY_STOP|RECOVERY_UPLOAD|RECOVERY_NETWORK|RECOVERY_LIMIT'
 failures='HTTP_400_FORMAT|HTTP_400_STREAM|HTTP_400_READ|HTTP_400_SIZE|HTTP_400|HTTP_401|HTTP_403|HTTP_404|HTTP_409|HTTP_411|HTTP_413|HTTP_429|HTTP_5XX|HTTP_OTHER|NETWORK_TIMEOUT|UI_TIMEOUT|IO|PERMISSION|JSON|ASSERTION|UNEXPECTED|ARGUMENT|MISSING_ITEM|STATE_TIMEOUT|PROVIDER|INTERRUPTED'
 probes='SPACE_BYTES|DIRECTORY|CREATE|WRITE|CHMOD|HARDLINK|CLOSE|REMOVE_LINK|REMOVE_FILE|REMOVE_DIR'
 states='READY|UPLOADING|COMMITTING|COMPLETED|FAILED|CANCELLED|UNKNOWN|UNAVAILABLE'
@@ -91,8 +92,14 @@ if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-check
   grep -aEx -e "cycle=[0-5] phase=($phases) (started|ok|failed=($failures)|http=(0|[1-5][0-9]{2})|state=($states))" \
     -e "cycle=5 phase=(DARK_MODE|RESTORE_THEME) theme=($theme)" \
     -e 'cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN) area=(CONTENT|PENDING_LIST) total=[0-9]{1,8} dark=[0-9]{1,8} bright=[0-9]{1,8}' \
-    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|FEEDBACK_DISMISS|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
-    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|SYSTEM|LAUNCHER|PERMISSION_CONTROLLER|OTHER|APP) (observed|awake=$bool locked=$bool activity=(RESUMED|STARTED|CREATED|DESTROYED|INITIALIZED|UNKNOWN) focus=(true|false|unknown))" \
+    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|FEEDBACK_DISMISS|IMPORT_PROGRESS|RECOVERY_SCREEN)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
+    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|IMPORT_PROGRESS|RECOVERY_SCREEN)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|SYSTEM|LAUNCHER|PERMISSION_CONTROLLER|OTHER|APP) (observed|awake=$bool locked=$bool activity=(RESUMED|STARTED|CREATED|DESTROYED|INITIALIZED|UNKNOWN) focus=(true|false|unknown))" \
+    -e 'cycle=1 phase=RECOVERY_SCREEN readStep=(LOST|NOTICE|HIDDEN|SAME)' \
+    -e 'cycle=1 phase=RECOVERY_DRAFT readStep=(LOST|HIDDEN|SAME)' \
+    -e 'cycle=2 phase=RECOVERY_STOP readStep=(LOST|NOTICE|STALE|STOP|DRAIN)' \
+    -e 'cycle=3 phase=RECOVERY_UPLOAD readStep=(LOST|POLL|SAME)' \
+    -e 'cycle=5 phase=RECOVERY_NETWORK readStep=(START|LOST|NETWORK|DRAIN|CLOSED)' \
+    -e 'cycle=5 phase=RECOVERY_LIMIT readStep=(START|LOST|POLL|EXPIRED|DRAIN|CLOSED)' \
     -e 'cycle=1 phase=LIVE_FILES liveStep=(CREATE|WRITE|STALE|SELECT|AWAIT_FILE|LINK|REMOVE|CLEANUP|CLEANED)' \
     -e "cycle=1 phase=VISITOR_CHAT chatStep=($chat_steps)" \
     -e "cycle=5 phase=CHAT_RECOVERY recoveryStep=($recovery_steps)" \
@@ -121,6 +128,7 @@ if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-check
   collect_capture visitor 1 VISITOR_SCREEN || captures_ok=false
   collect_capture feedback 1 FEEDBACK_SCREEN || captures_ok=false
   collect_capture import 1 IMPORT_PROGRESS || captures_ok=false
+  collect_capture recovery 1 RECOVERY_SCREEN || captures_ok=false
   collect_capture inbox 5 INBOX_SCREEN || captures_ok=false
   collect_capture pending 5 PENDING_SCREEN || captures_ok=false
 fi
@@ -247,4 +255,19 @@ done
 for part in ${recovery_steps//|/ }; do
   grep -Fxq "cycle=5 phase=CHAT_RECOVERY recoveryStep=$part" acceptance/checks.txt || fail CHAT_RECOVERY MISSING
 done
+check_reads() {
+  local cycle=$1 phase=$2 part
+  shift 2
+  grep -Fxq "cycle=$cycle phase=$phase ok" acceptance/checks.txt || fail "$phase" MISSING
+  for part in "$@"; do
+    grep -Fxq "cycle=$cycle phase=$phase readStep=$part" acceptance/checks.txt || fail "$phase" MISSING
+  done
+}
+check_reads 1 RECOVERY_SCREEN LOST NOTICE HIDDEN SAME
+check_reads 1 RECOVERY_DRAFT LOST HIDDEN SAME
+check_reads 2 RECOVERY_STOP LOST NOTICE STALE STOP DRAIN
+check_reads 3 RECOVERY_UPLOAD LOST POLL SAME
+check_reads 5 RECOVERY_NETWORK START LOST NETWORK DRAIN CLOSED
+check_reads 5 RECOVERY_LIMIT START LOST POLL EXPIRED DRAIN CLOSED
+grep -Fxq 'cycle=5 phase=RECOVERY_LIMIT http=503' acceptance/checks.txt || fail RECOVERY_LIMIT MISSING
 [[ $captures_ok == true ]] || fail SCREENSHOT UNVERIFIED

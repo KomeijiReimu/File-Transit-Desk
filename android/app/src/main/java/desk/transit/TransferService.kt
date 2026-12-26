@@ -4,6 +4,7 @@ import android.app.*
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import kotlinx.coroutines.*
@@ -35,6 +36,9 @@ private fun DeskState.importNotice(compact: Boolean = false): String? {
 internal data class TransferNotice(val title: String, val text: String, val canStop: Boolean)
 
 internal fun DeskState.transferNotice(): TransferNotice {
+    if (stopUnconfirmed) return TransferNotice(TITLE, STOP_UNCONFIRMED, canStop = false)
+    if (retrying) return TransferNotice(if (importProgress?.canCancel == true) STOP_IMPORT else TITLE,
+        SNAPSHOT_RETRY, canStop = true)
     val address = addresses.firstOrNull { it.isNotBlank() }
     val access = when {
         host != Loopback -> address ?: "共享已开启"
@@ -62,6 +66,7 @@ internal fun DeskState.transferTileInfo(hasSubtitle: Boolean): TransferTileInfo 
     val notice = importNotice(compact = true)
     val short = when {
         starting -> "正在开启"
+        stopUnconfirmed -> "停止状态待确认"
         waitingForTransfers -> "等待传输完成"
         stopping -> "正在停止"
         !ready -> "状态未知"
@@ -124,17 +129,21 @@ class TransferService : Service() {
             // neither post new notifications nor reset the polling deadline.
             val notices = launch {
                 desk.state.map { state ->
-                    if (state.serviceId == id && state.ready && (state.running || state.stopping)) state.transferNotice() else null
+                    if (state.serviceId == id && (state.running || state.stopping)) state.transferNotice() else null
                 }.distinctUntilChanged().collect { notice ->
                     if (notice != null) runCatching { notifications.notify(NOTIFICATION, notification(notice)) }
                 }
             }
             while (isActive) {
                 val state = desk.state.value
-                if (state.serviceId != id || !state.ready || (!state.running && !state.draining)) break
+                if (state.serviceId != id || (state.ready && !state.running && !state.draining)) break
                 // Tear down immediately after a manual stop instead of leaving
                 // the old notification and service alive until the next tick.
-                withTimeoutOrNull(1500) { desk.state.first { !it.running && !it.draining } }
+                // Extra refreshes can't postpone the first failed read's deadline.
+                val wait = state.retryUntilMs?.let { minOf(POLL_MS, it - SystemClock.elapsedRealtime()) } ?: POLL_MS
+                withTimeoutOrNull(wait) {
+                    desk.state.first { it.serviceId != id || (it.ready && !it.running && !it.draining) }
+                }
                 desk.poll(id)
             }
             notices.cancel()

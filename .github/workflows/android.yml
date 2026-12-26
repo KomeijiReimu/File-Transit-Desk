@@ -182,6 +182,7 @@ jobs:
             acceptance/import.png
             acceptance/inbox.png
             acceptance/pending.png
+            acceptance/recovery.png
             acceptance/checks.txt
           if-no-files-found: warn
 

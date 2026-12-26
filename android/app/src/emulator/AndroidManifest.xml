@@ -1,5 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:networkSecurityConfig="@xml/loopback">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <application android:name=".EmulatorApplication" tools:replace="android:name" android:networkSecurityConfig="@xml/loopback">
         <provider android:name=".ImportFixtureProvider" android:authorities="desk.transit.importfixture"
             android:exported="false" />
     </application>
