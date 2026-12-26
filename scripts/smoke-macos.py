@@ -1,9 +1,11 @@
 """Exercise a disposable account profile in the macos_smoke WebKit build."""
 import os
 from pathlib import Path
+import plistlib
 import runpy
 import secrets
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,27 +38,48 @@ def prepare(exe, root, port):
                 proc.kill()
 
 
-def exercise(exe, root, port, scratch):
-    output = errors = b''
+def smoke_bundle(release, smoke, root):
+    # Recreate only the packaged layout. Never overwrite a signed executable
+    # or copy the release's signature into the disposable bundle.
+    source = release.parents[1]
+    info = plistlib.loads((source / 'Info.plist').read_bytes())
+    info['CFBundleIdentifier'] += '.smoke.' + secrets.token_hex(8)
+    app = root / 'FileTransitDeskSmoke.app'
+    contents = app / 'Contents'
+    (contents / 'MacOS').mkdir(parents=True)
+    (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
+    shutil.copytree(source / 'Resources', contents / 'Resources')
+    shutil.copy(smoke, contents / 'MacOS' / release.name)
+    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', app],
+                   cwd=root, check=True, timeout=15, capture_output=True)
+    return app
+
+
+def exercise(app, root, port, scratch):
+    stdout, stderr = root / 'stdout.log', root / 'stderr.log'
+    stdout.touch(mode=0o600)
+    stderr.touch(mode=0o600)
+    done = root / 'exited'
     snapshots = []
     try:
-        proc = subprocess.run([exe, '-data', root / 'profile'],
-                              cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env={**os.environ, 'FTD_MAC_SMOKE_ORIGIN': f'http://127.0.0.1:{port}/'},
-                              timeout=55, check=False)
-        output, errors = proc.stdout, proc.stderr
-        if proc.returncode != 0 or output.splitlines().count(complete) != 1:
+        # LaunchServices owns the GUI process. -W waits for it, but open's
+        # return code alone cannot distinguish a crash from a clean shutdown.
+        proc = subprocess.run(['/usr/bin/open', '-n', '-W', '--stdout', stdout, '--stderr', stderr,
+                               '--env', f'FTD_MAC_SMOKE_ROOT={root}',
+                               '--env', f'FTD_MAC_SMOKE_ORIGIN=http://127.0.0.1:{port}/',
+                               app, '--args', '-data', root / 'profile'],
+                              cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=70)
+        if (proc.returncode != 0 or not done.is_file() or done.read_bytes() != b'ok\n'
+                or stdout.read_bytes().splitlines().count(complete) != 1):
             raise RuntimeError('Mac window: missing completion or unclean exit')
-    except subprocess.TimeoutExpired as expired:
-        output, errors = expired.stdout or b'', expired.stderr or b''
-        raise TimeoutError('Mac window: timed out after 55 seconds') from None
+    except subprocess.TimeoutExpired:
+        raise TimeoutError('Mac window: LaunchServices did not finish within 70 seconds') from None
     finally:
-        for line in output.splitlines():
-            if line.startswith(b'Mac window: '):
-                print(line.decode(), flush=True)
-        for line in errors.splitlines():
-            if line.startswith(b'Mac window check failed: '):
-                print(line.decode(), flush=True)
+        for path, prefix in ((stdout, b'Mac window: '), (stderr, b'Mac window check failed: ')):
+            if path.is_file():
+                for line in path.read_bytes().splitlines():
+                    if line.startswith(prefix):
+                        print(line.decode(), flush=True)
         for name in ('management', 'release'):
             image = root / f'{name}.png'
             if image.is_file() and image.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'):
@@ -72,5 +95,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='mac-window-', dir=scratch) as work:
         root = Path(work).resolve()
         port = desktop['free_port']()
-        prepare(Path(sys.argv[1]).resolve(strict=True), root, port)
-        exercise(Path(sys.argv[2]).resolve(strict=True), root, port, scratch)
+        release = Path(sys.argv[1]).resolve(strict=True)
+        prepare(release, root, port)
+        app = smoke_bundle(release, Path(sys.argv[2]).resolve(strict=True), root)
+        exercise(app, root, port, scratch)

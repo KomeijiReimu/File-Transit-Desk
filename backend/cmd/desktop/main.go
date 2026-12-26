@@ -32,13 +32,6 @@ var version = "2.0.0-dev"
 var reportStartupFailure = func() {}
 var watchConsoleQuit = func(quit func()) func() { return func() {} }
 
-func main() {
-	if err := run(); err != nil {
-		reportStartupFailure()
-		log.Fatal(err)
-	}
-}
-
 func run() error {
 	data := flag.String("data", "", "应用数据目录")
 	noOpen := flag.Bool("no-open", false, "在终端显示一次性本机控制链接，不自动打开窗口")
