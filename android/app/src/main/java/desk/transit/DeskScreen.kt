@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import android.os.PersistableBundle
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,6 +25,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -32,6 +34,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal const val Loopback = "127.0.0.1"
@@ -52,11 +55,40 @@ private val DeskState.currentAddress: String?
 internal val DeskState.canLink: Boolean
     get() = !busy && !importing && currentAddress != null
 
+private typealias SheetContent = @Composable () -> Unit
+
+// A dialog owns a separate composition. Keep the timeout and entrance animation
+// with the original notice, not with whichever window currently displays it.
+@Composable
+private fun rememberDeskNotice(host: SnackbarHostState): DeskNotice {
+    val data = host.currentSnackbarData
+    val accessibility = LocalAccessibilityManager.current
+    val motion = LocalField.current.motion
+    val notice = remember(data) { DeskNotice(data, motion) }
+    LaunchedEffect(notice) {
+        if (data == null) return@LaunchedEffect
+        if (motion) launch { notice.opacity.animateTo(1f, tween(150, easing = FlowEase)) }
+        val duration = when (data.visuals.duration) {
+            SnackbarDuration.Short -> 4_000L
+            SnackbarDuration.Long -> 10_000L
+            SnackbarDuration.Indefinite -> return@LaunchedEffect
+        }
+        val timeout = accessibility?.calculateRecommendedTimeoutMillis(
+            originalTimeoutMillis = duration, containsIcons = true, containsText = true,
+            containsControls = data.visuals.actionLabel != null || data.visuals.withDismissAction,
+        ) ?: duration
+        delay(timeout)
+        data.dismiss()
+    }
+    return notice
+}
+
 @Composable
 fun DeskScreen(state: DeskState, actions: DeskActions) {
     DeskTheme { appearance, applyAppearance ->
         val context = LocalContext.current
         val messages = remember { SnackbarHostState() }
+        val notice = rememberDeskNotice(messages)
         val scope = rememberCoroutineScope()
         var settings by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
         var addFiles by remember { mutableStateOf(false) }
@@ -98,6 +130,77 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                 Spacer(Modifier.height(16.dp))
             }
         }
+        LaunchedEffect(state.message) {
+            val text = state.message ?: return@LaunchedEffect
+            messages.showSnackbar(text, actionLabel = "关闭", duration = SnackbarDuration.Short)
+            actions.clearMessage()
+        }
+        val upload = state.transfers.firstOrNull { it.id == cancelId && it.canCancel }
+        val link = state.link
+        val page = settings
+        val file = selection
+        // A single priority decision controls both the foreground dialog and its message slot.
+        val sheet: SheetContent? = when {
+            state.pending > 0 -> @Composable {
+                ImportSheet(state, actions) {
+                    tab = Folder.Files
+                    selection = null
+                    settings = null
+                    actions.acceptShare()
+                }
+            }
+            owner != null && upload != null -> @Composable {
+                DeskSheet("取消上传？", dismiss = { cancelId = null }) {
+                    if (upload.fileName.isNotBlank()) Hint(upload.fileName)
+                    Hint("将尝试停止上传。未完成的文件需要重新上传。")
+                    DeskButton("取消上传", Modifier.fillMaxWidth(), style = ButtonStyle.Destructive,
+                        enabled = state.canCancelUploads) {
+                        cancelId = null
+                        actions.cancel(owner, upload.id)
+                    }
+                    DeskButton("继续上传", Modifier.fillMaxWidth(), style = ButtonStyle.Quiet) { cancelId = null }
+                }
+            }
+            stopping && state.running && !state.stopping -> @Composable {
+                DeskSheet("停止共享？", dismiss = { stopping = false }) {
+                    val copying = state.importProgress?.canCancel == true
+                    if (copying) Hint("停止共享时会尝试取消当前导入。")
+                    if (state.active > 0) {
+                        Hint("立即停止会中断 ${state.active} 项传输。")
+                        DeskButton("等待传输完成", Modifier.fillMaxWidth(), enabled = !state.busy) {
+                            stopping = false
+                            tab = Folder.Transfers
+                            actions.stop(owner)
+                        }
+                    } else if (!copying && !state.importing) Hint("当前没有进行中的传输。")
+                    DeskButton("立即停止", Modifier.fillMaxWidth(), style = ButtonStyle.Warning, enabled = !state.busy) {
+                        stopping = false
+                        actions.stopNow(owner)
+                    }
+                }
+            }
+            link != null && state.running && !state.stopping -> @Composable {
+                key(link) { TemporaryLink(link, state, actions::dismissLink) }
+            }
+            state.importFolder != null -> @Composable { ImportSelection(state, actions) }
+            addFiles -> @Composable { AddFiles(state, actions) { addFiles = false } }
+            exportFiles -> @Composable { ExportSelection(state, actions) { exportFiles = false } }
+            reviewExports -> @Composable {
+                PendingExports(state, actions, dismiss = { reviewExports = false }, settings = {
+                    reviewExports = false
+                    settings = SettingsPage.Storage
+                })
+            }
+            page != null -> @Composable { SettingsSheet(page, state, actions, appearance, applyAppearance) { settings = it } }
+            file != null -> @Composable {
+                FileSheet(file, state, actions, publish = {
+                    selection = null
+                    tab = Folder.Files
+                    actions.shareIncoming(it)
+                }, dismiss = { selection = null })
+            }
+            else -> null
+        }
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             Atmosphere()
             // Measure the live message first. Only the remaining safe area belongs to the scroll panes.
@@ -127,73 +230,11 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
                         }
                     }
                 }
-                BoxWithConstraints {
-                    // A multi-line message can scroll without taking the entire viewport at large font scales.
-                    val messageLimit = maxHeight / 2
-                    SnackbarHost(messages, Modifier.testTag("desk-snackbar")) { data ->
-                        Snackbar(data, Modifier.heightIn(max = messageLimit).verticalScroll(rememberScrollState()))
-                    }
-                }
+                DeskNoticeHost(if (sheet == null) notice else null, "desk-snackbar")
             }
         }
-        LaunchedEffect(state.message) {
-            val text = state.message ?: return@LaunchedEffect
-            messages.showSnackbar(text, actionLabel = "关闭", duration = SnackbarDuration.Short)
-            actions.clearMessage()
-        }
-        val upload = state.transfers.firstOrNull { it.id == cancelId && it.canCancel }
-        val link = state.link
-        val page = settings
-        val file = selection
-        when {
-            state.pending > 0 -> ImportSheet(state, actions) {
-                tab = Folder.Files
-                selection = null
-                settings = null
-                actions.acceptShare()
-            }
-            owner != null && upload != null -> DeskSheet("取消上传？", dismiss = { cancelId = null }) {
-                if (upload.fileName.isNotBlank()) Hint(upload.fileName)
-                Hint("将尝试停止上传。未完成的文件需要重新上传。")
-                DeskButton("取消上传", Modifier.fillMaxWidth(), style = ButtonStyle.Destructive,
-                    enabled = state.canCancelUploads) {
-                    cancelId = null
-                    actions.cancel(owner, upload.id)
-                }
-                DeskButton("继续上传", Modifier.fillMaxWidth(), style = ButtonStyle.Quiet) { cancelId = null }
-            }
-            stopping && state.running && !state.stopping -> DeskSheet("停止共享？", dismiss = { stopping = false }) {
-                val copying = state.importProgress?.canCancel == true
-                if (copying) Hint("停止共享时会尝试取消当前导入。")
-                if (state.active > 0) {
-                    Hint("立即停止会中断 ${state.active} 项传输。")
-                    DeskButton("等待传输完成", Modifier.fillMaxWidth(), enabled = !state.busy) {
-                        stopping = false
-                        tab = Folder.Transfers
-                        actions.stop(owner)
-                    }
-                } else if (!copying && !state.importing) Hint("当前没有进行中的传输。")
-                DeskButton("立即停止", Modifier.fillMaxWidth(), style = ButtonStyle.Warning, enabled = !state.busy) {
-                    stopping = false
-                    actions.stopNow(owner)
-                }
-            }
-            link != null && state.running && !state.stopping -> key(link) {
-                TemporaryLink(link, state, actions::dismissLink)
-            }
-            state.importFolder != null -> ImportSelection(state, actions)
-            addFiles -> AddFiles(state, actions) { addFiles = false }
-            exportFiles -> ExportSelection(state, actions) { exportFiles = false }
-            reviewExports -> PendingExports(state, actions, dismiss = { reviewExports = false }, settings = {
-                reviewExports = false
-                settings = SettingsPage.Storage
-            })
-            page != null -> SettingsSheet(page, state, actions, appearance, applyAppearance) { settings = it }
-            file != null -> FileSheet(file, state, actions, publish = {
-                selection = null
-                tab = Folder.Files
-                actions.shareIncoming(it)
-            }, dismiss = { selection = null })
+        if (sheet != null) {
+            CompositionLocalProvider(LocalSheetNotice provides notice) { sheet() }
         }
     }
 }

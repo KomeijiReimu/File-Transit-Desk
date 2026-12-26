@@ -3,6 +3,7 @@ package desk.transit
 import android.text.format.Formatter
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,11 +19,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -35,8 +38,33 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 
-// A real window isolates accessibility focus. Only the sheet scrolls with its
-// keyboard; closing it restores the desk's exact list position.
+internal class DeskNotice(val data: SnackbarData?, motion: Boolean) {
+    val opacity = Animatable(if (motion) 0f else 1f)
+    val scroll = ScrollState(0)
+    var presented = false
+}
+
+// Null when a sheet is used independently of DeskScreen.
+internal val LocalSheetNotice = compositionLocalOf<DeskNotice?> { null }
+
+@Composable
+internal fun DeskNoticeHost(notice: DeskNotice?, tag: String) {
+    BoxWithConstraints(Modifier.fillMaxWidth().testTag(tag), contentAlignment = Alignment.BottomCenter) {
+        val data = notice?.data ?: return@BoxWithConstraints
+        val announce = remember(notice) { !notice.presented }
+        SideEffect { notice.presented = true }
+        // After system bars and IME, reserve at least half of the space for the controls.
+        Snackbar(data, Modifier.heightIn(max = maxHeight / 2).graphicsLayer { alpha = notice.opacity.value }
+            .semantics {
+                if (announce) liveRegion = LiveRegionMode.Polite
+                dismiss { data.dismiss(); true }
+            }.verticalScroll(notice.scroll),
+            actionOnNewLine = maxWidth < 310.dp || LocalDensity.current.fontScale > 1.3f)
+    }
+}
+
+// A real window isolates accessibility focus. Its scroll pane and foreground
+// notice share the space above the keyboard without overlapping each other.
 @Composable
 internal fun DeskSheet(
     title: String,
@@ -46,6 +74,7 @@ internal fun DeskSheet(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val field = LocalField.current
+    val notice = LocalSheetNotice.current
     Dialog(
         onDismissRequest = back ?: dismiss,
         properties = DialogProperties(
@@ -67,15 +96,19 @@ internal fun DeskSheet(
                     alpha = enter.value
                 }.clip(shape).background(field.colors.surface.copy(alpha = if (field.solid) 1f else .97f))
                     .border(1.dp, field.edge, shape).pointerInput(Unit) { detectTapGestures { } }
-                    .navigationBarsPadding().imePadding().semantics { paneTitle = title }
-                    .verticalScroll(rememberScrollState()).padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        if (back != null) Tool("返回", Symbol.Back, onClick = back)
-                        Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-                        Tool("关闭", Symbol.Close, onClick = dismiss)
+                    .navigationBarsPadding().imePadding().semantics { paneTitle = title }) {
+                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().testTag("sheet-viewport").clipToBounds()
+                        .verticalScroll(rememberScrollState()).padding(start = 18.dp, end = 18.dp, top = 12.dp,
+                            bottom = if (notice?.data == null) 24.dp else 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (back != null) Tool("返回", Symbol.Back, onClick = back)
+                            Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+                            Tool("关闭", Symbol.Close, onClick = dismiss)
+                        }
+                        content()
                     }
-                    content()
+                    if (notice != null) DeskNoticeHost(notice, "sheet-snackbar")
                 }
             }
         }

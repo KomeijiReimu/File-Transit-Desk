@@ -69,7 +69,7 @@ internal fun ImportSelection(state: DeskState, actions: DeskActions) {
     DeskSheet("选择要导入的文件", dismiss = actions::dismissFolder) {
         Hint("这里只列出“$folder”本层可导入的文件。找不到文件时，可返回并改用“选择文件”。")
         Hint("勾选的文件会复制到应用内，原件会保留。")
-        state.message?.let { Hint(it) }
+        if (LocalSheetNotice.current == null) state.message?.let { Hint(it) }
         if (state.stopping) Hint("共享停止后即可导入。")
         key(folder, state.folderFiles) {
             BatchPicker(state.folderFiles, "导入并添加到共享文件", state.canImport,

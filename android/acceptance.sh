@@ -17,7 +17,7 @@ device() {
 mkdir -p acceptance
 # The workflow uploads these exact paths even on failure. Never leave a
 # previous run's public files in place if this run produces fewer captures.
-rm -f -- acceptance/{compose,visitor,import,inbox,pending}.png acceptance/checks.txt
+rm -f -- acceptance/{compose,visitor,feedback,import,inbox,pending}.png acceptance/checks.txt
 device INSTALL_APP install -t -r android/app/build/outputs/apk/debug/app-debug.apk
 device INSTALL_TEST install -t -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 device GRANT shell pm grant desk.transit android.permission.POST_NOTIFICATIONS
@@ -36,7 +36,7 @@ timeout 6m adb shell am instrument -w -r -e acceptanceRun "$run" desk.transit.te
 # Never echo the runner stream, exception stack or HTTP body. Even on a
 # timeout collect only the last safe progress markers. Never copy stale files
 # from a previous app run or arbitrary assets from the device.
-visitor='SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS|IMPORT_CANCEL|IMPORT_CLEANUP|LOOPBACK_UI|LOCAL_LINK|VISIT|ACTIVITY|PASSWORD|OPEN_ACCESS|LIMITS|LIVE_FILES|FILE_CONTROLS|VISITOR_CHAT|PICKER_BIND|PICKER_STALE'
+visitor='SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|FEEDBACK_DISMISS|IMPORT_PROGRESS|IMPORT_CANCEL|IMPORT_CLEANUP|LOOPBACK_UI|LOCAL_LINK|VISIT|ACTIVITY|PASSWORD|OPEN_ACCESS|LIMITS|LIVE_FILES|FILE_CONTROLS|VISITOR_CHAT|PICKER_BIND|PICKER_STALE'
 extra='SHARE_SEND|SHARE_PENDING|SHARE_CONFIRM|SHARE_COPY|SHARE_CLEANUP|EXPORT_PICK|EXPORT_BYTES|EXPORT_CLEANUP|LEGACY_INBOX|IMMEDIATE_STOP|STOPPED|DARK_MODE|INBOX_SCREEN|PENDING_EXPORTS|PENDING_SCREEN|PENDING_SETTINGS|PENDING_CLEAR|RESTORE_THEME|SHARE_INCOMING|SAF_FOLDER'
 extra+='|PICKER_SOURCE|PICKER_LAUNCH|PICKER_RECREATE|PICKER_IMPORT|PICKER_REPLAY|PICKER_CLEANUP'
 phases="READY|NETWORK|IMPORT|START|HEALTH|QUICK_GUARD|OLD_TOKEN|UPLOAD_TOKEN|RAW_LEASE|RAW_UPLOAD|RAW_VALIDATE|RAW_RECEIPT|RAW_FAILURE_RECEIPT|MULTIPART|INBOX|DOWNLOAD_TOKEN|DOWNLOAD_LEASE|DOWNLOAD|INBOX_UI|STOP_UI|STOP_NOTIFICATION|STOP_IMPORT|STOPPED|GOROUTINES|PAUSE_OPEN|PAUSE_LEASE|PAUSE_SEND|PAUSE_REGISTER|DRAIN|CONFIRM_CANCEL|$visitor|$extra"
@@ -44,7 +44,7 @@ failures='HTTP_400_FORMAT|HTTP_400_STREAM|HTTP_400_READ|HTTP_400_SIZE|HTTP_400|H
 probes='SPACE_BYTES|DIRECTORY|CREATE|WRITE|CHMOD|HARDLINK|CLOSE|REMOVE_LINK|REMOVE_FILE|REMOVE_DIR'
 states='READY|UPLOADING|COMMITTING|COMPLETED|FAILED|CANCELLED|UNKNOWN|UNAVAILABLE'
 theme='SCROLL|OPEN|APPEARANCE|CHOOSE|SELECTED|PERSISTED|CLOSE|DISMISSED'
-capture_steps='WAIT_CARD|CARD|OBSERVE|WAIT_IDLE|WAIT_WINDOW|FIXTURE|FRAME|PIXELS|ENCODE|RECEIPT|EXPORT_NOTICE|INBOX_BOUNDS|DISMISS_NOTICE'
+capture_steps='WAIT_CARD|CARD|OBSERVE|WAIT_IDLE|WAIT_WINDOW|FIXTURE|FRAME|PIXELS|ENCODE|RECEIPT|EXPORT_NOTICE|INBOX_BOUNDS|DISMISS_NOTICE|SETTINGS_REJECT|SHEET_BOUNDS|SHEET_DISMISS|NO_REPLAY'
 stop_steps='WAIT|IDLE|STARTABLE|UI|STATE|SOCKET|REMOVE'
 bool='(true|false)'
 collect_capture() {
@@ -66,8 +66,8 @@ if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-check
   grep -aEx -e "cycle=[0-5] phase=($phases) (started|ok|failed=($failures)|http=(0|[1-5][0-9]{2})|state=($states))" \
     -e "cycle=5 phase=(DARK_MODE|RESTORE_THEME) theme=($theme)" \
     -e 'cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN) area=(CONTENT|PENDING_LIST) total=[0-9]{1,8} dark=[0-9]{1,8} bright=[0-9]{1,8}' \
-    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
-    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|OTHER|APP) awake=$bool locked=$bool" \
+    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|FEEDBACK_DISMISS|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
+    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|FEEDBACK_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|OTHER|APP) awake=$bool locked=$bool" \
     -e 'cycle=1 phase=LIVE_FILES liveStep=(CREATE|WRITE|STALE|SELECT|AWAIT_FILE|LINK|REMOVE|CLEANUP|CLEANED)' \
     -e 'cycle=1 phase=PICKER_BIND pickerStep=(LAUNCH|MAP)' \
     -e 'cycle=1 phase=PICKER_STALE pickerStep=(BEFORE|MAP|DISPATCH|CONSUME|AFTER)' \
@@ -87,6 +87,7 @@ if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-check
   report_ok=true
   collect_capture compose 1 SCREENSHOT || captures_ok=false
   collect_capture visitor 1 VISITOR_SCREEN || captures_ok=false
+  collect_capture feedback 1 FEEDBACK_SCREEN || captures_ok=false
   collect_capture import 1 IMPORT_PROGRESS || captures_ok=false
   collect_capture inbox 5 INBOX_SCREEN || captures_ok=false
   collect_capture pending 5 PENDING_SCREEN || captures_ok=false

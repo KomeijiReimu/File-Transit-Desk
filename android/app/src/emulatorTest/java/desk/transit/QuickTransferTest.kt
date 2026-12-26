@@ -95,7 +95,7 @@ class QuickTransferTest {
         SHARE_SEND, SHARE_PENDING, SHARE_CONFIRM, SHARE_COPY, SHARE_CLEANUP,
         EXPORT_PICK, EXPORT_BYTES, EXPORT_CLEANUP, PENDING_EXPORTS, PENDING_SCREEN, PENDING_SETTINGS, PENDING_CLEAR,
         VISIT, PASSWORD, OPEN_ACCESS, LIMITS, LIVE_FILES, IMMEDIATE_STOP, LEGACY_INBOX,
-        NETWORK, VISITOR_SCREEN, INBOX_SCREEN, ACTIVITY, FILE_CONTROLS, SHARE_INCOMING, SAF_FOLDER, VISITOR_CHAT,
+        NETWORK, VISITOR_SCREEN, FEEDBACK_SCREEN, FEEDBACK_DISMISS, INBOX_SCREEN, ACTIVITY, FILE_CONTROLS, SHARE_INCOMING, SAF_FOLDER, VISITOR_CHAT,
         LOOPBACK_UI, LOCAL_LINK, DARK_MODE, RESTORE_THEME, IMPORT_PROGRESS, IMPORT_CANCEL, IMPORT_CLEANUP,
         PICKER_BIND, PICKER_STALE, PICKER_SOURCE, PICKER_LAUNCH, PICKER_RECREATE, PICKER_IMPORT, PICKER_REPLAY, PICKER_CLEANUP,
     }
@@ -290,8 +290,10 @@ class QuickTransferTest {
 
     private enum class CaptureStep {
         WAIT_CARD, CARD, OBSERVE, WAIT_IDLE, WAIT_WINDOW, FIXTURE, FRAME, PIXELS, ENCODE, RECEIPT,
-        EXPORT_NOTICE, INBOX_BOUNDS, DISMISS_NOTICE,
+        EXPORT_NOTICE, INBOX_BOUNDS, DISMISS_NOTICE, SETTINGS_REJECT, SHEET_BOUNDS, SHEET_DISMISS, NO_REPLAY,
     }
+
+    private val rejectedPort = "请选择局域网地址或仅本机，端口范围为 1 至 65535。"
 
     private fun captureStep(part: CaptureStep) {
         report.appendText("cycle=$cycle phase=$currentPhase captureStep=$part\n")
@@ -466,6 +468,8 @@ class QuickTransferTest {
         check(state.files.singleOrNull()?.name == "fixture.txt" && state.sessions.isEmpty() && state.messages.isEmpty())
         when (name) {
             "compose", "visitor" -> check(cycle == 1 && state.running && state.incoming.isEmpty())
+            "feedback" -> check(currentPhase == Phase.FEEDBACK_SCREEN && cycle == 1 && state.running &&
+                state.incoming.isEmpty() && state.message == rejectedPort && state.pending == 0 && !state.busy)
             "import" -> {
                 check(currentPhase == Phase.IMPORT_PROGRESS && cycle == 1 && state.running && state.incoming.isEmpty())
                 val task = checkNotNull(state.importProgress)
@@ -490,6 +494,7 @@ class QuickTransferTest {
         val anchor = when (name) {
             "compose" -> hasTestTag("copy-address")
             "visitor" -> hasText("上传限制")
+            "feedback" -> sheet and hasAnyAncestor(hasTestTag("sheet-snackbar")) and hasText(rejectedPort)
             "import" -> hasTestTag("cancel-import")
             "inbox" -> hasContentDescription("导出：inbound-4.txt")
             "pending" -> sheet and hasText("未导出的文件（2）")
@@ -1104,6 +1109,43 @@ class QuickTransferTest {
     private val pendingNames = listOf("inbound-1.txt", "inbound-3.txt")
     private val sheet = hasAnyAncestor(isDialog())
 
+    private fun checkSettingsFeedback() {
+        // Exercise the real settings rejection and message path, not a fake Snackbar.
+        // Deliberately bypass the editor's local validation while the settings window stays open.
+        captureStep(CaptureStep.SETTINGS_REJECT)
+        await { state.message == null && state.canEdit }
+        val before = state
+        // Reject the port in mobile.validate, before Apply. An Apply failure would
+        // also leave a persistent host error on the connection card behind the dialog.
+        val reason = rejectedPort
+        desk.setNetwork("127.0.0.1", 0)
+        await { state.let { !it.busy && it.message == reason } }
+        check(state.let { it.managementId == before.managementId && it.running && it.error == null &&
+            it.host == before.host && it.port == before.port && it.autoHost == before.autoHost })
+
+        captureStep(CaptureStep.SHEET_BOUNDS)
+        val inNotice = sheet and hasAnyAncestor(hasTestTag("sheet-snackbar"))
+        ui.onAllNodes(sheet and hasText(reason)).assertCountEquals(1)
+        ui.onAllNodes(hasAnyAncestor(hasTestTag("desk-snackbar")) and hasText(reason)).assertCountEquals(0)
+        ui.onNode(inNotice and hasText(reason)).assertIsDisplayed()
+        ui.onNode(sheet and hasText("刷新地址和文件列表")).performScrollTo().assertIsDisplayed()
+        val viewport = ui.onNode(sheet and hasTestTag("sheet-viewport")).fetchSemanticsNode().boundsInRoot
+        val notice = ui.onNode(sheet and hasTestTag("sheet-snackbar")).fetchSemanticsNode().boundsInRoot
+        check(viewport.height > 0 && notice.height > 0 && viewport.bottom <= notice.top)
+        ui.onNode(inNotice and hasText(reason)).assertIsDisplayed()
+        screenshot("feedback")
+    }
+
+    private fun dismissSettingsFeedback() {
+        captureStep(CaptureStep.SHEET_DISMISS)
+        val inNotice = sheet and hasAnyAncestor(hasTestTag("sheet-snackbar"))
+        ui.onNode(inNotice and hasText("关闭") and hasClickAction()).assertIsDisplayed().performClick()
+        await { state.message == null }
+        ui.onAllNodes(sheet and hasText(rejectedPort)).assertCountEquals(0)
+        ui.onAllNodes(isDialog()).assertCountEquals(1)
+        ui.onNode(sheet and hasText("上传限制")).performScrollTo().assertIsDisplayed()
+    }
+
     private fun assertPendingPanel() {
         ui.onAllNodes(isDialog()).assertCountEquals(1)
         ui.onNode(sheet and hasText("未导出的文件（2）")).assertIsDisplayed()
@@ -1479,17 +1521,26 @@ class QuickTransferTest {
                     checkNoQrWhileVisible(hasTestTag("copy-address"), ::assertLoopbackCard)
                     screenshot("compose")
                 }
+                val previousFiles = state.files
                 step(Phase.VISITOR_SCREEN) {
-                    val previousFiles = state.files
                     ui.onNodeWithTag("visitor-settings").performClick()
                     ui.onNodeWithText("上传限制").assertIsDisplayed()
                     screenshot("visitor")
+                }
+                step(Phase.FEEDBACK_SCREEN) { checkSettingsFeedback() }
+                step(Phase.FEEDBACK_DISMISS) {
+                    dismissSettingsFeedback()
                     InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    captureStep(CaptureStep.NO_REPLAY)
+                    ui.onAllNodes(isDialog()).assertCountEquals(0)
                     ui.onNodeWithText("停止共享").assertIsEnabled()
+                    check(state.message == null)
+                    ui.onAllNodes(hasAnyAncestor(hasTestTag("desk-snackbar")) and
+                        SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)).assertCountEquals(0)
                     check(state.running && state.files == previousFiles && state.host == "127.0.0.1" && !state.autoHost)
                 }
                 checkImportCancellation()
-                // Copy only after all three captures, never capture the clipboard overlay.
+                // Copy only after all first-cycle captures, never capture the clipboard overlay.
                 step(Phase.LOOPBACK_UI) { copyLoopbackAddress() }
                 checkVisitorAccess()
             }

@@ -279,7 +279,7 @@ private fun Messages(state: DeskState, actions: DeskActions) {
             }
         }
     }
-    state.message?.let { Hint(it) }
+    if (LocalSheetNotice.current == null) state.message?.let { Hint(it) }
     OutlinedTextField(draft, { draft = it }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "消息内容" },
         maxLines = 4, shape = FieldShape, placeholder = { Text("输入消息") })
     DeskButton("发送", Modifier.fillMaxWidth(), enabled = draft.isNotBlank() && !state.busy) {
