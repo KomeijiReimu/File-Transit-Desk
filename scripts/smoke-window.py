@@ -437,8 +437,11 @@ BUTTON_HIT = '''button => {
 
 def probe_start_button(button):
     # Trial checks stability and pointer actionability without dispatching a click.
+    before = time.perf_counter_ns()
     button.click(trial=True, timeout=5000)
+    returned = time.perf_counter_ns()
     require(button.evaluate(BUTTON_HIT, timeout=5000), 'Start sharing button is not actionable in the visible WebView2.')
+    return before, returned, time.perf_counter_ns()
 
 
 def record(output, evidence, label, dimensions):
@@ -716,6 +719,108 @@ def exercise_first_run(exe, root, output, playwright, evidence):
     print('Portable default, stopped home without account setup and remembered cold restart passed.')
 
 
+WATCH_SETTINGS = '''button => {
+    const p = {};
+    button.addEventListener('click', event => {
+        if (!event.isTrusted) return;
+        p.click = performance.now();
+        p.focused = document.hasFocus();
+        function inspect() {
+            const heading = document.querySelector('dialog.hd-settings[open] header h2');
+            if (document.visibilityState === 'visible' && heading?.textContent === '设置' &&
+                heading.checkVisibility({opacityProperty: true, visibilityProperty: true})) {
+                const r = heading.getBoundingClientRect();
+                if (heading.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2))) {
+                    p.dialog = performance.now();
+                    return;
+                }
+            }
+            if (performance.now() - p.click < 3000) requestAnimationFrame(inspect);
+        }
+        requestAnimationFrame(inspect);
+    }, {capture: true, once: true});
+    return p;
+}'''
+
+
+def measure_settings_clicks(proc, pair, state, page, output, evidence):
+    main, tray = pair
+    user.GetForegroundWindow.restype = W.HWND  # Compare only; never inspect another window.
+    report = evidence['settingsClicks']
+    report.update(status='incomplete', pairs=[], measurement=(
+        'CDP clicks, not physical system input. Status complete means only that three pairs were collected. '
+        'foregroundCDP requires foreground before click and after dialog plus document focus at click; otherwise foreground is unconfirmed. '
+        'Warm: before tray post; stable: before center probe. To trusted click handler and first rAF '
+        'with visible hit-tested dialog heading, not display paint. Includes driver overhead; '
+        'host/browser clock alignment estimated by midpoint, half RTT reported per observation.'))
+    unexpected = []
+
+    def observe(request):
+        if request.is_navigation_request() or request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            unexpected.append(True)
+
+    page.on('request', observe)
+    try:
+        settings = page.get_by_role('button', name='设置', exact=True).element_handle(timeout=3000)
+        dialog = page.get_by_role('dialog', name='设置', exact=True)
+        center = '''button => {
+            if (!(''' + BUTTON_HIT + ''')(button)) return null;
+            const r = button.getBoundingClientRect();
+            return [r.x + r.width/2, r.y + r.height/2];
+        }'''
+        for _ in range(3):
+            samples = {}
+            report['pairs'].append(samples)
+            for mode in ('warm', 'stable'):
+                sample = samples[mode] = {'stage': 'prepare', 'foregroundCDP': False}
+                require(state('visible') and settings.evaluate(center), 'Settings button unavailable before sampling.')
+                probe = settings.evaluate_handle(WATCH_SETTINGS)
+                if mode == 'warm':
+                    post(proc, main, WM_CLOSE)
+                    wait_for(proc, lambda: state('hidden'), 'hide before settings click', timeout=3)
+                else:
+                    time.sleep(0.25)  # Let cancellation settle outside the stable observation.
+                sample['stage'] = 'center'
+                started = time.perf_counter_ns()
+                if mode == 'warm':
+                    post(proc, tray, *TRAY_CLICK)
+                point = wait_for(proc, lambda: user.IsWindowVisible(main) and not user.IsIconic(main)
+                                 and settings.evaluate(center), 'settings center hit', timeout=3, interval=0.005)
+                sample.update(stage='click', foregroundBeforeClick=user.GetForegroundWindow() == main)
+                page.mouse.click(*point)
+                require(probe.evaluate('p => p.click !== undefined'), 'No trusted settings click observed.')
+                sample.update(stage='dialog', trusted=True)
+                page.wait_for_function('p => !!p.dialog', arg=probe, timeout=3500)
+                # Synchronize after the event so neither calibration nor driver return latency
+                # is counted as time spent waiting for the click or the dialog.
+                before = time.perf_counter_ns()
+                times = probe.evaluate('p => ({...p, now: performance.now()})')
+                after = time.perf_counter_ns()
+                offset = ((before - started) + (after - before) / 2) / 1e6 - times['now']
+                sample.update(stage='cancel', foregroundAfterDialog=user.GetForegroundWindow() == main,
+                              documentFocusedAtClick=times['focused'], clockHalfRttMs=round((after - before) / 2e6, 3),
+                              trustedClickMs=round(offset + times['click'], 3), dialogVisibleMs=round(offset + times['dialog'], 3),
+                              clickToDialogMs=round(times['dialog'] - times['click'], 3))
+                sample['foregroundCDP'] = (sample['foregroundBeforeClick'] and sample['foregroundAfterDialog']
+                                           and sample['documentFocusedAtClick'])
+                probe.dispose()
+                dialog.get_by_role('button', name='取消', exact=True).click(timeout=3000)
+                dialog.wait_for(state='detached', timeout=3000)
+                require(state('visible') and settings.evaluate(center) and start_button(page).evaluate(BUTTON_HIT, timeout=3000)
+                        and not unexpected, 'Settings cancellation did not preserve the stopped control page.')
+                sample['stage'] = 'complete'
+        settings.dispose()
+        report['status'] = 'complete'
+    except (Exception, SystemExit) as exc:
+        # Defer only this additional observation's failure until the independent
+        # profiles finish. Never print Playwright errors containing page details.
+        report.update(status='failed', errorType=type(exc).__name__)
+    finally:
+        page.remove_listener('request', observe)
+        (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+        print('Settings clicks:', json.dumps(report), flush=True)
+
+
 def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
     started = time.monotonic()
     pair = wait_for(proc, lambda: windows(proc), 'native control and tray HWNDs', 45)
@@ -786,6 +891,8 @@ def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
         quit_from_tray(proc, pair)
         return evidence
 
+    if render:
+        evidence['settingsClicks'] = {'status': 'not measured'}
     check('launch')
     original = evidence['webview2']['launch']['framePixels']
     if render:
@@ -812,7 +919,7 @@ def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
         require(owned(proc, main), 'Control HWND lost during warm restore.')
         return user.IsWindowVisible(main) and not user.IsIconic(main)
 
-    samples, dom_hits, actionable = [], [], []
+    samples, dom_hits, actionable, costs = [], [], [], []
     button = start_button(page) if render else None
     # Resolve once before the timed cycles. ElementHandle.evaluate does not auto-scroll,
     # re-resolve a locator, wait for stability or synthesize input.
@@ -832,8 +939,10 @@ def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
             wait_for(proc, lambda: handle.evaluate(BUTTON_HIT), 'visible DOM button center hit',
                      timeout=5, interval=0.005)
             dom_ready = time.perf_counter_ns()
-            probe_start_button(button)
-            actionable.append(round((time.perf_counter_ns() - started) / 1_000_000, 3))
+            before, returned, evaluated = probe_start_button(button)
+            actionable.append(round((evaluated - started) / 1_000_000, 3))
+            costs.append({'trialMs': round((returned - before) / 1e6, 3),
+                          'evaluateMs': round((evaluated - returned) / 1e6, 3)})
             dom_hits.append(round((dom_ready - started) / 1_000_000, 3))
             evidence['warmDomHit'] = {
                 'measurement': 'Tray click to first observed visible enabled DOM center hit after HWND ready; includes polling and driver round trips, not trial or first paint',
@@ -842,6 +951,7 @@ def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
             evidence['warmActionable'] = {
                 'measurement': 'Tray click to WebView2 start button trial and center hit test, including probe overhead; no click or screenshot',
                 'samplesMs': actionable, 'p50Ms': median(actionable), 'maxMs': max(actionable),
+                'probeCosts': costs,
             }
         samples.append(round((hwnd_ready - started) / 1_000_000, 3))
         evidence['warmRestore'] = {
@@ -900,6 +1010,8 @@ def exercise(proc, launch, profile, output, playwright, *, menu_evidence=None):
             label = f'emulated-{width}x{height}'
             render(output, label, (width, height, 1))
         check('restored')
+        # Last operation on this disposable renderer; later checks launch fresh profiles.
+        measure_settings_clicks(proc, pair, state, page, output, evidence)
     quit_from_tray(proc, pair)
     return evidence
 
@@ -1549,6 +1661,8 @@ def main():
             measure_loopback(exe, Path(root) / 'interaction', output, pw, evidence)
         # Keep all independent evidence even if the runner's menu provider is unavailable.
         run_window(Path(root) / 'menu', menu_evidence=evidence)
+        if args.render:
+            require(evidence['settingsClicks']['status'] == 'complete', 'Incomplete settings click observations.')
     print(f'{variant}: native HWND reuse and tray quit passed.')
 
 
