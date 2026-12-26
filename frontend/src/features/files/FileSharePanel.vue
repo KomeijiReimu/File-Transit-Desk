@@ -112,10 +112,10 @@ async function copy(url: string) {
     <template v-if="results.length">
       <p role="status">已创建 {{ results.length }} 个链接。关闭或离开前请复制，之后无法再次查看。</p>
       <ul>
-        <li v-for="item in results" :key="item.url">
-          <span>{{ item.name }}</span>
+        <li v-for="(item, index) in results" :key="item.url">
+          <span :id="`share-result-${index}`">{{ item.name }}</span>
           <input type="text" readonly :value="item.url" :aria-label="`${item.name} 的${title}`" :aria-describedby="localOnly ? 'share-local-address' : undefined" />
-          <button type="button" class="ghost-btn" :aria-description="item.name" @click="copy(item.url)">{{ copied === item.url ? '已复制' : '复制链接' }}</button>
+          <button type="button" class="ghost-btn" :aria-describedby="localOnly ? `share-result-${index} share-local-address` : `share-result-${index}`" @click="copy(item.url)">{{ copied === item.url ? '已复制' : '复制链接' }}</button>
         </li>
       </ul>
       <p v-if="copied === 'failed'" role="alert">复制失败，请手动复制链接。</p>

@@ -4,7 +4,7 @@ export function isLoopbackAddress(address: string): boolean {
   try {
     const { protocol, hostname } = new URL(address)
     if (protocol !== 'http:' && protocol !== 'https:') return false
-    return /^localhost\.?$/.test(hostname) || /^127(?:\.\d{1,3}){3}$/.test(hostname)
+    return /(?:^|\.)localhost\.?$/.test(hostname) || /^127(?:\.\d{1,3}){3}$/.test(hostname)
       || hostname === '[::1]' || /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/.test(hostname)
   } catch {
     return false

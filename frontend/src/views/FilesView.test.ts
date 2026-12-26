@@ -191,6 +191,8 @@ describe('FilesView file actions', () => {
     expect(panel.find('form').exists()).toBe(false)
     expect(panel.get('#share-local-address').text()).toBe(notice)
     expect(panel.get('input[readonly]').element).toHaveProperty('value', `${local}/share/token-one`)
+    const ids = panel.get('li button').attributes('aria-describedby')?.match(/\S+/g) ?? []
+    expect(ids.map(id => panel.get(`#${id}`).text())).toEqual(['note.txt', notice])
     wrapper.unmount()
   })
 
@@ -712,6 +714,8 @@ describe('FilesView file actions', () => {
     await flushPromises()
     expect(viewMocks.createToken.mock.calls.map(([payload]) => payload.path)).toEqual(['project/one', 'project/two', 'project/two'])
     expect(wrapper.findAll('input[readonly]')).toHaveLength(2)
+    const copyButtons = wrapper.findAll('.file-share-panel li button')
+    expect(copyButtons.map(button => wrapper.get(`#${button.attributes('aria-describedby')}`).text())).toEqual(['one', 'two'])
     viewMocks.authState!.admin = false
     await flushPromises()
     expect(wrapper.find('.file-share-panel').exists()).toBe(false)

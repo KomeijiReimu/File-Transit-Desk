@@ -54,6 +54,8 @@ describe('分享创建结果', () => {
     vi.stubEnv('VITE_PUBLIC_SHARE_ORIGIN', address)
     const alternatives = [
       { origin: 'http://localhost:5111', label: '本机域名', local: true },
+      { origin: 'http://desk.localhost:5111', label: '本机子域', local: true },
+      { origin: 'https://notlocalhost.example', label: '其他主机', local: false },
       { origin: 'http://[::1]:5111', label: 'IPv6 地址', local: true },
       { origin: 'http://[::ffff:127.0.0.1]:5111', label: '映射地址', local: true },
       { origin: 'https://127.example.com:5111', label: '其他域名', local: false },
@@ -66,6 +68,9 @@ describe('分享创建结果', () => {
     const created = wrapper.get('.created-link')
     expect(created.get<HTMLInputElement>('input[aria-label="分享链接"]').element.value).toBe(`${address}/share/sample`)
     expect(created.find('#created-local-address').exists()).toBe(local)
+    expect(created.get('button').attributes('aria-describedby')).toBe(
+      local ? 'created-link-label created-local-address' : 'created-link-label',
+    )
     if (local) expect(created.get('#created-local-address').text()).toBe('这个地址只能在本机打开。')
     for (const candidate of alternatives) {
       const input = created.get<HTMLInputElement>(`details input[aria-label="${candidate.label}"]`)
@@ -251,7 +256,9 @@ describe('分享目标路径', () => {
     await wrapper.get('.token-create-form').trigger('submit')
     await flushPromises()
     for (const row of wrapper.findAll('.created-link .share-link-row')) {
-      expect(row.get(`#${row.get('button').attributes('aria-describedby')}`).text()).not.toBe('')
+      const ids = row.get('button').attributes('aria-describedby')?.match(/\S+/g) ?? []
+      expect(ids.length).toBeGreaterThan(0)
+      for (const id of ids) expect(row.get(`#${id}`).text()).not.toBe('')
     }
     expect(wrapper.get<HTMLInputElement>('.share-link-input').element.value).toContain('/share/sample')
     await wrapper.get('.created-link button').trigger('click')
