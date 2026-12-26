@@ -179,18 +179,22 @@ func (p storagePlan) selectRoot(path string, migrate bool) (string, error) {
 	if err != nil && !os.IsNotExist(err) {
 		return "", fmt.Errorf("无法打开数据目录，请检查访问权限：%w", err)
 	}
+	needsData := p.Existing || p.Root != "" || p.Problem != ""
 	if migrate {
 		if len(entries) != 0 {
-			return "", errors.New("复制需要空目录。要使用这里已有的数据，请关闭复制选项。")
+			return "", errors.New("这个文件夹不为空，请选择空文件夹迁移数据。")
 		}
 		if err := copyStorage(source, root); err != nil {
 			return "", err
 		}
 	} else if len(entries) != 0 {
 		if !hasStorage(root) {
+			if needsData {
+				return "", errors.New("这里已有其他文件，未找到原数据。请选择原数据目录。")
+			}
 			return "", errors.New("这里已有其他文件，请选择空目录或原数据目录。")
 		}
-	} else if p.Existing || p.Root != "" || p.Problem != "" {
+	} else if needsData {
 		return "", errors.New("这里没有原数据。请选择原数据目录，或将原数据复制到这里。")
 	}
 	if err := os.MkdirAll(filepath.Join(root, "private"), 0700); err != nil {

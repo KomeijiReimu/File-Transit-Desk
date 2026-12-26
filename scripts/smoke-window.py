@@ -561,6 +561,89 @@ def check_no_auth_setup(page):
             'Unexpected account or password setup.')
 
 
+def check_storage_move(page, origin, source, destination, marker, evidence):
+    # Drive the normal settings dialog, not the headless upgrade API. No shared listener.
+    result = evidence['storageMove'] = {}
+    inbox = source / 'desk-inbox'
+    require(inbox.resolve(strict=True) == inbox and not any(inbox.iterdir()), 'Expected an empty portable inbox.')
+    item = inbox / f'move-{uuid4().hex}.txt'
+    payload = b'Portable inbox before relocation.\n'
+    with item.open('xb') as handle:
+        handle.write(payload)
+    page.get_by_role('button', name='设置', exact=True).click(timeout=5000)
+    settings = page.get_by_role('dialog', name='设置', exact=True)
+    limits = settings.get_by_role('button', name='上传限制', exact=True)
+    location = settings.get_by_role('button', name='数据位置', exact=True)
+    move = settings.get_by_role('button', name='迁移数据', exact=True)
+    field = settings.get_by_role('spinbutton', name='单个文件大小（MB）', exact=True)
+    limits.click(timeout=5000)
+    previous = field.input_value(timeout=5000)
+    require(int(previous) > 1, 'Unexpected single file limit.')
+    field.fill('1')
+    location.click(timeout=5000)
+    require(move.is_disabled() and Path(settings.locator('p.hd-path').inner_text()) == source,
+            'Migration available with an unsaved draft or unexpected source.')
+    limits.click()
+    require(field.input_value() == '1', 'Settings draft was lost.')
+    field.fill(previous)
+    location.click()
+    require(move.is_enabled(), 'Migration unavailable after reverting a draft.')
+    result['draftProtected'] = True
+    limits.click()
+    field.fill('1')
+    settings.get_by_role('button', name='保存设置', exact=True).click(timeout=5000)
+    settings.wait_for(state='hidden', timeout=15000)
+    page.get_by_role('button', name='设置', exact=True).click(timeout=5000)
+    location.click(timeout=5000)
+    move.click(timeout=5000)
+    dialog = page.get_by_role('dialog', name='迁移数据', exact=True)
+    path = dialog.get_by_role('textbox', name='数据文件夹', exact=True)
+    submit = dialog.get_by_role('button', name='复制并迁移', exact=True)
+    occupied = destination.with_name('occupied')
+    occupied.mkdir()
+    (occupied / 'keep').write_bytes(payload)
+    destination.mkdir()
+    require(not any(destination.iterdir()), 'Expected an empty migration destination.')
+    original = marker.read_bytes()
+    for target in (occupied, destination):
+        path.fill(str(target), timeout=5000)
+        with page.expect_response(lambda r: r.url == origin + '/control/api/storage' and r.request.method == 'POST',
+                                  timeout=15000) as response:
+            submit.click(timeout=5000)
+        reply = response.value
+        require(reply.request.post_data_json == {'path': str(target), 'migrate': True}, 'Wrong migration request.')
+        if target == occupied:
+            dialog.get_by_role('alert').filter(has_text='请选择空文件夹').wait_for(timeout=5000)
+            require(reply.status == 409 and marker.read_bytes() == original and (occupied / 'keep').read_bytes() == payload
+                    and not (occupied / 'private').exists() and item.read_bytes() == payload, 'Occupied folder changed.')
+            result['occupiedRejected'] = True
+        else:
+            require(reply.status == 200 and reply.json().get('ok') is True, 'Storage migration not acknowledged.')
+    dialog.wait_for(state='hidden', timeout=15000)
+    start_button(page).wait_for(state='visible', timeout=15000)
+    copied = destination / 'desk-inbox' / item.name
+    require(item.read_bytes() == copied.read_bytes() == payload and not item.samefile(copied), 'Inbox copy mismatch.')
+    result.update(inboxCopied=True, sourceRetained=True)
+    return item.name
+
+
+def check_migrated_restart(page, data, filename, evidence):
+    page.get_by_role('button', name='设置', exact=True).click(timeout=5000)
+    settings = page.get_by_role('dialog', name='设置', exact=True)
+    settings.get_by_role('button', name='数据位置', exact=True).click(timeout=5000)
+    require(Path(settings.locator('p.hd-path').inner_text()) == data, 'Unexpected data folder after restart.')
+    settings.get_by_role('button', name='上传限制', exact=True).click()
+    require(settings.get_by_role('spinbutton', name='单个文件大小（MB）', exact=True).input_value() == '1',
+            'Saved upload limit missing after migration.')
+    settings.get_by_role('button', name='取消', exact=True).click()
+    page.get_by_role('group', name='文件与传输', exact=True).get_by_role('button', name='收件箱', exact=True).click()
+    dialog = page.get_by_role('dialog', name='收件箱', exact=True)
+    dialog.get_by_role('listitem').get_by_text(filename, exact=True).wait_for(timeout=5000)
+    require(Path(dialog.locator('p.hd-path').inner_text()) == data / 'desk-inbox', 'Still using previous inbox.')
+    dialog.get_by_role('button', name='关闭', exact=True).click()
+    evidence['storageMove'].update(coldRestart=True, settingsRetained=True, newInboxRow=True)
+
+
 def exercise_first_run(exe, root, output, playwright, evidence):
     # Never let discovery use the staged binary's directory or the runner's real profile.
     install, roaming, local, scratch = (root / name for name in ('install', 'roaming', 'local', 'temp'))
@@ -572,8 +655,11 @@ def exercise_first_run(exe, root, output, playwright, evidence):
     data = install / 'data'
     marker = install / '.file-transit-desk.json'
     remembered = None
-    for first in (True, False):
-        label = 'first-run' if first else 'portable-restart'
+    moved = root / '迁移 资料'
+    for label in ('first-run', 'portable-restart', 'migrated-restart'):
+        first = label == 'first-run'
+        migrated = label == 'migrated-restart'
+        active = moved if migrated else data
         print(f'Checking without -data: {label}', flush=True)
         proc = subprocess.Popen([copy], cwd=install, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -587,7 +673,7 @@ def exercise_first_run(exe, root, output, playwright, evidence):
                         'Expected one isolated setup profile.')
                 profile = profiles[0]
             else:
-                profile = data / 'private' / 'WebView2'
+                profile = active / 'private' / 'WebView2'
             page, render = connect_renderer(proc, profile, playwright, origin, evidence)
             if first:
                 dialog = page.get_by_role('dialog', name='选择数据位置', exact=True)
@@ -608,16 +694,25 @@ def exercise_first_run(exe, root, output, playwright, evidence):
                     and control_origin(proc) == origin and windows(proc) == pair,
                     'Expected a stopped home screen on the original control HWND.')
             saved = json.loads(marker.read_text(encoding='utf-8'))
-            location = json.loads((data / 'private' / '.storage.json').read_text(encoding='utf-8'))
-            require(saved['path'] == 'data' and Path(location['path']) == data
+            location = json.loads((active / 'private' / '.storage.json').read_text(encoding='utf-8'))
+            require(Path(saved['path']) == (moved if migrated else Path('data')) and Path(location['path']) == active
                     and saved['id'] == location['id'] and re.fullmatch('[0-9a-f]{32}', saved['id'])
-                    and (first or remembered == saved), 'Portable location was not preserved.')
+                    and (first or remembered == saved), 'Data location was not preserved.')
             remembered = saved
+            if label == 'portable-restart':
+                filename = check_storage_move(page, origin, data, moved, marker, evidence)
+                remembered = json.loads(marker.read_text(encoding='utf-8'))
+                require(Path(remembered['path']) == moved and remembered['id'] != saved['id']
+                        and windows(proc) == pair and control_origin(proc) == origin, 'Unexpected migration identity.')
+            if migrated:
+                check_migrated_restart(page, moved, filename, evidence)
             quit_from_tray(proc, pair)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+    print('Storage move:', json.dumps(evidence['storageMove']), flush=True)
     print('Portable default, stopped home without account setup and remembered cold restart passed.')
 
 

@@ -46,6 +46,19 @@ func storageSandbox(t *testing.T) (dir, base string) {
 	return dir, base
 }
 
+func TestStorageChoiceGuidance(t *testing.T) {
+	dir, _ := storageSandbox(t)
+	storageFile(t, filepath.Join(dir, "keep.txt"), "unrelated")
+	for _, p := range []storagePlan{{Existing: true}, {Root: dir + "-old"}, {Problem: "offline"}} {
+		if _, err := p.selectRoot(dir, false); err == nil || strings.Contains(err.Error(), "空目录") || !strings.Contains(err.Error(), "请选择原数据目录") {
+			t.Fatalf("recovery should require existing data: %v", err)
+		}
+	}
+	if _, err := (storagePlan{}).selectRoot(dir, false); err == nil || !strings.Contains(err.Error(), "空目录") {
+		t.Fatalf("first launch should offer an empty directory: %v", err)
+	}
+}
+
 func TestStorageDiscovery(t *testing.T) {
 	dir, base := storageSandbox(t)
 	p, err := storageAt(dir, base, true)

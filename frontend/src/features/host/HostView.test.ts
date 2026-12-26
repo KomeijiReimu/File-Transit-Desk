@@ -309,6 +309,139 @@ describe('本机控制中心', () => {
     expect(requests('start')).toHaveLength(0)
   })
 
+  describe('设置中的数据迁移', () => {
+    async function migrationDisabled(expected: boolean) {
+      await click('数据位置')
+      const migrate = button('迁移数据', dialog('设置'))
+      expect(migrate.element.disabled).toBe(expected)
+      expect(dialog('设置').text().includes('请先保存或取消修改，再迁移数据。')).toBe(expected)
+    }
+
+    it('修改端口后禁止迁移，保留各页输入；恢复全部改动后可进入迁移', async () => {
+      state.settings.autoHost = false
+      await openDesk()
+      await click('设置')
+      await field('端口').setValue('18080')
+      await migrationDisabled(true)
+      button('迁移数据').element.click()
+      await flushPromises()
+      await click('上传限制')
+      await field('每次上传总量（MB）').setValue('256')
+      await field('单个文件大小（MB）').setValue('80')
+      await click('网络')
+      expect(field('端口').element.value).toBe('18080')
+      await field('端口').setValue('17878')
+      await migrationDisabled(true)
+      await click('上传限制')
+      expect(field('每次上传总量（MB）').element.value).toBe('256')
+      await field('每次上传总量（MB）').setValue('128')
+      await migrationDisabled(true)
+      await click('上传限制')
+      await field('单个文件大小（MB）').setValue('64')
+      await click('网络')
+      await field('本机 IP 地址').setValue('127.0.0.1')
+      await migrationDisabled(true)
+      await click('网络')
+      await field('本机 IP 地址').setValue(` ${state.settings.host} `)
+      await migrationDisabled(false)
+      await click('迁移数据')
+      expect(button('复制并迁移', dialog('迁移数据')).exists()).toBe(true)
+      expect(requests('storage')).toHaveLength(1)
+      expect(requests('save')).toHaveLength(0)
+    })
+
+    it('访问方式、访客消息和新密码分别保护草稿；切回原配置可解除限制', async () => {
+      state.settings.access = 'password'
+      await openDesk()
+      await click('设置')
+      await click('访问方式')
+      await field('访问密码').setValue('new-password')
+      await migrationDisabled(true)
+      await click('访问方式')
+      expect(field('访问密码').element.value).toBe('new-password')
+      await field('访问密码').setValue('')
+      await migrationDisabled(false)
+      await click('访问方式')
+      await press(toggle('允许访客发送消息'))
+      await migrationDisabled(true)
+      await click('访问方式')
+      await press(toggle('允许访客发送消息'))
+      await migrationDisabled(false)
+      await click('访问方式')
+      await press(radio('无需密码'))
+      await migrationDisabled(true)
+      await click('访问方式')
+      await press(radio('账号登录'))
+      await migrationDisabled(true)
+      await click('访问方式')
+      await press(radio('访问密码'))
+      await migrationDisabled(false)
+    })
+
+    it('账号策略、账号名和密码以实际保存的值为准，访客密码清空不算修改', async () => {
+      state.settings = { ...server, registrationEnabled: true, remoteAdmin: true, totpConfigured: true }
+      state.adminConfigured = state.guestEnabled = true
+      await openDesk()
+      await click('设置')
+      await migrationDisabled(false)
+      for (const name of ['允许注册', '新账号需要审批', '允许浏览器登录管理员账号', '允许使用动态验证码', '允许访客访问']) {
+        await click('访问方式')
+        await press(toggle(name))
+        await migrationDisabled(true)
+        await click('访问方式')
+        await press(toggle(name))
+        await migrationDisabled(false)
+      }
+      for (const name of ['管理员账号', '管理员密码', '访客密码']) {
+        await click('访问方式')
+        await field(name).setValue('changed')
+        await migrationDisabled(true)
+        await click('访问方式')
+        await field(name).setValue(name === '管理员账号' ? ` ${server.username} ` : '')
+        await migrationDisabled(false)
+      }
+    })
+
+    it('默认端口、系统即时开关与外部轮询不算修改；自动选网忽略隐藏的手动地址', async () => {
+      state.settings.port = 0
+      await openDesk()
+      await click('设置')
+      expect(field('端口').element.value).toBe('17878')
+      await migrationDisabled(false)
+      await click('系统')
+      await press(toggle('登录系统时打开文件传输台'))
+      expect(requests('autostart')).toHaveLength(1)
+      state.settings.port = 18080
+      state.settings.visitorChat = true
+      await poll()
+      await migrationDisabled(false)
+      await click('网络')
+      await press(toggle('自动选择网络'))
+      await migrationDisabled(true)
+      await click('网络')
+      await field('本机 IP 地址').setValue('127.0.0.1')
+      await press(toggle('自动选择网络'))
+      await migrationDisabled(false)
+    })
+
+    it('共享中保留停止提示，启动参数指定位置时不显示迁移按钮', async () => {
+      state.running = true
+      await openDesk()
+      await click('设置')
+      await click('数据位置')
+      expect(button('迁移数据').element.disabled).toBe(true)
+      expect(dialog('设置').text()).toContain('请先停止共享，再迁移数据。')
+      wrapper.unmount()
+      storage.fixed = true
+      state.running = false
+      await openDesk()
+      await click('设置')
+      await click('数据位置')
+      expect(dialog('设置').text()).toContain('数据位置已由启动参数指定。')
+      expect(dialog('设置').text()).not.toContain('迁移数据')
+    })
+  })
+
   it('已选数据位置即使有既有数据也不重复询问；无需密码一键启动，只生成主地址二维码', async () => {
     storage.existing = true
     await openDesk()

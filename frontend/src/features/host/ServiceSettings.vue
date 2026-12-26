@@ -35,6 +35,25 @@ const ips = computed(() => [...new Set([...(props.state.interfaces ?? []), '127.
 const hasPassword = computed(() => props.state.settings.access === 'password')
 const canUpload = computed(() => props.settings.resources.some(item => item.type === 'directory' && !item.disabled && item.allowUpload))
 const policy = ref(policyFrom(props.settings))
+// Opening the storage panel discards this form. Compare the editable values
+// with the opening snapshot, not live polls or immediately applied OS options.
+const initial = { ...props.settings, guestEnabled: props.state.guestEnabled }
+const unsaved = computed(() => {
+  if (props.settings.access !== initial.access || auto.value !== initial.autoHost
+    || (!auto.value && host.value.trim() !== initial.host.trim()) || port.value !== (initial.port || 17878)
+    || total.value !== initial.uploadMaxMB || file.value !== initial.uploadMaxFileMB) return true
+
+  const draft = policy.value
+  if (initial.access !== 'accounts') {
+    return !!draft.visitorChat !== !!initial.visitorChat || (initial.access === 'password' && !!accessPassword.value)
+  }
+  return !!draft.registrationEnabled !== !!initial.registrationEnabled
+    || !!draft.registrationApprovalRequired !== !!initial.registrationApprovalRequired
+    || !!draft.remoteAdmin !== !!initial.remoteAdmin
+    || (!!draft.remoteAdmin && (username.value.trim() !== (initial.username || 'admin').trim() || !!password.value))
+    || (!!initial.totpConfigured && !!draft.totpEnabled !== !!initial.totpEnabled)
+    || guest.value !== initial.guestEnabled || (guest.value && !!guestPassword.value)
+})
 const impact = computed(() => {
   const live = props.state.settings
   const restart = live.access === 'accounts' || live.access !== props.settings.access || accessPassword.value
@@ -207,8 +226,11 @@ function submit() {
           <p class="hd-path">{{ storage?.root }}</p>
           <p v-if="storage?.fixed" class="hd-tip">数据位置已由启动参数指定。</p>
           <template v-else>
-            <p class="hd-tip">{{ state.running ? '请先停止共享，再迁移数据。' : '迁移前请先保存其他设置。' }}</p>
-            <button class="hd-button" type="button" :disabled="state.running" @click="emit('storage')">迁移数据</button>
+            <p v-if="state.running || unsaved" id="hd-migration-hint" class="hd-tip">
+              {{ state.running ? '请先停止共享，再迁移数据。' : '请先保存或取消修改，再迁移数据。' }}
+            </p>
+            <button class="hd-button" type="button" :disabled="state.running || unsaved"
+              :aria-describedby="state.running || unsaved ? 'hd-migration-hint' : undefined" @click="emit('storage')">迁移数据</button>
           </template>
         </template>
         <template v-else>
