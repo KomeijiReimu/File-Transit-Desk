@@ -7,12 +7,72 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 
 private const val CHANNEL = "transfers"
 private const val NOTIFICATION = 1
 private const val STOP = "desk.transit.STOP"
 private const val FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+private const val TITLE = "文件传输台"
+private const val STOP_IMPORT = "停止共享时会尝试取消当前导入"
+
+private fun DeskState.importNotice(compact: Boolean = false): String? {
+    if (!ready || stopping || starting) return null
+    return when (importProgress?.phase) {
+        ImportPhase.Preparing, ImportPhase.Copying -> when {
+            !running -> "正在导入"
+            compact -> "停止可能取消导入"
+            else -> STOP_IMPORT
+        }
+        ImportPhase.Cancelling -> "正在取消导入…"
+        ImportPhase.Publishing -> "正在添加到共享文件…"
+        null -> null
+    }
+}
+
+internal data class TransferNotice(val title: String, val text: String)
+
+internal fun DeskState.transferNotice(): TransferNotice {
+    val address = addresses.firstOrNull { it.isNotBlank() }
+    val access = when {
+        host != Loopback -> address ?: "共享已开启"
+        address == null -> "仅本机可访问"
+        else -> "仅本机可访问 · $address"
+    }
+    val status = when {
+        waitingForTransfers -> "正在等待 $active 项传输完成"
+        draining && active > 0 -> "正在停止共享 · $active 项传输未结束"
+        stopping -> "正在停止共享…"
+        active == 0 -> access
+        else -> "$access · $active 项传输中"
+    }
+    return TransferNotice(importNotice() ?: TITLE, status)
+}
+
+internal data class TransferTileInfo(val state: Int, val label: String, val subtitle: String?, val description: String)
+
+internal fun DeskState.transferTileInfo(hasSubtitle: Boolean): TransferTileInfo {
+    val state = when {
+        !ready || stopping || busy || (!running && importing) -> Tile.STATE_UNAVAILABLE
+        running -> Tile.STATE_ACTIVE
+        else -> Tile.STATE_INACTIVE
+    }
+    val notice = importNotice(compact = true)
+    val short = when {
+        starting -> "正在开启"
+        stopping -> "正在停止"
+        !ready -> "状态未知"
+        notice != null -> notice
+        busy -> "正在处理"
+        running -> "轻触停止"
+        host.isBlank() -> "请连接 Wi-Fi"
+        else -> "轻触开启"
+    }
+    val label = if (!hasSubtitle && notice != null) short else TITLE
+    return TransferTileInfo(state, label, short.takeIf { hasSubtitle }, "$TITLE，${importNotice() ?: short}")
+}
 
 class TransferService : Service() {
     private val desk get() = (application as DeskApplication).desk
@@ -46,7 +106,7 @@ class TransferService : Service() {
         val port = intent.getIntExtra("port", 0)
         try {
             notifications.createNotificationChannel(NotificationChannel(CHANNEL, "传输服务", NotificationManager.IMPORTANCE_LOW))
-            val initial = notification("正在开启共享…")
+            val initial = notification(TransferNotice(TITLE, "正在开启共享…"))
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIFICATION, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
@@ -59,37 +119,30 @@ class TransferService : Service() {
         }
         scope.launch {
             desk.start(id, host, port)
-            var previous = ""
+            // Phase changes should not wait for a poll, and byte progress must
+            // neither post new notifications nor reset the polling deadline.
+            val notices = launch {
+                desk.state.map { state ->
+                    if (state.serviceId == id && state.ready && (state.running || state.draining)) state.transferNotice() else null
+                }.distinctUntilChanged().collect { notice ->
+                    if (notice != null) runCatching { notifications.notify(NOTIFICATION, notification(notice)) }
+                }
+            }
             while (isActive) {
                 val state = desk.state.value
                 if (state.serviceId != id || !state.ready || (!state.running && !state.draining)) break
-                val address = state.addresses.firstOrNull { it.isNotBlank() }
-                val access = when {
-                    state.host != Loopback -> address ?: "共享已开启"
-                    address == null -> "仅本机可访问"
-                    else -> "仅本机可访问 · $address"
-                }
-                val status = when {
-                    state.draining && state.active > 0 -> "正在等待 ${state.active} 项传输完成"
-                    state.stopping -> "正在停止共享…"
-                    state.active == 0 -> access
-                    else -> "$access · ${state.active} 项传输中"
-                }
-                if (previous != status) {
-                    runCatching { notifications.notify(NOTIFICATION, notification(status)) }
-                    previous = status
-                }
                 // Tear down immediately after a manual stop instead of leaving
                 // the old notification and service alive until the next tick.
                 withTimeoutOrNull(1500) { desk.state.first { !it.running && !it.draining } }
                 desk.poll(id)
             }
+            notices.cancel()
             shutdown()
         }
         return START_NOT_STICKY
     }
 
-    private fun notification(status: String): Notification {
+    private fun notification(notice: TransferNotice): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), FLAGS)
         // PendingIntent identity excludes extras. Scope Stop by action so an old
         // notification can never be retargeted by FLAG_UPDATE_CURRENT.
@@ -99,8 +152,9 @@ class TransferService : Service() {
                 if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             }
             .setSmallIcon(R.drawable.ic_transfer)
-            .setContentTitle("文件传输台")
-            .setContentText(status)
+            .setContentTitle(notice.title)
+            .setContentText(notice.text)
+            .setStyle(Notification.BigTextStyle().bigText(notice.text))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -137,22 +191,12 @@ class TransferTile : TileService() {
         desk.refresh()
         watcher?.cancel()
         watcher = scope.launch {
-            desk.state.collect { snapshot ->
+            desk.state.map { it.transferTileInfo(Build.VERSION.SDK_INT >= 29) }.distinctUntilChanged().collect { info ->
                 qsTile?.apply {
-                    this.state = when {
-                        !snapshot.ready || snapshot.stopping || snapshot.busy || (!snapshot.running && snapshot.importing) -> Tile.STATE_UNAVAILABLE
-                        snapshot.running -> Tile.STATE_ACTIVE
-                        else -> Tile.STATE_INACTIVE
-                    }
-                    if (Build.VERSION.SDK_INT >= 29) subtitle = when {
-                        snapshot.starting -> "正在开启"
-                        snapshot.stopping -> "正在停止"
-                        !snapshot.ready -> "状态未知"
-                        snapshot.running -> "轻触停止"
-                        snapshot.importing -> "正在导入"
-                        snapshot.host.isBlank() -> "请连接 Wi-Fi"
-                        else -> "轻触开启"
-                    }
+                    state = info.state
+                    label = info.label
+                    contentDescription = info.description
+                    if (Build.VERSION.SDK_INT >= 29) subtitle = info.subtitle
                     updateTile()
                 }
             }

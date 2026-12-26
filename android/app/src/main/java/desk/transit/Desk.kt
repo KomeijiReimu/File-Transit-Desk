@@ -75,6 +75,7 @@ data class DeskState(
     val starting: Boolean = false,
     val running: Boolean = false,
     val draining: Boolean = false,
+    val waitingForTransfers: Boolean = false,
     val active: Int = 0,
     val transfers: List<Transfer> = emptyList(),
     val host: String = "",
@@ -411,6 +412,7 @@ class Desk(private val app: Application) {
         current.update {
             it.withInbox(incoming).copy(
                 ready = true, running = running, draining = stopping, active = root.optInt("active"),
+                waitingForTransfers = root.optBoolean("waitingForTransfers"),
                 starting = it.starting && !running && !stopping,
                 message = if (issue != null) "正在停止共享。$issue" else it.message,
                 transfers = transfers,
@@ -600,6 +602,7 @@ class Desk(private val app: Application) {
         if (owner == null) return@launch
         change(owner, release) {
             dismissLink()
+            if (immediate) current.update { it.copy(waitingForTransfers = false) }
             stopHost(immediate)
         }
         // While alive, TransferService polls the host. After destruction this

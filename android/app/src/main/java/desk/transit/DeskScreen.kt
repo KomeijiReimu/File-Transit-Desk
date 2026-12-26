@@ -164,7 +164,7 @@ fun DeskScreen(state: DeskState, actions: DeskActions) {
             }
             stopping && state.running && !state.stopping -> DeskSheet("停止共享？", dismiss = { stopping = false }) {
                 val copying = state.importProgress?.canCancel == true
-                if (copying) Hint("停止共享时，尚未加入共享的文件会取消导入。")
+                if (copying) Hint("停止共享时会尝试取消当前导入。")
                 if (state.active > 0) {
                     Hint("立即停止会中断 ${state.active} 项传输。")
                     DeskButton("等待传输完成", Modifier.fillMaxWidth(), enabled = !state.busy) {
@@ -245,7 +245,7 @@ private fun ConnectionCard(
         }
         ConnectionScene(address.takeUnless { local })
         val title = when {
-            state.draining && state.active > 0 -> "正在等待传输完成"
+            state.waitingForTransfers -> "正在等待传输完成"
             state.stopping -> "正在停止共享"
             !state.ready -> if (state.error == null) "正在准备共享" else "无法读取共享状态"
             state.starting -> "正在开启共享"
@@ -282,7 +282,7 @@ private fun ConnectionCard(
             Spacer(Modifier.height(5.dp))
         } else {
             val hint = when {
-                state.draining && state.active > 0 -> "所有文件传完后将自动停止共享。"
+                state.draining && state.active > 0 -> "还有 ${state.active} 项传输未结束。"
                 state.stopping || !state.ready || state.starting -> null
                 state.networkHint != null -> state.networkHint
                 sharing -> "请刷新地址，或在网络设置中重新选择。"

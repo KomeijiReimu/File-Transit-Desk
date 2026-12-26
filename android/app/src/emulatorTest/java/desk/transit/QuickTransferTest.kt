@@ -794,8 +794,9 @@ class QuickTransferTest {
 
     private fun cancelDuringDrain() {
         step(Phase.DRAIN) {
-            await { state.draining && !state.busy && state.transfers.any { it.fileName == pausedName && it.canCancel } }
+            await { state.let { s -> s.waitingForTransfers && s.draining && !s.busy && s.transfers.any { it.fileName == pausedName && it.canCancel } } }
             check(!state.running && !state.canStart && !state.canImport && state.serviceId != null)
+            ui.onNodeWithText("正在等待传输完成").assertIsDisplayed()
             ui.onAllNodes(hasText("停止共享") and isEnabled()).assertCountEquals(0)
             ui.onAllNodes(hasText("生成收件链接") and isEnabled()).assertCountEquals(0)
             ui.onNodeWithContentDescription("取消上传：$pausedName").assertIsEnabled().performClick()
@@ -865,14 +866,33 @@ class QuickTransferTest {
         check(lan.copyAccessHint == "导入后，访客就能下载副本。")
         check(lan.copy(running = false, serviceId = null).copyAccessHint == "开启共享后，访客就能下载副本。")
         check(lan.copy(networkHint = "未连接").copyAccessHint.contains("确认地址后开启共享"))
+        val copying = preparing.copy(importProgress = task.copy(phase = ImportPhase.Copying, name = "private.txt", bytes = 4096L))
+        val warning = "停止共享时会尝试取消当前导入"
+        check(preparing.transferNotice() == TransferNotice(warning, "仅本机可访问 · $base · 1 项传输中"))
+        check(copying.transferNotice() == preparing.transferNotice())
+        check(copying.copy(importProgress = null).transferNotice().title == "文件传输台")
+        for (hasSubtitle in listOf(false, true)) {
+            val tile = preparing.transferTileInfo(hasSubtitle)
+            check(tile == copying.transferTileInfo(hasSubtitle) && tile.description == "文件传输台，$warning")
+            if (hasSubtitle) check(tile.label == "文件传输台" && tile.subtitle == "停止可能取消导入")
+            else check(tile.label == "停止可能取消导入" && tile.subtitle == null)
+            val finished = copying.copy(importProgress = null).transferTileInfo(hasSubtitle)
+            check(finished.label == "文件传输台" && finished.description == "文件传输台，轻触停止")
+            val busy = moving.copy(changing = true).transferTileInfo(hasSubtitle)
+            check(busy.state == android.service.quicksettings.Tile.STATE_UNAVAILABLE && busy.description == "文件传输台，正在处理")
+        }
         val claims = MutableStateFlow(importing)
         check(claims.claimImport("previous", ImportPhase.Cancelling) == null)
         check(claims.claimImport(task.id, ImportPhase.Publishing) != null)
         check(claims.value.busy && claims.claimImport(task.id, ImportPhase.Cancelling) == null)
+        check(claims.value.transferNotice().title == "正在添加到共享文件…")
+        check(claims.value.transferTileInfo(true).subtitle == "正在添加到共享文件…")
         claims.value = importing.copy(importProgress = task.copy(phase = ImportPhase.Copying))
         check(claims.claimImport(task.id, ImportPhase.Cancelling) != null)
         check(claims.claimImport(task.id, ImportPhase.Publishing) == null)
         check(claims.claimImport(task.id, ImportPhase.Cancelling) == null)
+        check(claims.value.transferNotice().title == "正在取消导入…")
+        check(claims.value.transferTileInfo(false).label == "正在取消导入…")
         val target = moving.importTarget
         check(moving.copy(active = 0).sameImportTarget(target))
         check(!moving.copy(serviceId = "new").sameImportTarget(target))
@@ -880,6 +900,8 @@ class QuickTransferTest {
         check(!moving.copy(running = false, serviceId = null).sameImportTarget(target))
         val draining = running.copy(running = false, draining = true).releaseIfStopped("old")
         check(draining.serviceId == "old" && draining.canCancelUploads && !draining.canStart)
+        check(draining.copy(active = 1).transferNotice().text == "正在停止共享 · 1 项传输未结束")
+        check(draining.copy(active = 1, waitingForTransfers = true).transferNotice().text == "正在等待 1 项传输完成")
         val stopped = draining.copy(draining = false).releaseIfStopped("old")
         check(stopped.serviceId == null && stopped.canStart)
         val next = stopped.copy(serviceId = "next", starting = true)
@@ -950,6 +972,7 @@ class QuickTransferTest {
     // failure at the publication gate after EOF would not prove cancellation.
     private fun stopWhileImporting() = step(Phase.STOP_IMPORT) {
         val before = state
+        val originalStop = checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent)
         val outbox = File(app.filesDir.canonicalFile, "transit/outbox")
         fun directories() = checkNotNull(outbox.listFiles()).toSet()
         val original = directories()
@@ -960,7 +983,21 @@ class QuickTransferTest {
             await { (directories() - original).singleOrNull()?.resolve(ImportFixtureProvider.NAME)?.length() == 4096L }
             val task = checkNotNull(state.importProgress)
             check(task.phase == ImportPhase.Copying && !task.signal.isCanceled)
-            step(Phase.STOP_NOTIFICATION) { checkNotNull(foreground?.actions?.singleOrNull()?.actionIntent).send() }
+            step(Phase.STOP_NOTIFICATION) {
+                var warnedStop: PendingIntent? = null
+                await {
+                    val notice = foreground ?: return@await false
+                    val action = notice.actions?.singleOrNull() ?: return@await false
+                    if (notice.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() != "停止共享时会尝试取消当前导入" ||
+                        notice.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() != "仅本机可访问 · $base" ||
+                        action.title.toString() != "停止共享" || action.actionIntent != originalStop) return@await false
+                    warnedStop = action.actionIntent
+                    true
+                }
+                val blocked = checkNotNull(state.importProgress)
+                check(blocked.id == task.id && blocked.phase == ImportPhase.Copying && !task.signal.isCanceled)
+                checkNotNull(warnedStop).send()
+            }
             await { task.signal.isCanceled }
         }
         await { !state.importing }
@@ -1407,9 +1444,10 @@ class QuickTransferTest {
             step(Phase.START) {
                 ui.onNodeWithText("开启共享").assertIsEnabled().performClick()
                 await {
-                    val notice = foreground
-                    state.running && !state.busy && notice?.actions?.singleOrNull()?.actionIntent != null &&
-                        notice?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() == "仅本机可访问 · $base"
+                    val notice = foreground ?: return@await false
+                    state.running && !state.busy && notice.actions?.singleOrNull()?.actionIntent != null &&
+                        notice.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == "文件传输台" &&
+                        notice.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() == "仅本机可访问 · $base"
                 }
                 ui.onNodeWithText("共享中").assertIsDisplayed()
                 check(state.addresses == listOf(base))
@@ -1489,6 +1527,7 @@ class QuickTransferTest {
                     awaitStopped()
                     stopStep(StopStep.STARTABLE)
                     check(state.canStart)
+                    check(!state.waitingForTransfers)
                     stopStep(StopStep.UI)
                     ui.onNodeWithText("开启共享").assertIsEnabled()
                     stopStep(StopStep.STATE)
