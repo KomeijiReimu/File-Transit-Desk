@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readdir, readFile } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { guardLoopback } from './desktop.mjs'
 import { accessPassword } from './visitor.mjs'
@@ -18,7 +19,7 @@ export async function connectDesk(page, control, root) {
   assert(!new URL(page.url()).hash)
   assert(state.settings.mode === 'quick' && state.settings.access === 'open' && !state.running)
   assert(state.inbox.startsWith(join(root, 'data') + sep))
-  const desk = { page, api, ...endpoint, inbox: state.inbox, state, issued: 0 }
+  const desk = { page, api, ...endpoint, inbox: state.inbox, outbox: join(root, 'data', 'outbox'), state, issued: 0 }
   page.on('request', request => {
     if (request.url() === `${api}/link`) desk.issued++
   })
@@ -160,18 +161,31 @@ export async function confirmDelivery({ page, inbox }, name) {
 }
 
 export async function confirmImportCopy(desk, item) {
-  const { page, api } = desk
+  const { page, api, outbox } = desk
   const form = dialog(page, '导入文件')
   await form.getByRole('listitem').filter({ hasText: item.name }).waitFor()
+  const before = new Set(await readdir(outbox).catch(error => {
+    if (error.code === 'ENOENT') return []
+    throw error
+  }))
   const matches = entry => entry.id && entry.type === 'file' && entry.name === item.name && entry.allowDownload && !entry.allowUpload
   const [copy, state] = await Promise.all([
     page.waitForResponse(`${api}/import?name=${encodeURIComponent(item.name)}`),
     transition(desk, 'save', button(form, '导入'), next => !next.running && next.settings.access === 'password'
       && next.settings.resources.some(matches)),
   ])
-  assert(copy.ok() && copy.request().method() === 'POST')
+  assert(copy.status() === 200 && copy.request().method() === 'POST')
+  assert(copy.headers()['content-type']?.startsWith('application/json'))
   const saved = state.settings.resources.find(matches)
-  assert(saved.path === (await copy.json()).path)
+  // The UI consumed the import receipt to perform the save. Verify the saved
+  // path against the actual new copy, not a second read of Chromium's body.
+  const added = (await readdir(outbox, { withFileTypes: true })).filter(entry => !before.has(entry.name))
+  assert.equal(added.length, 1)
+  assert(added[0].isDirectory() && added[0].name.startsWith('copy-'))
+  const directory = join(outbox, added[0].name)
+  assert.deepEqual(await readdir(directory), [item.name])
+  assert(saved.path === join(directory, item.name))
+  assert.deepEqual(await readFile(saved.path), item.buffer)
   await form.waitFor({ state: 'hidden' })
   await resource(page, item.name).waitFor()
   return saved.id
