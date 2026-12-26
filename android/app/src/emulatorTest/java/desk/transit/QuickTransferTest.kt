@@ -766,6 +766,25 @@ class QuickTransferTest {
     }
 
     private val pausedName = "paused.txt"
+    private val cancelPaused = hasContentDescription("取消上传：$pausedName")
+    private enum class PauseStep { STATE, IDLE, REGISTERED, TAB, RENDER, SCROLL, UNIQUE, VISIBLE, BUTTON, TOP, RECHECK }
+
+    private fun pauseStep(part: PauseStep) = report.appendText("cycle=$cycle phase=$currentPhase pauseStep=$part\n")
+
+    private fun pausedButton(): SemanticsNodeInteraction {
+        // The transfer row is virtualised on every tab, including during drain.
+        pauseStep(PauseStep.SCROLL)
+        if (ui.onAllNodes(cancelPaused).fetchSemanticsNodes().isEmpty()) {
+            cabinetList().performScrollToNode(cancelPaused)
+        }
+        pauseStep(PauseStep.UNIQUE)
+        ui.onAllNodes(cancelPaused).assertCountEquals(1)
+        val button = ui.onNode(cancelPaused)
+        pauseStep(PauseStep.VISIBLE)
+        button.performScrollTo().assertIsDisplayed()
+        pauseStep(PauseStep.BUTTON)
+        return button.assertIsEnabled().assertHasClickAction()
+    }
 
     private fun addDuringUpload(name: String, upload: String): SharedFile {
         val before = state
@@ -775,9 +794,10 @@ class QuickTransferTest {
         val existing = token(before.files.single().id, "download")
         val ticket = JSONObject(request("$existing/download-lease", byteArrayOf()).decodeToString()).getString("url")
         desk.shareIncoming(name)
-        await { state.canImport && state.files.any { it.name == name } }
-        val added = state.files.single { it.name == name }
-        check(state.sameImportTarget(before.importTarget) && !state.canEdit && state.files.containsAll(before.files))
+        await { state.let { s -> s.canImport && s.files.any { it.name == name } } }
+        val after = state
+        val added = after.files.single { it.name == name }
+        check(after.sameImportTarget(before.importTarget) && !after.canEdit && after.files.containsAll(before.files))
         val visible = JSONArray(request("/api/dirs", cookie = cookie).decodeToString())
         check((0 until visible.length()).any { visible.getJSONObject(it).getString("id") == added.id })
         check(JSONObject(request("$upload/info").decodeToString()).getBoolean("valid"))
@@ -809,8 +829,32 @@ class QuickTransferTest {
             }
         }
         step(Phase.PAUSE_REGISTER) {
-            await { state.running && state.transfers.any { it.fileName == pausedName && it.canCancel && it.total == size.toLong() } }
-            ui.onNodeWithContentDescription("取消上传：$pausedName").assertIsEnabled()
+            fun registered(s: DeskState) = s.running && s.canCancelUploads && s.active == 1 &&
+                s.transfers.any { it.fileName == pausedName && it.canCancel && it.total == size.toLong() }
+            pauseStep(PauseStep.STATE)
+            await(beforeIdle = { pauseStep(PauseStep.IDLE) }) { registered(state) }
+            pauseStep(PauseStep.REGISTERED)
+            val snapshot = state
+            check(registered(snapshot))
+            val uploadId = snapshot.transfers.single { it.fileName == pausedName }.id
+
+            // The StateFlow snapshot can precede the frame inserting the lazy
+            // row. Synchronize on the transfer tab's count, not button enabledness.
+            pauseStep(PauseStep.TAB)
+            val tab = hasText(Folder.Transfers.label) and hasClickAction()
+            cabinetList().performScrollToNode(tab)
+            pauseStep(PauseStep.RENDER)
+            val countedTab = ui.onAllNodes(tab and hasText("1"))
+            ui.waitUntil(timeoutMillis = 3_000) { countedTab.fetchSemanticsNodes().isNotEmpty() }
+            countedTab.assertCountEquals(1)
+            pausedButton()
+            pauseStep(PauseStep.TOP)
+            cabinetList().performScrollToIndex(0)
+            ui.waitForIdle()
+            pauseStep(PauseStep.RECHECK)
+            val current = state
+            check(registered(current) && current.serviceId == snapshot.serviceId &&
+                current.transfers.single { it.fileName == pausedName }.id == uploadId)
         }
     }
 
@@ -829,17 +873,19 @@ class QuickTransferTest {
             val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java),
                 PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
             check(checkNotNull(foreground?.contentIntent) == open)
-            check(!state.running && !state.canStart && !state.canImport && state.serviceId != null)
+            val draining = state
+            check(!draining.running && !draining.canStart && !draining.canImport && draining.serviceId != null)
             ui.onNodeWithText("正在等待传输完成").assertIsDisplayed()
             ui.onNodeWithText("立即停止").assertIsEnabled()
             ui.onAllNodes(hasText("停止共享") and isEnabled()).assertCountEquals(0)
             ui.onAllNodes(hasText("生成收件链接") and isEnabled()).assertCountEquals(0)
-            ui.onNodeWithContentDescription("取消上传：$pausedName").assertIsEnabled().performClick()
+            pausedButton().performClick()
         }
         step(Phase.CONFIRM_CANCEL) {
             ui.onNodeWithText("取消上传？").assertIsDisplayed()
             ui.onNodeWithText("将尝试停止上传。未完成的文件需要重新上传。").assertIsDisplayed()
-            check(state.draining && state.transfers.any { it.fileName == pausedName && it.canCancel })
+            val confirming = state
+            check(confirming.draining && confirming.transfers.any { it.fileName == pausedName && it.canCancel })
             ui.onNodeWithText("取消上传").assertIsEnabled().performClick()
         }
     }

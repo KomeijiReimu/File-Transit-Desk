@@ -104,6 +104,8 @@ if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-check
     -e 'cycle=5 phase=EXPORT_CLEANUP exportPresence=(PRESENT|ABSENT|UNKNOWN)' \
     -e 'cycle=0 phase=NETWORK networkStep=(BUTTON|LOOPBACK|AUTO|RESTORE|CARD)' \
     -e 'cycle=0 phase=NETWORK networkStep=(LOOPBACK|AUTO|RESTORE) wait=(STATE|IDLE|DONE)' \
+    -e 'cycle=[35] phase=PAUSE_REGISTER pauseStep=(STATE|IDLE|REGISTERED|TAB|RENDER|SCROLL|UNIQUE|VISIBLE|BUTTON|TOP|RECHECK)' \
+    -e 'cycle=3 phase=DRAIN pauseStep=(SCROLL|UNIQUE|VISIBLE|BUTTON)' \
     -e "cycle=[1-5] phase=STOPPED stopStep=($stop_steps)" \
     -e "cycle=[1-5] phase=STOPPED running=$bool stopping=$bool busy=$bool owned=$bool canStart=$bool error=$bool" \
     -e "cycle=[1-5] phase=STOPPED (notification|serviceGone)=$bool" \
