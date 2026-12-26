@@ -98,10 +98,36 @@ static atomic_bool needsControl;
     [_window makeKeyAndOrderFront:nil];
 }
 
+- (void)openExternalURL:(NSURL *)url {
+#ifdef FTD_MACOS_SMOKE
+    extern void ftdSmokeOpenURL(NSURL *url);
+    ftdSmokeOpenURL(url);
+#else
+    [[NSClassFromString(@"NSWorkspace") sharedWorkspace] openURL:url];
+#endif
+}
+
 - (void)webView:(WKWebView *)view decidePolicyForNavigationAction:(WKNavigationAction *)action
     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
-    BOOL allowed = _allowLoad && action.targetFrame.isMainFrame &&
-        [action.request.HTTPMethod isEqualToString:@"GET"] &&
+    // WebKit blocks automatic popups. Route link activations only here, without
+    // requiring a mouse event or forwarding request headers to the browser.
+    BOOL link = action.navigationType == WKNavigationTypeLinkActivated;
+    BOOL document = [view.URL.absoluteString isEqualToString:_base];
+    BOOL source = [action.sourceFrame.request.URL.absoluteString isEqualToString:_base];
+    BOOL get = [action.request.HTTPMethod isEqualToString:@"GET"];
+#ifdef FTD_MACOS_SMOKE
+    if (!_allowLoad && _window) {
+        printf("Mac window: navigation new=%d link=%d main=%d document=%d source=%d get=%d\n",
+            !action.targetFrame, link, action.sourceFrame.isMainFrame, document, source, get);
+    }
+#endif
+    if (!action.targetFrame && link && action.sourceFrame.isMainFrame && document && source && get) {
+        NSURL *target = action.request.URL;
+        if (ftdExternalControlLink((char *)target.absoluteString.UTF8String, (char *)_base.UTF8String)) {
+            [self openExternalURL:target];
+        }
+    }
+    BOOL allowed = _allowLoad && action.targetFrame.isMainFrame && get &&
         [action.request.URL.absoluteString isEqualToString:_base];
     if (allowed) _allowLoad = NO;
     decide(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
@@ -265,3 +291,77 @@ int ftdExerciseDelegate(uintptr_t handle) {
         return !handled && reply == NSTerminateCancel;
     }
 }
+
+#ifdef FTD_MACOS_SMOKE
+// Exercise both delegate routes for supplied WebKit action metadata. This
+// stand-in does not simulate input events or WebKit's automatic popup policy.
+@interface FTDLinkProbe : FTDAppDelegate
+@property(nonatomic, assign) NSURL *URL;
+@property(nonatomic, assign) NSURLRequest *request;
+@property(nonatomic, assign) WKFrameInfo *sourceFrame;
+@property(nonatomic, assign) WKFrameInfo *targetFrame;
+@property(nonatomic) BOOL isMainFrame;
+@property(nonatomic) WKNavigationType navigationType;
+@property(nonatomic) int opens;
+@property(nonatomic) BOOL wrongURL;
+@end
+
+@implementation FTDLinkProbe
+- (void)openExternalURL:(NSURL *)url {
+    self.opens++;
+    if (![url isEqual:self.request.URL]) self.wrongURL = YES;
+}
+
+- (BOOL)checkOpens:(int)expected {
+    self.opens = 0;
+    __block int decisions = 0;
+    __block BOOL canceled = NO;
+    WKWebView *view = (WKWebView *)self;
+    WKNavigationAction *action = (WKNavigationAction *)self;
+    [self webView:view decidePolicyForNavigationAction:action decisionHandler:^(WKNavigationActionPolicy policy) {
+        decisions++;
+        canceled = policy == WKNavigationActionPolicyCancel;
+    }];
+    WKWebView *popup = [self webView:view createWebViewWithConfiguration:nil forNavigationAction:action windowFeatures:nil];
+    return decisions == 1 && canceled && !popup && !self.wrongURL && self.opens == expected;
+}
+
+- (BOOL)exerciseBase:(NSString *)base target:(NSString *)target expected:(int)expected {
+    _base = [base copy];
+    self.URL = [NSURL URLWithString:base];
+    FTDLinkProbe *frame = [[FTDLinkProbe new] autorelease];
+    frame.isMainFrame = YES;
+    frame.request = [NSURLRequest requestWithURL:self.URL];
+    self.sourceFrame = (WKFrameInfo *)frame;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:target]];
+    self.request = request;
+    self.navigationType = WKNavigationTypeLinkActivated;
+    if (![self checkOpens:expected]) return NO;
+    self.targetFrame = self.sourceFrame;
+    if (![self checkOpens:0]) return NO;
+    self.targetFrame = nil;
+    self.navigationType = WKNavigationTypeOther;
+    if (![self checkOpens:0]) return NO;
+    self.navigationType = WKNavigationTypeLinkActivated;
+    request.HTTPMethod = @"POST";
+    if (![self checkOpens:0]) return NO;
+    request.HTTPMethod = @"GET";
+    frame.isMainFrame = NO;
+    if (![self checkOpens:0]) return NO;
+    frame.isMainFrame = YES;
+    frame.request = [NSURLRequest requestWithURL:[NSURL URLWithString:@"about:blank"]];
+    if (![self checkOpens:0]) return NO;
+    frame.request = [NSURLRequest requestWithURL:self.URL];
+    self.URL = [NSURL URLWithString:@"about:blank"];
+    return [self checkOpens:0];
+}
+@end
+
+int ftdExerciseControlLink(const char *base, const char *target, int expected) {
+    @autoreleasepool {
+        FTDLinkProbe *probe = [[FTDLinkProbe new] autorelease];
+        return [probe exerciseBase:[NSString stringWithUTF8String:base]
+            target:[NSString stringWithUTF8String:target] expected:expected];
+    }
+}
+#endif

@@ -83,6 +83,19 @@ func macControlWindow(present func(base, key string)) (func(func() (string, erro
 
 type appCallbacks struct{ open, quit func() }
 
+// The delegate has already checked for a new-window link activation in the
+// control document. Neither of the two permitted actions needs a share path.
+//
+//export ftdExternalControlLink
+func ftdExternalControlLink(raw, document *C.char) C.int {
+	target := C.GoString(raw)
+	if externalControlLink(target, C.GoString(document), true) &&
+		(strings.HasSuffix(target, "/") || controlReleasePage.MatchString(target)) {
+		return 1
+	}
+	return 0
+}
+
 //export ftdOpenControl
 func ftdOpenControl(handle C.uintptr_t) {
 	go cgo.Handle(handle).Value().(appCallbacks).open()
