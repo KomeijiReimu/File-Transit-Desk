@@ -37,6 +37,41 @@ const adminLinks = [
 const inSecondaryNav = computed(() => route.name === 'account' || adminLinks.some(({ to }) => route.path === to))
 const settings = ref<HTMLDialogElement | null>(null)
 const settingsOpen = ref(false)
+const workspace = ref<HTMLElement | null>(null)
+
+// 软键盘可能只改变可见区域。双指缩放时保留布局视口，让浏览器正常平移。
+watch(workspace, (main, _, onCleanup) => {
+  const frame = main?.closest<HTMLElement>('.web-frame')
+  const viewport = window.visualViewport
+  if (!main || !frame || !viewport) return
+  const fitViewport = () => {
+    const keyboard = viewport.scale === 1 && window.innerHeight - viewport.height > 90
+    frame.classList.toggle('has-keyboard', keyboard)
+    frame.style.setProperty('--workspace-height', keyboard ? `${viewport.height}px` : '')
+    frame.style.setProperty('--workspace-offset', keyboard ? `${viewport.offsetTop}px` : '')
+    // 浏览器可能在键盘弹出前就完成了聚焦滚动，只纠正仍被裁掉的输入框。
+    const field = document.activeElement
+    if (keyboard && field?.matches('input, textarea') && main.contains(field)) {
+      const bounds = main.getBoundingClientRect()
+      const box = field.getBoundingClientRect()
+      if (box.bottom > bounds.bottom || box.top < bounds.top) field.scrollIntoView({ block: 'nearest' })
+    }
+  }
+  fitViewport()
+  viewport.addEventListener('resize', fitViewport)
+  viewport.addEventListener('scroll', fitViewport)
+  onCleanup(() => {
+    viewport.removeEventListener('resize', fitViewport)
+    viewport.removeEventListener('scroll', fitViewport)
+    frame.classList.remove('has-keyboard')
+    frame.style.removeProperty('--workspace-height')
+    frame.style.removeProperty('--workspace-offset')
+  })
+}, { flush: 'post' })
+
+watch([() => route.name, protectedSessionBinding], () => {
+  if (workspace.value) workspace.value.scrollTop = 0
+}, { flush: 'post' })
 
 function openSettings() {
   settings.value?.showModal()
@@ -82,7 +117,7 @@ async function handleLogout() {
 <template>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
   <RouterView v-if="route.name === 'control'" />
-  <div v-else class="web-frame">
+  <div v-else class="web-frame" :class="{ 'workspace-frame': route.name && !chromeless }">
     <LightField />
     <main v-if="!route.name" id="main-content" class="launch-splash" tabindex="-1">
       <div class="state-block" role="status"><span class="loader" aria-hidden="true" />正在连接…</div>
@@ -109,12 +144,20 @@ async function handleLogout() {
 
       <RouterView v-if="chromeless" :key="route.name === 'share' ? String(route.params?.token || '') : undefined" />
       <template v-else>
-        <main id="main-content" class="content ft-glass" tabindex="-1" data-route-focus>
+        <main id="main-content" ref="workspace" class="content ft-glass" tabindex="-1" data-route-focus>
           <!-- FilesView places the same navigation below its destination and send action. -->
           <WorkspaceTabs v-if="protectedSubjectReady && route.name !== 'files'" :home-link="visitor" />
           <RouterView v-if="protectedSubjectReady" :key="route.name === 'chat' && visitorChat ? `visitor-chat-${protectedSessionBinding}` : protectedSessionBinding" />
-          <TransferDock v-if="protectedSubjectReady && route.name !== 'upload'" :key="`dock-${protectedSessionBinding}`" />
         </main>
+
+        <div v-if="protectedSubjectReady" class="workspace-bottom">
+          <TransferDock v-if="route.name !== 'upload'" :key="`dock-${protectedSessionBinding}`" />
+          <nav class="mobile-tabs ft-glass" aria-label="主导航">
+            <RouterLink to="/files"><AppIcon name="folder" />{{ visitor ? '首页' : '共享文件' }}</RouterLink>
+            <RouterLink to="/upload"><AppIcon name="upload" />上传</RouterLink>
+            <RouterLink v-if="!visitor || visitorChat" to="/chat"><AppIcon name="message-circle" />交流</RouterLink>
+          </nav>
+        </div>
 
         <dialog
           id="workspace-settings" ref="settings" class="workspace-settings" aria-labelledby="settings-heading"

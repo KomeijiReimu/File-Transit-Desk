@@ -1,6 +1,11 @@
-/* ChatView measures the space below the tabs, including keyboard occlusion. */
+/* Flex basis uses the shell's remaining height rather than the full viewport
+   measured by ChatView, which does not include the bottom navigation or dock. */
+.workspace-frame .app-shell[data-page='chat'] .content {
+  display: flex; flex-direction: column; min-height: 0; align-self: stretch;
+}
+.app-shell[data-page='chat'] .workspace-tabs { flex: none; }
 .content .chat-page.page-stack {
-  min-height: 328px;
+  flex: 1 1 0; min-height: 0;
   grid-template-rows: minmax(0, 1fr);
   padding-top: 20px;
   animation: none;
@@ -88,4 +93,29 @@
   .chat-bulk-toolbar { gap: 5px; }
   .chat-compose-footer, .chat-capability-error, .chat-sync-warning { flex-wrap: wrap; }
   .chat-send-button { margin-left: auto; }
+}
+
+@media (max-width: 710px), (pointer: coarse) and (max-height: 510px) and (max-width: 940px) {
+  .workspace-frame .app-shell[data-page='chat'] .content { padding: 0; }
+  .content .chat-page.page-stack { padding-top: 0; }
+  .chat-stage { border: 0; border-radius: var(--shape); box-shadow: none; }
+  .chat-stage-bar { padding: 9px 14px; }
+  .chat-feed-area { min-height: 56px; }
+  .chat-message-log { padding-block: 12px 34px; }
+  .chat-composer {
+    grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 10px 12px;
+    align-items: end; border-top: 1px solid var(--line);
+  }
+  .chat-compose-footer { display: contents; }
+  .chat-compose-field { grid-area: 1 / 1; }
+  .chat-send-button { grid-area: 1 / 2; padding-inline: 11px; }
+  .chat-compose-guidance, .chat-capability-error { grid-column: 1 / -1; }
+  .chat-compose-guidance:has(.chat-key-hint:only-child), .chat-key-hint { display: none; }
+  .web-frame .chat-textarea { min-height: 44px; max-height: min(102px, 22dvh); padding: 7px 11px; }
+  .web-frame.has-keyboard .chat-stage-bar { padding-block: 4px; }
+  @media (max-height: 465px) {
+    .chat-stage-bar { padding-block: 4px; font-size: .81rem; }
+    .chat-composer { padding-block: 7px; }
+    .chat-message-log { padding-block: 7px 18px; }
+  }
 }

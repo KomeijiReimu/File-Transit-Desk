@@ -27,6 +27,8 @@ export function useWorkspaceListing(options: FileWorkspaceOptions) {
   const search = ref('')
   const order = ref<SortOrder>('original')
   const visibleEntries = computed(() => filterAndSort(options.entries.value, search.value, order.value))
+  // 手机底栏固定后，滚动的是页面内容区，而不是窗口或表格。
+  const workspace = () => (options.listCard?.value ?? options.tableScroll?.value)?.closest('main')
   const subject = () => authState.user?.sessionBinding
   const folder = () => {
     const resource = options.resource.value
@@ -55,6 +57,7 @@ export function useWorkspaceListing(options: FileWorkspaceOptions) {
       search: search.value, order: order.value, page: options.page?.value ?? 1,
       tableTop: options.tableScroll?.value?.scrollTop ?? 0,
       cardTop: options.listCard?.value?.scrollTop ?? 0,
+      workspaceTop: workspace()?.scrollTop ?? 0,
       windowTop: window.scrollY,
     })
   }
@@ -72,6 +75,8 @@ export function useWorkspaceListing(options: FileWorkspaceOptions) {
         if (id !== generation) return
         if (options.tableScroll?.value) options.tableScroll.value.scrollTop = saved?.tableTop ?? 0
         if (options.listCard?.value) options.listCard.value.scrollTop = saved?.cardTop ?? 0
+        const main = workspace()
+        if (main) main.scrollTop = saved?.workspaceTop ?? 0
         if (window.scrollY !== (saved?.windowTop ?? 0)) window.scrollTo(0, saved?.windowTop ?? 0)
       },
     }

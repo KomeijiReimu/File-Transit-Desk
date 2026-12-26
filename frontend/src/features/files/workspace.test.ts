@@ -46,6 +46,29 @@ afterEach(() => {
 })
 
 describe('file workspace listing', () => {
+  it('restores the mobile scroll container after its list is replaced, only for the current session', () => {
+    const ws = setup()
+    const main = document.createElement('main')
+    main.append(ws.tableScroll.value)
+    main.scrollTop = 540
+    ws.savePosition()
+    ws.path.value = 'another'
+    const other = ws.restorePosition()
+    other.applyScroll()
+    expect(main.scrollTop).toBe(0)
+    ws.path.value = 'private/folder'
+    const saved = ws.restorePosition()
+    ws.tableScroll.value = document.createElement('div')
+    main.replaceChildren(ws.tableScroll.value)
+    saved.applyScroll()
+    other.applyScroll()
+    expect(main.scrollTop).toBe(540)
+    authState.user = { authenticated: true, sessionBinding: 'second' }
+    ws.restorePosition().applyScroll()
+    saved.applyScroll()
+    expect(main.scrollTop).toBe(0)
+  })
+
   it('saves only layout, filters the supplied page and restores its scroll after rendering', async () => {
     const ws = setup([{ name: 'notes.txt' }, { name: 'report' }])
     ws.layout.value = 'grid'

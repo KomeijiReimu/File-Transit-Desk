@@ -142,3 +142,75 @@ body:has(.workspace-settings[open]) { overflow: hidden; }
   .workspace-settings { margin: auto 0 0; width: 100%; }
   .settings-body { border-radius: 27px 27px 0 0; padding: 18px 18px max(26px, env(safe-area-inset-bottom)); }
 }
+
+/* The desktop dock follows a long page and leaves its own space after the last row. */
+.workspace-frame :is(.app-head, .content) { animation: none; }
+.workspace-bottom, .mobile-tabs { display: none; }
+.workspace-frame .app-shell:has(.transfer-dock) { align-self: stretch; display: flex; flex-direction: column; }
+.workspace-bottom:has(.transfer-dock) {
+  display: grid; position: sticky; z-index: 5; bottom: max(18px, env(safe-area-inset-bottom));
+  width: min(100%, 414px); margin: auto 0 0 auto; padding-top: 14px;
+}
+html:has(.workspace-bottom .transfer-dock) { scroll-padding-bottom: 9rem; }
+
+/* Chat stays inside the visible viewport even when the transfer summary appears. */
+.workspace-frame:where(:has([data-page='chat'])) {
+  min-height: 0; height: var(--workspace-height, 100dvh); grid-template-rows: minmax(0, 1fr);
+  padding-block: max(18px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-bottom));
+}
+.workspace-frame .app-shell[data-page='chat'] {
+  align-self: stretch; min-height: 0; display: grid;
+  grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.app-shell[data-page='chat'] .workspace-bottom { position: static; }
+
+/* The compact shell has three separate tracks. Only the middle track scrolls;
+   the bottom stack takes its actual height, including larger type and safe area. */
+@media (max-width: 710px), (pointer: coarse) and (max-height: 510px) and (max-width: 940px) {
+  .workspace-frame {
+    position: fixed; inset: var(--workspace-offset, 0px) 0 auto;
+    min-height: 0; height: var(--workspace-height, 100dvh); grid-template-rows: minmax(0, 1fr);
+    padding-block: max(10px, env(safe-area-inset-top)) 0;
+  }
+  .workspace-frame .app-shell, .workspace-frame .app-shell:has(.transfer-dock) {
+    display: grid; align-self: stretch; min-height: 0;
+    grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .workspace-frame .app-head { margin-bottom: 12px; }
+  .workspace-frame .content {
+    grid-row: 2; min-height: 0; align-self: start; max-height: 100%; overflow: auto;
+    overscroll-behavior: contain; scroll-padding-block: 12px; scrollbar-width: thin;
+  }
+  .workspace-frame .content .workspace-tabs { display: none; }
+  .workspace-frame .workspace-bottom {
+    display: grid; position: static; grid-row: 3; grid-template-columns: minmax(0, 1fr);
+    justify-items: center; width: 100%; gap: 9px; margin: 0;
+    padding: 10px 0 max(12px, env(safe-area-inset-bottom));
+  }
+  .mobile-tabs {
+    display: flex; width: min(100% - 8px, 360px); padding: 6px; gap: 5px;
+    --ft-radius: 34px; --ft-lift: 0 15px 24px -12px rgb(var(--shadow-ink) / .38), 0 2px 6px rgb(var(--shadow-ink) / .09);
+  }
+  .mobile-tabs a {
+    display: flex; flex: 1; min-width: 0; min-height: 52px; padding: 4px; border-radius: 27px;
+    flex-direction: column; gap: 2px; align-items: center; justify-content: center;
+    color: var(--quiet); font-size: .81rem; font-weight: 570; line-height: 1.25; text-align: center;
+  }
+  .mobile-tabs a:focus-visible { outline-offset: 1px; }
+  .mobile-tabs a.router-link-active {
+    color: var(--on-primary); background: var(--ft-fill); font-weight: 640;
+    box-shadow: 0 7px 14px -6px #4737de8f, inset 0 1px #ffffff96;
+  }
+  .workspace-frame.has-keyboard :is(.mobile-tabs, .app-head) { display: none; }
+  .workspace-frame.has-keyboard .workspace-bottom { padding-block: 4px max(5px, env(safe-area-inset-bottom)); }
+  @media (max-height: 465px) {
+    .workspace-frame { padding-top: env(safe-area-inset-top); }
+    .workspace-frame .app-head { margin-bottom: 5px; }
+    .workspace-frame .workspace-bottom { padding-block: 5px max(6px, env(safe-area-inset-bottom)); gap: 5px; }
+    .mobile-tabs a { min-height: 44px; flex-direction: row; gap: 5px; }
+  }
+  @media (max-width: 360px) {
+    .mobile-tabs { gap: 2px; }
+    .mobile-tabs a { padding-inline: 1px; }
+  }
+}

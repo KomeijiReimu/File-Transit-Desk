@@ -70,7 +70,7 @@ const ProtectedProbe = defineComponent({
 
 const global = {
   stubs: {
-    RouterLink: { props: ['to'], template: '<a><slot /></a>' },
+    RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
     RouterView: ProtectedProbe,
   },
 }
@@ -116,12 +116,38 @@ describe('workspace navigation and session isolation', () => {
     const wrapper = mount(App, { global })
     expect(wrapper.get('.brand').attributes('aria-label')).toBe('文件传输台首页')
     expect(wrapper.get('.workspace-tabs a').text()).toBe('首页')
+    expect(wrapper.get('.mobile-tabs a').text()).toBe('首页')
     expect(wrapper.get('.workspace-tabs').text()).not.toContain('共享文件')
 
     setAuthenticated('account-binding')
     await nextTick()
     expect(wrapper.get('.brand').attributes('aria-label')).toBe('回到文件浏览')
     expect(wrapper.get('.workspace-tabs a').text()).toBe('共享文件')
+    expect(wrapper.get('.mobile-tabs a').text()).toBe('共享文件')
+  })
+
+  it('keeps the compact navigation and upload tasks outside the scrolling page, with the same route permissions', async () => {
+    Object.assign(appMocks.authState.user, { authMethod: 'visitor', visitorChat: 'true' })
+    const wrapper = mount(App, { global })
+    const routes = () => wrapper.findAll('.mobile-tabs a').map(link => link.attributes('href'))
+    expect(wrapper.get('.workspace-bottom').element.parentElement).toBe(wrapper.get('main').element.parentElement)
+    expect(wrapper.find('main .workspace-bottom, main [data-transfer-dock]').exists()).toBe(false)
+    expect(wrapper.find('.workspace-bottom [data-transfer-dock]').exists()).toBe(true)
+    expect(wrapper.get('.mobile-tabs').attributes('aria-label')).toBe('主导航')
+    expect(routes()).toEqual(['/files', '/upload'])
+    appMocks.authState.user.visitorChat = true
+    await nextTick()
+    expect(routes()).toEqual(['/files', '/upload', '/chat'])
+
+    wrapper.get('main').element.scrollTop = 120
+    appMocks.route.name = 'upload'
+    await nextTick()
+    expect(wrapper.get('main').element.scrollTop).toBe(0)
+    expect(wrapper.find('[data-transfer-dock]').exists()).toBe(false)
+    expect(routes()).toEqual(['/files', '/upload', '/chat'])
+    clearProtectedSubject()
+    await nextTick()
+    expect(wrapper.find('.workspace-bottom').exists()).toBe(false)
   })
 
   it('limits administrator navigation to the administrator role', async () => {
@@ -236,6 +262,7 @@ describe('workspace navigation and session isolation', () => {
     expect(wrapper.findAllComponents(global.stubs.RouterLink)).toHaveLength(0)
     expect(wrapper.find('[data-router-view]').exists()).toBe(true)
     expect(wrapper.find('[data-transfer-dock]').exists()).toBe(false)
+    expect(wrapper.find('.mobile-tabs').exists()).toBe(false)
     expect(wrapper.find('.entry-theme').exists()).toBe(name !== 'control')
     expect(wrapper.find('.web-frame').exists()).toBe(name !== 'control')
   })

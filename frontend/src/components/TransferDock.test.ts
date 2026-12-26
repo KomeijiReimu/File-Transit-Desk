@@ -28,7 +28,7 @@ function mountDock(firstName: string, secondName: string) {
   const [first, second] = transfers.queue.value
   start(first)
   useSessionTransfers.mockReturnValue(transfers)
-  const wrapper = mount(TransferDock)
+  const wrapper = mount(TransferDock, { attachTo: document.body })
   return { wrapper, transfers, first, second }
 }
 
@@ -45,11 +45,20 @@ describe('TransferDock', () => {
     }
     expect(wrapper.get('[role="status"]').text()).toBe('上传中')
     expect(wrapper.get('bdi.dock-filename').text()).toBe(longName)
-    expect(wrapper.get('.dock-cancel').text()).toBe('取消当前上传')
+    expect(wrapper.get('.dock-cancel').attributes('aria-label')).toBe('取消当前上传')
     expect(wrapper.get('.dock-cancel').attributes('aria-description')).toBe(longName)
-    expect(wrapper.get('a[href="/upload"]').text()).toBe('查看上传')
     expect(wrapper.text()).toContain('已上传 0 / 2')
     expect(transfers.summary.value).toBe('上传中 0%')
+    expectProgress(0)
+
+    await wrapper.get('.dock-open').trigger('click')
+    expect(wrapper.get<HTMLDialogElement>('dialog').element.open).toBe(true)
+    expect(wrapper.get('dialog a[href="/upload"]').text()).toBe('查看上传')
+    expect(wrapper.get('dialog li strong').text()).toBe(longName)
+    expect(wrapper.text().match(/\d+%/g)).toEqual(['0%'])
+    await wrapper.get('dialog footer button').trigger('click')
+    expect(wrapper.get<HTMLDialogElement>('dialog').element.open).toBe(false)
+    expect(first.controller?.signal.aborted).toBe(false)
     expectProgress(0)
 
     first.status = 'success'
@@ -70,6 +79,13 @@ describe('TransferDock', () => {
     expectProgress(100)
     await wrapper.get('button[aria-label="关闭上传浮窗"]').trigger('click')
     expect(wrapper.find('aside').exists()).toBe(false)
+    expect(transfers.queue.value).toHaveLength(2)
+    transfers.add(createUploadItem('third', new File(['new'], 'third.txt')))
+    await nextTick()
+    expect(wrapper.get('.dock-open').attributes('aria-label')).toBe('查看上传记录')
+    await wrapper.get('.dock-open').trigger('click')
+    expect(wrapper.findAll('dialog li')).toHaveLength(3)
+    expect(wrapper.get('dialog li strong').text()).toBe(longName)
     wrapper.unmount()
   })
 
@@ -81,11 +97,15 @@ describe('TransferDock', () => {
     oldButton.click()
     expect(signal.aborted).toBe(false)
     await nextTick()
+    expect(wrapper.find('dialog .danger').exists()).toBe(false)
     const newButton = wrapper.get<HTMLButtonElement>('.dock-cancel').element
     expect(newButton).not.toBe(oldButton)
     oldButton.click()
     expect(signal.aborted).toBe(false)
     newButton.click()
+    await nextTick()
+    expect(signal.aborted).toBe(false)
+    await wrapper.get('dialog .primary-btn.danger').trigger('click')
     expect(signal.aborted).toBe(true)
     wrapper.unmount()
   })
@@ -109,8 +129,28 @@ describe('TransferDock', () => {
     expect(retry.aborted).toBe(false)
     expect(transfers.stopRequested.value).toBe(false)
     button().click()
+    await nextTick()
+    expect(retry.aborted).toBe(false)
+    await wrapper.get('dialog .primary-btn.danger').trigger('click')
     expect(retry.aborted).toBe(true)
     expect(transfers.stopRequested.value).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('invalidates an open confirmation if the next request takes over, even with the same name', async () => {
+    const { wrapper, first, second } = mountDock('附件.txt', '附件.txt')
+    await wrapper.get('.dock-cancel').trigger('click')
+    expect(wrapper.get('dialog strong').text()).toBe('附件.txt')
+    await wrapper.get('dialog').trigger('cancel')
+    expect(first.controller?.signal.aborted).toBe(false)
+    await wrapper.get('.dock-cancel').trigger('click')
+    const stale = wrapper.get<HTMLButtonElement>('dialog .primary-btn.danger').element
+    first.status = 'success'
+    const successor = start(second)
+    stale.click()
+    await nextTick()
+    expect(wrapper.get<HTMLDialogElement>('dialog').element.open).toBe(false)
+    expect(successor.aborted).toBe(false)
     wrapper.unmount()
   })
 
@@ -122,6 +162,12 @@ describe('TransferDock', () => {
     expect(wrapper.get('[role="status"]').text()).toContain('1 个失败 · 1 个结果待确认')
     expect(wrapper.find('.dock-filename, .dock-cancel').exists()).toBe(false)
     expect(wrapper.find('button[aria-label="关闭上传浮窗"]').exists()).toBe(true)
+    await wrapper.get('.dock-open').trigger('click')
+    expect(wrapper.get('dialog [data-status="error"] button').text()).toBe('重试')
+    expect(wrapper.find('dialog [data-status="unknown"] button').exists()).toBe(false)
+    second.operationToken = 'check-key'
+    await nextTick()
+    expect(wrapper.get('dialog [data-status="unknown"] button').text()).toBe('查询结果')
     wrapper.unmount()
   })
 })

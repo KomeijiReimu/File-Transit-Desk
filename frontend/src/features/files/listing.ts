@@ -41,6 +41,7 @@ interface FolderPosition {
   page: number
   tableTop: number
   cardTop: number
+  workspaceTop: number
   windowTop: number
 }
 
