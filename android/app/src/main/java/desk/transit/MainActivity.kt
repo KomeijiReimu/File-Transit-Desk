@@ -216,6 +216,7 @@ open class MainActivity : ComponentActivity(), DeskActions {
     override fun refreshMessages() = desk.refreshMessages()
     override fun setLimits(totalMB: Int, fileMB: Int) = desk.setLimits(totalMB, fileMB)
     override fun cancel(owner: String, id: String) = desk.cancel(owner, id)
+    override fun cancelImport(id: String) = desk.cancelImport(id)
     override fun refresh() = desk.refresh()
     override fun pick() {
         val state = desk.state.value

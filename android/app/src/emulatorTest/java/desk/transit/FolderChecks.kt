@@ -8,6 +8,8 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -30,7 +32,9 @@ private class FixtureProvider(private val sample: File) : ContentProvider() {
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
         selectionArgs: Array<out String>?, sortOrder: String?): MatrixCursor {
         val rows = MatrixCursor(checkNotNull(projection))
-        if (uri.lastPathSegment == "children") {
+        if (uri.lastPathSegment == "stream") {
+            rows.addRow(arrayOf<Any?>("stream.txt", null))
+        } else if (uri.lastPathSegment == "children") {
             check(DocumentsContract.getDocumentId(uri) == "parent")
             fun entry(id: String, title: String, type: String?, flags: Int = 0) {
                 rows.addRow(arrayOf<Any?>(id, title, type, flags, sample.length(), 1234L))
@@ -50,6 +54,11 @@ private class FixtureProvider(private val sample: File) : ContentProvider() {
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        if (uri.lastPathSegment == "stream") {
+            val pipe = ParcelFileDescriptor.createPipe()
+            ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(sample.readBytes()) }
+            return pipe[0]
+        }
         if (DocumentsContract.getDocumentId(uri) != "child") throw SecurityException()
         return ParcelFileDescriptor.open(sample, ParcelFileDescriptor.MODE_READ_ONLY)
     }
@@ -97,6 +106,8 @@ internal fun checkFolderAccess(app: Context) {
         check(item.name == "approved.txt" && item.size == sample.length() && !selection.truncated)
         check(runCatching { folders.selected(selection, listOf("child")) }.isFailure)
         val sources = folders.selected(selection, listOf(item.id))
+        val stopped = CancellationSignal().apply { cancel() }
+        check(runCatching { folders.selected(selection, listOf(item.id), stopped) }.exceptionOrNull() is OperationCanceledException)
         var registered = false
         runBlocking {
             PrivateFiles(context, root).importCopies(sources, { true }) { copies ->
@@ -107,6 +118,8 @@ internal fun checkFolderAccess(app: Context) {
             }
         }
         check(registered && outbox.list()?.isEmpty() == true && sample.readText() == "fixture")
+        checkImportCopies(context, root, outbox)
+        check(outbox.list()?.isEmpty() == true && sample.readText() == "fixture")
         provider.renamed = true
         check(runCatching { folders.selected(selection, listOf(item.id)) }.exceptionOrNull() is StorageIssue)
         val pipe = ParcelFileDescriptor.createPipe()
@@ -125,6 +138,154 @@ internal fun checkFolderAccess(app: Context) {
     checkExportRecovery()
     checkDocumentCleanup()
     checkStorageSerialization()
+}
+
+private fun checkImportCopies(context: Context, root: File, outbox: File) = runBlocking {
+    val inbox = File(root, "desk-inbox")
+    check(inbox.mkdir())
+    val original = File(inbox, "large.bin")
+    val content = ByteArray(3 * 128 * 1024 + 17) { (it % 251).toByte() }
+    original.writeBytes(content)
+    val sentinel = File(outbox, "unrelated.txt").apply { writeText("keep") }
+    val source = ShareSource.Incoming(original.name)
+    val stream = ShareSource.Document(Uri.parse("content://desk.transit.fixture/document/stream"))
+    var ticks = 0L
+    // Advance a deterministic clock per chunk. No sleeping or provider timing.
+    val storage = PrivateFiles(context, root) { ticks += 80L; ticks }
+    fun checkIsolated() {
+        check(original.readBytes().contentEquals(content) && sentinel.readText() == "keep")
+        check(outbox.list()?.toList() == listOf(sentinel.name))
+    }
+    try {
+        val known = mutableListOf<Long>()
+        val unknown = mutableListOf<Long>()
+        val verified = mutableListOf<String>()
+        storage.importCopies(listOf(source, stream), { verified.add(it) }, progress = { index, name, bytes, size ->
+            when (index) {
+                1 -> { check(name == original.name && size == content.size.toLong()); known.add(bytes) }
+                2 -> { check(name == "stream.txt" && size == null); unknown.add(bytes) }
+                else -> error("unexpected index")
+            }
+        }) { names ->
+            check(File(outbox, names.first()).readBytes().contentEquals(content))
+            check(File(outbox, names.last()).readText() == "fixture")
+            false
+        }
+        check(verified.size == 2 && known.first() == 0L && known.last() == content.size.toLong())
+        check(known.size >= 3 && known.zipWithNext().all { (a, b) -> a < b })
+        check(unknown.first() == 0L && unknown.last() == 7L)
+        checkIsolated()
+
+        for (atEnd in listOf(false, true)) {
+            val signal = CancellationSignal()
+            var entered = false
+            var checked = false
+            val canceled = runCatching {
+                storage.importCopies(listOf(source, source), { checked = true; true }, signal,
+                    progress = { index, _, bytes, size ->
+                        if (index == 2 && bytes > 0 && (bytes == size) == atEnd) signal.cancel()
+                    }) { entered = true; true }
+            }.exceptionOrNull()
+            check(canceled is OperationCanceledException && canceled.message != IMPORT_CANCEL_INCOMPLETE)
+            check(signal.isCanceled && !entered && !checked)
+            checkIsolated()
+        }
+
+        // A nonempty staging directory is not ours to remove recursively.
+        val signal = CancellationSignal()
+        var extra: File? = null
+        try {
+            val stopped = runCatching {
+                storage.importCopies(listOf(source), { error("unexpected discard check") }, signal,
+                    progress = { _, _, bytes, _ ->
+                        if (bytes > 0) {
+                            val directory = checkNotNull(outbox.listFiles()).single { it.isDirectory }
+                            extra = File(directory, "other.txt").apply { writeText("keep") }
+                            signal.cancel()
+                        }
+                    }) { error("unexpected publication") }
+            }.exceptionOrNull()
+            check(stopped is OperationCanceledException && stopped.message == IMPORT_CANCEL_INCOMPLETE)
+            check(checkNotNull(extra).readText() == "keep")
+        } finally {
+            extra?.delete()
+            extra?.parentFile?.delete()
+        }
+        checkIsolated()
+
+        val refused = java.io.IOException("rejected")
+        val thrown = runCatching {
+            storage.importCopies(listOf(source), { true }) { throw refused }
+        }.exceptionOrNull()
+        check(thrown === refused)
+        checkIsolated()
+        val ordinary = runCatching {
+            storage.importCopies(listOf(source), { true }, progress = { _, _, _, _ -> throw NoSpace() }) { true }
+        }.exceptionOrNull()
+        check(ordinary is StorageIssue && "空间不足" in ordinary.message.orEmpty())
+        checkIsolated()
+
+        // Even a throwing registration may have published some of the copies.
+        // The fourth path is replaced while its original inode is still alive.
+        val held = File(root, "moved.bin")
+        val names = mutableListOf<String>()
+        val checks = mutableListOf<String>()
+        try {
+            val failure = runCatching {
+                storage.importCopies(List(4) { source }, { name ->
+                    checks.add(name)
+                    when (name) {
+                        names[0] -> false
+                        names[1] -> throw java.io.IOException()
+                        else -> true
+                    }
+                }) { copies ->
+                    names.addAll(copies)
+                    val replaced = File(outbox, names[3])
+                    Files.move(replaced.toPath(), held.toPath())
+                    replaced.writeText("replacement")
+                    throw refused
+                }
+            }.exceptionOrNull()
+            check(failure is StorageIssue && checks == names && checks.size == 4)
+            for (name in names.take(2)) check(File(outbox, name).readBytes().contentEquals(content))
+            check(!File(outbox, names[2]).exists() && File(outbox, names[3]).readText() == "replacement")
+        } finally {
+            held.delete()
+            for (name in names) {
+                val file = File(outbox, name)
+                file.delete()
+                file.parentFile?.delete()
+            }
+        }
+        checkIsolated()
+        for (cancel in listOf(false, true)) {
+            val retained = mutableListOf<String>()
+            try {
+                val failure = runCatching {
+                    storage.importCopies(listOf(source), { false }) { copies ->
+                        retained.addAll(copies)
+                        if (cancel) throw OperationCanceledException()
+                        false
+                    }
+                }.exceptionOrNull()
+                if (cancel) check(failure is OperationCanceledException && failure.message == IMPORT_CANCEL_INCOMPLETE)
+                else check(failure is StorageIssue)
+                check(File(outbox, retained.single()).readBytes().contentEquals(content))
+            } finally {
+                for (name in retained) {
+                    val file = File(outbox, name)
+                    file.delete()
+                    file.parentFile?.delete()
+                }
+            }
+            checkIsolated()
+        }
+    } finally {
+        sentinel.delete()
+        original.delete()
+        inbox.delete()
+    }
 }
 
 private fun checkDocumentCleanup() {

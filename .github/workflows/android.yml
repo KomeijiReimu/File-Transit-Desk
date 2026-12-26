@@ -178,6 +178,7 @@ jobs:
           path: |
             acceptance/compose.png
             acceptance/visitor.png
+            acceptance/import.png
             acceptance/inbox.png
             acceptance/pending.png
             acceptance/checks.txt

@@ -81,6 +81,8 @@ internal fun Cabinet(
     }
     val focus = LocalFocusManager.current
     val tasks = state.transfers.takeIf { state.running || state.draining }.orEmpty()
+    val localImport = state.importProgress
+    val taskCount = tasks.size + if (localImport != null) 1 else 0
     LazyColumn(Modifier.fillMaxSize().cabinetGlass(field, list, stacked), state = list) {
         if (stacked) item("connection") { Column { introduction() } }
         item("tabs") {
@@ -91,19 +93,29 @@ internal fun Cabinet(
                 }
                 if (tab == Folder.Transfers) {
                     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (tasks.isEmpty()) "当前传输" else "${tasks.size} 项传输中", Modifier.weight(1f),
+                        val summary = when {
+                            localImport != null -> "$taskCount 项任务进行中"
+                            tasks.isEmpty() -> "当前传输"
+                            else -> "$taskCount 项传输中"
+                        }
+                        Text(summary, Modifier.weight(1f),
                             style = MaterialTheme.typography.labelMedium, color = field.colors.onSurfaceVariant)
                         Tool("刷新传输", Symbol.Refresh, !state.busy, onClick = actions::refresh)
                     }
                 } else {
                     FileToolbar(tab, state, actions, add, export, query, { query = it }, byName) { byName = it }
-                    if (state.importing || state.storageBusy) {
-                        Text(if (state.importing) "正在导入文件…" else "正在处理文件…",
+                    if (state.storageBusy) {
+                        Text("正在处理文件…",
                             Modifier.padding(vertical = 9.dp).semantics { liveRegion = LiveRegionMode.Polite },
                             color = field.colors.primary, style = MaterialTheme.typography.labelMedium)
                         if (field.motion) LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
                 }
+            }
+        }
+        if (localImport != null) {
+            item("import:${localImport.id}") {
+                ImportRow(localImport) { actions.cancelImport(localImport.id) }
             }
         }
         if (tab == Folder.Inbox && state.pendingExports.isNotEmpty()) {
@@ -136,7 +148,7 @@ internal fun Cabinet(
                 }
             }
         }
-        if (if (tab == Folder.Transfers) tasks.isEmpty() else visible.isEmpty()) {
+        if (if (tab == Folder.Transfers) taskCount == 0 else visible.isEmpty()) {
             item("empty") { EmptyShelf(tab, query, state) }
         }
         item("end") { Spacer(Modifier.fillMaxWidth().height(16.dp)) }
@@ -188,7 +200,7 @@ private fun FolderTabs(selected: Folder, state: DeskState, select: (Folder) -> U
                 val count = when (tab) {
                     Folder.Files -> state.files.size
                     Folder.Inbox -> state.incoming.size
-                    Folder.Transfers -> state.active
+                    Folder.Transfers -> state.active + if (state.importProgress != null) 1 else 0
                 }
                 val tag = if (tab == Folder.Inbox) Modifier.testTag("inbox-tab") else Modifier
                 val width by animateFloatAsState(if (current) 1f else 0f,
@@ -370,6 +382,56 @@ internal fun SwitchTrack(checked: Boolean) {
         .padding(3.dp)) {
         Box(Modifier.graphicsLayer { translationX = offset.dp.toPx() }.size(17.dp).shadow(2.dp, CircleShape)
             .background(Brush.verticalGradient(listOf(Color.White, Color(0xFFEDF0FC))), CircleShape))
+    }
+}
+
+@Composable
+private fun ImportRow(task: ImportProgress, cancel: () -> Unit) {
+    val field = LocalField.current
+    val canCancel = task.canCancel
+    val phase = when (task.phase) {
+        ImportPhase.Preparing -> "正在准备导入…"
+        ImportPhase.Copying -> "正在导入"
+        ImportPhase.Cancelling -> "正在取消导入…"
+        ImportPhase.Publishing -> "正在添加到共享文件…"
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 17.dp, vertical = 5.dp)
+        .testTag("import-progress").background(field.tinted, FieldShape).padding(horizontal = 12.dp, vertical = 10.dp)) {
+        val stacked = maxWidth < 250.dp || LocalDensity.current.fontScale > 1.25f
+        val cancelButton: @Composable () -> Unit = {
+            DeskButton("取消导入", Modifier.testTag("cancel-import"), style = ButtonStyle.Warning, onClick = cancel)
+        }
+        Column(Modifier.fillMaxWidth()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    // Announce only stage changes. File and byte counts remain available on focus.
+                    Text(phase, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        color = field.colors.primary, style = MaterialTheme.typography.labelLarge)
+                    if (task.phase == ImportPhase.Copying) {
+                        val position = if (task.count > 1) "第 ${task.index} / ${task.count} 个 · " else ""
+                        Text(position + task.name, style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        val context = LocalContext.current
+                        val copied = Formatter.formatShortFileSize(context, task.bytes)
+                        val total = task.size?.let { " / ${Formatter.formatShortFileSize(context, it)}" }.orEmpty()
+                        Text("已复制 $copied$total", color = field.colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (canCancel && !stacked) cancelButton()
+            }
+            val bar = Modifier.fillMaxWidth().padding(top = 6.dp).height(5.dp).clip(CircleShape)
+            val size = task.size
+            if (task.phase == ImportPhase.Copying && size != null && size > 0L) {
+                val fraction = (task.bytes.toDouble() / size).coerceIn(0.0, 1.0).toFloat()
+                Box(bar.progressSemantics(fraction).background(field.colors.outlineVariant)) {
+                    Spacer(Modifier.fillMaxHeight().fillMaxWidth(fraction).background(Brush.horizontalGradient(listOf(Blue, Glow))))
+                }
+            } else if (field.motion && (task.phase != ImportPhase.Copying || size == null)) {
+                LinearProgressIndicator(bar)
+            }
+            if (canCancel && stacked) Box(Modifier.align(Alignment.End)) { cancelButton() }
+        }
     }
 }
 

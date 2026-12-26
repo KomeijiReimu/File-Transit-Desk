@@ -8,6 +8,8 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -32,6 +34,31 @@ data class DeskEvent(val action: String, val ip: String, val createdAt: String, 
 data class DeskMessage(val id: Long, val author: String, val body: String, val mine: Boolean)
 
 internal data class ImportTarget(val serviceId: String?, val running: Boolean, val managementId: String?)
+
+enum class ImportPhase { Preparing, Copying, Cancelling, Publishing }
+
+data class ImportProgress(
+    val id: String = UUID.randomUUID().toString(),
+    val phase: ImportPhase = ImportPhase.Preparing,
+    val index: Int = 0, val count: Int = 0,
+    val name: String = "", val bytes: Long = 0, val size: Long? = null,
+    internal val signal: CancellationSignal = CancellationSignal(),
+) {
+    val canCancel get() = phase == ImportPhase.Preparing || phase == ImportPhase.Copying
+}
+
+// The UI claims cancellation synchronously, even if the provider takes time
+// to stop. Publication competes for the same state under the host lock.
+internal fun MutableStateFlow<DeskState>.claimImport(id: String, phase: ImportPhase): ImportProgress? {
+    require(phase == ImportPhase.Cancelling || phase == ImportPhase.Publishing)
+    while (true) {
+        val state = value
+        val task = state.importProgress ?: return null
+        if (task.id != id || !task.canCancel) return null
+        val next = task.copy(phase = phase)
+        if (compareAndSet(state, state.copy(importProgress = next))) return next
+    }
+}
 
 data class Transfer(
     val id: String, val fileName: String, val direction: String,
@@ -60,7 +87,7 @@ data class DeskState(
     internal val managementId: String? = null,
     val uploadMaxMB: Int = 102400,
     val uploadMaxFileMB: Int = 102400,
-    val importing: Boolean = false,
+    val importProgress: ImportProgress? = null,
     val interfaces: List<String> = emptyList(),
     val addresses: List<String> = emptyList(),
     val incoming: List<String> = emptyList(),
@@ -84,7 +111,8 @@ data class DeskState(
     internal val saveSources: Map<String, String> = emptyMap(),
 ) {
     // A stopped Go listener does not mean Android has destroyed its service yet.
-    val busy get() = changing || starting
+    val importing get() = importProgress != null
+    val busy get() = changing || starting || importProgress?.phase == ImportPhase.Publishing
     val stopping get() = draining || (serviceId != null && !starting && !running)
     val canStart get() = ready && !busy && !importing && !running && !stopping && serviceId == null
     val canEdit get() = ready && !busy && !importing && !stopping && active == 0
@@ -143,6 +171,7 @@ interface DeskActions {
     fun toggle(id: String, enabled: Boolean)
     fun rename(id: String, name: String)
     fun shareIncoming(name: String)
+    fun cancelImport(id: String)
     fun cancel(owner: String, id: String)
     fun refresh()
     fun pick()
@@ -490,14 +519,14 @@ class Desk(private val app: Application) {
         }
         // Reserve before querying the provider, not after a potentially slow
         // re-list, so the selection cannot be applied to a replacement service.
-        val started = importFiles {
+        val started = importFiles { signal ->
             try {
-                storageWork.mutex.withLock { folders.selected(pending, requested) }
+                storageWork.mutex.withLock { folders.selected(pending, requested, signal) }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: StorageIssue) {
-                throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                signal.throwIfCanceled()
+                if (e is StorageIssue || e is OperationCanceledException) throw e
                 throw StorageIssue("无法读取所选文件，请重新选择。")
             }
         }
@@ -604,10 +633,17 @@ class Desk(private val app: Application) {
     }
     fun shareIncoming(name: String) { importFiles { listOf(ShareSource.Incoming(name)) } }
 
+    fun cancelImport(id: String) {
+        val task = current.claimImport(id, ImportPhase.Cancelling) ?: return
+        // A provider's cancel/close callback may itself block. Never run it on the UI thread.
+        scope.launch { task.signal.cancel() }
+    }
+
     private fun importFiles(
         target: ImportTarget = current.value.importTarget,
-        resolve: suspend () -> List<ShareSource>,
+        resolve: suspend (CancellationSignal) -> List<ShareSource>,
     ): Boolean {
+        val task = ImportProgress()
         while (true) {
             val state = current.value
             if (!state.canImport || !state.sameImportTarget(target)) {
@@ -618,29 +654,47 @@ class Desk(private val app: Application) {
                 })
                 return false
             }
-            if (current.compareAndSet(state, state.copy(importing = true))) break
+            if (current.compareAndSet(state, state.copy(importProgress = task))) break
         }
         scope.launch {
             try {
                 // Provider reads can block. Only hold the operation lock when
                 // publishing; Stop and cancellation must remain available.
-                val sources = resolve()
-                storage.importCopies(sources, client::canDiscardCopy) { copies ->
-                    change {
+                task.signal.throwIfCanceled()
+                val sources = resolve(task.signal)
+                storage.importCopies(sources, client::canDiscardCopy, task.signal, { index, name, bytes, size ->
+                    current.update { state ->
+                        val active = state.importProgress
+                        if (active == null || active.id != task.id || !active.canCancel) state
+                        else state.copy(importProgress = active.copy(phase = ImportPhase.Copying,
+                            index = index, count = sources.size, name = name, bytes = bytes, size = size))
+                    }
+                }) { copies ->
+                    operations.withLock {
                         observe()
-                        check(current.value.sameImportTarget(target)) {
-                            "共享状态已改变，请重新导入。"
+                        if (current.claimImport(task.id, ImportPhase.Publishing) == null) throw OperationCanceledException()
+                        check(current.value.sameImportTarget(target)) { "共享状态已改变，请重新导入。" }
+                        try {
+                            client.include(JSONArray(copies).toString())
+                        } finally {
+                            observe()
                         }
-                        client.include(JSONArray(copies).toString())
                         message(if (sources.first() is ShareSource.Incoming) "已将副本加入共享。" else "已导入 ${sources.size} 个文件。")
+                        true
                     }
                 }
+            } catch (e: OperationCanceledException) {
+                message(when {
+                    e.message == IMPORT_CANCEL_INCOMPLETE -> IMPORT_CANCEL_INCOMPLETE
+                    current.value.importProgress?.phase == ImportPhase.Cancelling -> "已取消导入。"
+                    else -> "文件读取中断，请重新导入。"
+                })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 message(e.message ?: "导入失败，请重试。")
             } finally {
-                current.update { it.copy(importing = false) }
+                current.update { if (it.importProgress?.id == task.id) it.copy(importProgress = null) else it }
             }
         }
         return true

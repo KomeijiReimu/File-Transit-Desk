@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -225,9 +226,11 @@ internal class DocumentFolders(context: Context) {
         check(prefs.edit().clear().commit())
     }
 
-    private fun children(tree: Uri, columns: Array<String>, visit: (Cursor) -> Unit) {
+    private fun children(tree: Uri, columns: Array<String>, signal: CancellationSignal? = null, visit: (Cursor) -> Unit) {
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-        checkNotNull(resolver.query(uri, columns, null, null, null)).use { rows ->
+        signal?.throwIfCanceled()
+        checkNotNull(resolver.query(uri, columns, null, null, null, signal)).use { rows ->
+            signal?.throwIfCanceled()
             if (rows.extras.getBoolean(DocumentsContract.EXTRA_LOADING) || rows.extras.containsKey(DocumentsContract.EXTRA_ERROR)) {
                 throw StorageIssue("暂时无法读取完整的文件列表，请稍后再试。")
             }
@@ -256,11 +259,11 @@ internal class DocumentFolders(context: Context) {
 
     // Re-list before copying; a stale selection must not follow a renamed,
     // moved, replaced or newly virtual document. Never accept a URI from UI.
-    fun selected(selection: FolderSelection, ids: List<String>): List<ShareSource.Document> {
+    fun selected(selection: FolderSelection, ids: List<String>, signal: CancellationSignal? = null): List<ShareSource.Document> {
         require(ids.size in 1..100 && ids.distinct().size == ids.size)
         val requested = ids.map { checkNotNull(selection.entries[it]) }.associateBy { it.uri }
         val found = mutableListOf<ShareSource.Document>()
-        scan(selection.tree) { uri, title, size, modified ->
+        scan(selection.tree, signal) { uri, title, size, modified ->
             val old = requested[uri] ?: return@scan
             if (old.name == title && old.modified == modified && (size == null || old.size == size)) {
                 found.add(ShareSource.Document(uri, old))
@@ -270,13 +273,14 @@ internal class DocumentFolders(context: Context) {
         return found
     }
 
-    private fun scan(tree: Uri, visit: (Uri, String, Long?, Long?) -> Unit): Boolean {
+    private fun scan(tree: Uri, signal: CancellationSignal? = null, visit: (Uri, String, Long?, Long?) -> Unit): Boolean {
         val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
             Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
         val seen = mutableSetOf<String>()
         var count = 0
-        children(tree, columns) { rows ->
+        children(tree, columns, signal) { rows ->
             while (rows.moveToNext() && ++count <= IMPORT_LIMIT) {
+                signal?.throwIfCanceled()
                 val id = rows.getString(0)?.takeIf { it.isNotEmpty() } ?: continue
                 check(seen.add(id))
                 val title = rows.getString(1) ?: continue

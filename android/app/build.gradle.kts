@@ -28,6 +28,7 @@ android {
         sourceSets.getByName("debug") {
             manifest.srcFile("src/emulator/AndroidManifest.xml")
             res.srcDir("src/emulator/res")
+            java.srcDir("src/emulator/java")
         }
         sourceSets.getByName("androidTest").java.srcDir("src/emulatorTest/java")
     }

@@ -17,7 +17,7 @@ device() {
 mkdir -p acceptance
 # The workflow uploads these exact paths even on failure. Never leave a
 # previous run's public files in place if this run produces fewer captures.
-rm -f -- acceptance/{compose,visitor,inbox,pending}.png acceptance/checks.txt
+rm -f -- acceptance/{compose,visitor,import,inbox,pending}.png acceptance/checks.txt
 device INSTALL_APP install -t -r android/app/build/outputs/apk/debug/app-debug.apk
 device INSTALL_TEST install -t -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 device GRANT shell pm grant desk.transit android.permission.POST_NOTIFICATIONS
@@ -36,10 +36,10 @@ timeout 6m adb shell am instrument -w -r -e acceptanceRun "$run" desk.transit.te
 # Never echo the runner stream, exception stack or HTTP body. Even on a
 # timeout collect only the last safe progress markers. Never copy stale files
 # from a previous app run or arbitrary assets from the device.
-visitor='SCREENSHOT|VISITOR_SCREEN|LOOPBACK_UI|LOCAL_LINK|VISIT|ACTIVITY|PASSWORD|OPEN_ACCESS|LIMITS|LIVE_FILES|FILE_CONTROLS|VISITOR_CHAT'
+visitor='SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS|IMPORT_CANCEL|IMPORT_CLEANUP|LOOPBACK_UI|LOCAL_LINK|VISIT|ACTIVITY|PASSWORD|OPEN_ACCESS|LIMITS|LIVE_FILES|FILE_CONTROLS|VISITOR_CHAT'
 extra='SHARE_SEND|SHARE_PENDING|SHARE_CONFIRM|SHARE_COPY|SHARE_CLEANUP|EXPORT_PICK|EXPORT_BYTES|EXPORT_CLEANUP|LEGACY_INBOX|IMMEDIATE_STOP|STOPPED|DARK_MODE|INBOX_SCREEN|PENDING_EXPORTS|PENDING_SCREEN|PENDING_SETTINGS|PENDING_CLEAR|RESTORE_THEME|SHARE_INCOMING|SAF_FOLDER'
 phases="READY|NETWORK|IMPORT|START|HEALTH|QUICK_GUARD|OLD_TOKEN|UPLOAD_TOKEN|RAW_LEASE|RAW_UPLOAD|RAW_VALIDATE|RAW_RECEIPT|RAW_FAILURE_RECEIPT|MULTIPART|INBOX|DOWNLOAD_TOKEN|DOWNLOAD_LEASE|DOWNLOAD|INBOX_UI|STOP_UI|STOP_NOTIFICATION|STOPPED|GOROUTINES|PAUSE_OPEN|PAUSE_LEASE|PAUSE_SEND|PAUSE_REGISTER|DRAIN|CONFIRM_CANCEL|$visitor|$extra"
-failures='HTTP_400_FORMAT|HTTP_400_STREAM|HTTP_400_READ|HTTP_400_SIZE|HTTP_400|HTTP_401|HTTP_403|HTTP_404|HTTP_409|HTTP_411|HTTP_413|HTTP_429|HTTP_5XX|HTTP_OTHER|NETWORK_TIMEOUT|UI_TIMEOUT|IO|PERMISSION|JSON|ASSERTION|UNEXPECTED'
+failures='HTTP_400_FORMAT|HTTP_400_STREAM|HTTP_400_READ|HTTP_400_SIZE|HTTP_400|HTTP_401|HTTP_403|HTTP_404|HTTP_409|HTTP_411|HTTP_413|HTTP_429|HTTP_5XX|HTTP_OTHER|NETWORK_TIMEOUT|UI_TIMEOUT|IO|PERMISSION|JSON|ASSERTION|UNEXPECTED|ARGUMENT|MISSING_ITEM|STATE_TIMEOUT|PROVIDER|INTERRUPTED'
 probes='SPACE_BYTES|DIRECTORY|CREATE|WRITE|CHMOD|HARDLINK|CLOSE|REMOVE_LINK|REMOVE_FILE|REMOVE_DIR'
 states='READY|UPLOADING|COMMITTING|COMPLETED|FAILED|CANCELLED|UNKNOWN|UNAVAILABLE'
 theme='SCROLL|OPEN|APPEARANCE|CHOOSE|SELECTED|PERSISTED|CLOSE|DISMISSED'
@@ -64,7 +64,9 @@ captures_ok=true
 if adb exec-out run-as desk.transit cat "files/acceptance-$run-checks.txt" > "$result.report" 2>/dev/null &&
   grep -aEx -e "cycle=[0-5] phase=($phases) (started|ok|failed=($failures)|http=(0|[1-5][0-9]{2})|state=($states))" \
     -e "cycle=5 phase=(DARK_MODE|RESTORE_THEME) theme=($theme)" \
-    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
+    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
+    -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|OTHER|APP) awake=$bool locked=$bool" \
+    -e 'cycle=1 phase=LIVE_FILES liveStep=(CREATE|WRITE|STALE|SELECT|AWAIT_FILE|LINK|REMOVE|CLEANUP|CLEANED)' \
     -e "cycle=[1-5] phase=STOPPED stopStep=($stop_steps)" \
     -e "cycle=[1-5] phase=STOPPED running=$bool stopping=$bool busy=$bool owned=$bool canStart=$bool error=$bool" \
     -e "cycle=[1-5] phase=STOPPED (notification|serviceGone)=$bool" \
@@ -74,6 +76,7 @@ if adb exec-out run-as desk.transit cat "files/acceptance-$run-checks.txt" > "$r
   report_ok=true
   collect_capture compose 1 SCREENSHOT || captures_ok=false
   collect_capture visitor 1 VISITOR_SCREEN || captures_ok=false
+  collect_capture import 1 IMPORT_PROGRESS || captures_ok=false
   collect_capture inbox 5 INBOX_SCREEN || captures_ok=false
   collect_capture pending 5 PENDING_SCREEN || captures_ok=false
 fi

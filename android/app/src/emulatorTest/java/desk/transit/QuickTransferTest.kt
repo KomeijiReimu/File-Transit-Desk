@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.Instrumentation
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -17,6 +18,8 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.StatFs
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -24,6 +27,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
@@ -41,7 +45,9 @@ import java.nio.file.Files
 import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
 import mobile.Mobile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -87,13 +93,14 @@ class QuickTransferTest {
         EXPORT_PICK, EXPORT_BYTES, EXPORT_CLEANUP, PENDING_EXPORTS, PENDING_SCREEN, PENDING_SETTINGS, PENDING_CLEAR,
         VISIT, PASSWORD, OPEN_ACCESS, LIMITS, LIVE_FILES, IMMEDIATE_STOP, LEGACY_INBOX,
         NETWORK, VISITOR_SCREEN, INBOX_SCREEN, ACTIVITY, FILE_CONTROLS, SHARE_INCOMING, SAF_FOLDER, VISITOR_CHAT,
-        LOOPBACK_UI, LOCAL_LINK, DARK_MODE, RESTORE_THEME,
+        LOOPBACK_UI, LOCAL_LINK, DARK_MODE, RESTORE_THEME, IMPORT_PROGRESS, IMPORT_CANCEL, IMPORT_CLEANUP,
     }
 
     private enum class Failure {
         HTTP_400_FORMAT, HTTP_400_STREAM, HTTP_400_READ, HTTP_400_SIZE, HTTP_400,
         HTTP_401, HTTP_403, HTTP_404, HTTP_409, HTTP_411, HTTP_413, HTTP_429, HTTP_5XX, HTTP_OTHER,
         NETWORK_TIMEOUT, UI_TIMEOUT, IO, PERMISSION, JSON, ASSERTION, UNEXPECTED,
+        ARGUMENT, MISSING_ITEM, STATE_TIMEOUT, PROVIDER, INTERRUPTED,
     }
 
     private class HttpFailure(val category: Failure) : Exception()
@@ -174,6 +181,11 @@ class QuickTransferTest {
                 is HttpFailure -> error.category
                 is java.net.SocketTimeoutException -> Failure.NETWORK_TIMEOUT
                 is ComposeTimeoutException -> Failure.UI_TIMEOUT
+                is java.util.concurrent.TimeoutException -> Failure.STATE_TIMEOUT
+                is NoSuchElementException -> Failure.MISSING_ITEM
+                is IllegalArgumentException -> Failure.ARGUMENT
+                is android.os.RemoteException, is android.database.SQLException -> Failure.PROVIDER
+                is InterruptedException, is java.util.concurrent.CancellationException -> Failure.INTERRUPTED
                 is java.io.IOException -> Failure.IO
                 is SecurityException -> Failure.PERMISSION
                 is org.json.JSONException -> Failure.JSON
@@ -399,8 +411,24 @@ class QuickTransferTest {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         check(Build.HARDWARE in setOf("ranchu", "goldfish"))
         captureStep(CaptureStep.WAIT_WINDOW)
-        fun appInFront() = automation.rootInActiveWindow?.packageName?.toString() == app.packageName
-        ui.waitUntil(timeoutMillis = 10_000) { appInFront() }
+        var active = "NONE"
+        fun appInFront(): Boolean {
+            active = when (automation.rootInActiveWindow?.packageName?.toString()) {
+                app.packageName -> "APP"
+                null -> "NONE"
+                "com.android.systemui" -> "SYSTEM_UI"
+                else -> "OTHER"
+            }
+            return active == "APP"
+        }
+        try {
+            ui.waitUntil(timeoutMillis = 10_000) { appInFront() }
+        } catch (timeout: ComposeTimeoutException) {
+            val awake = checkNotNull(app.getSystemService(PowerManager::class.java)).isInteractive
+            val locked = checkNotNull(app.getSystemService(KeyguardManager::class.java)).isKeyguardLocked
+            report.appendText("cycle=$cycle phase=$currentPhase window=$active awake=$awake locked=$locked\n")
+            throw timeout
+        }
         captureStep(CaptureStep.FIXTURE)
         check(state.host == "127.0.0.1" && !state.autoHost && state.link == null && !state.passwordRequired)
         check(state.addresses.all { it == base } && state.interfaces.all { it == "127.0.0.1" || it.startsWith("10.0.2.") })
@@ -408,6 +436,14 @@ class QuickTransferTest {
         check(state.files.singleOrNull()?.name == "fixture.txt" && state.sessions.isEmpty() && state.messages.isEmpty())
         when (name) {
             "compose", "visitor" -> check(cycle == 1 && state.running && state.incoming.isEmpty())
+            "import" -> {
+                check(currentPhase == Phase.IMPORT_PROGRESS && cycle == 1 && state.running && state.incoming.isEmpty())
+                val task = checkNotNull(state.importProgress)
+                check(task.name == ImportFixtureProvider.NAME && task.phase == ImportPhase.Copying &&
+                    task.size == ImportFixtureProvider.SIZE && task.bytes in 1L until ImportFixtureProvider.SIZE)
+                check(state.transfers.isEmpty() && state.pending == 0 && state.message == null)
+                ui.onNodeWithTag("cancel-import").assertIsEnabled().assertIsDisplayed()
+            }
             "inbox", "pending" -> {
                 check(cycle == 5 && state.canStart && darkPreference() == true &&
                     state.incoming.sorted() == List(5) { "inbound-$it.txt" })
@@ -421,10 +457,20 @@ class QuickTransferTest {
             else -> error("Unexpected capture")
         }
         captureStep(CaptureStep.FRAME)
+        val anchor = when (name) {
+            "compose" -> hasTestTag("copy-address")
+            "visitor" -> hasText("上传限制")
+            "import" -> hasTestTag("cancel-import")
+            "inbox" -> hasContentDescription("导出：inbound-4.txt")
+            "pending" -> sheet and hasText("未导出的文件（2）")
+            else -> error("Unexpected capture")
+        }
+        ui.onNode(anchor).assertIsDisplayed()
         check(appInFront())
         val image = checkNotNull(automation.takeScreenshot())
         try {
             check(appInFront())
+            ui.onNode(anchor).assertIsDisplayed()
             captureStep(CaptureStep.PIXELS)
             if (name == "inbox" || name == "pending") checkDarkPixels(image)
             captureStep(CaptureStep.ENCODE)
@@ -483,6 +529,10 @@ class QuickTransferTest {
         check(result.getBoolean("authenticated") && result.getString("role") == "user" && cookie.isNotEmpty())
         return cookie
     }
+
+    private enum class LiveStep { CREATE, WRITE, STALE, SELECT, AWAIT_FILE, LINK, REMOVE, CLEANUP, CLEANED }
+
+    private fun liveStep(part: LiveStep) = report.appendText("cycle=$cycle phase=LIVE_FILES liveStep=$part\n")
 
     private fun checkVisitorAccess() {
         val owner = checkNotNull(state.serviceId)
@@ -548,24 +598,33 @@ class QuickTransferTest {
         }
         step(Phase.LIVE_FILES) {
             val name = "live-${UUID.randomUUID()}.txt"
+            liveStep(LiveStep.CREATE)
             val uri = createDownload(name)
-            try {
+            withCleanup({
+                liveStep(LiveStep.CLEANUP)
+                check(app.contentResolver.delete(uri, null, null) == 1)
+                liveStep(LiveStep.CLEANED)
+            }) {
+                liveStep(LiveStep.WRITE)
                 checkNotNull(app.contentResolver.openOutputStream(uri)).use { it.write(payload) }
                 // Password and chat edits replaced the listener but not its
                 // foreground service. A late picker result must not publish.
+                liveStep(LiveStep.STALE)
                 check(state.serviceId == owner && state.managementId != pickedBeforeRestart.managementId)
                 check(state.canImport && !desk.includePicked(listOf(uri), pickedBeforeRestart))
                 check(!state.importing && state.files.none { it.name == name })
                 // Explicitly confirming the same source now is still allowed.
+                liveStep(LiveStep.SELECT)
                 desk.include(listOf(uri))
+                liveStep(LiveStep.AWAIT_FILE)
                 await { state.running && state.canEdit && state.files.any { it.name == name } }
                 val id = state.files.single { it.name == name }.id
+                liveStep(LiveStep.LINK)
                 token(id, "download")
+                liveStep(LiveStep.REMOVE)
                 desk.remove(id)
                 await { state.running && state.canEdit && state.files.none { it.id == id } }
                 check(state.serviceId == owner && state.addresses == listOf(base))
-            } finally {
-                check(app.contentResolver.delete(uri, null, null) == 1)
             }
         }
     }
@@ -751,7 +810,17 @@ class QuickTransferTest {
         val moving = running.copy(active = 1, managementId = "first")
         check(moving.canImport && !moving.canEdit && moving.messageGeneration == null)
         check(!moving.copy(changing = true).canImport && !moving.copy(storageBusy = true).canImport)
-        check(!moving.copy(importing = true).canImport && !moving.copy(draining = true).canImport)
+        val task = ImportProgress()
+        val importing = moving.copy(importProgress = task)
+        check(!importing.canImport && !moving.copy(draining = true).canImport)
+        val claims = MutableStateFlow(importing)
+        check(claims.claimImport("previous", ImportPhase.Cancelling) == null)
+        check(claims.claimImport(task.id, ImportPhase.Publishing) != null)
+        check(claims.value.busy && claims.claimImport(task.id, ImportPhase.Cancelling) == null)
+        claims.value = importing.copy(importProgress = task.copy(phase = ImportPhase.Copying))
+        check(claims.claimImport(task.id, ImportPhase.Cancelling) != null)
+        check(claims.claimImport(task.id, ImportPhase.Publishing) == null)
+        check(claims.claimImport(task.id, ImportPhase.Cancelling) == null)
         val target = moving.importTarget
         check(moving.copy(active = 0).sameImportTarget(target))
         check(!moving.copy(serviceId = "new").sameImportTarget(target))
@@ -774,6 +843,56 @@ class QuickTransferTest {
             put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
         }),
     )
+
+    private fun checkImportCancellation() {
+        val before = state
+        val outbox = File(app.filesDir.canonicalFile, "transit/outbox")
+        fun directories() = checkNotNull(outbox.listFiles()).toSet()
+        val original = directories()
+        step(Phase.IMPORT_PROGRESS) {
+            check(before.canImport && before.running && before.importProgress == null)
+            check(desk.includePicked(listOf(ImportFixtureProvider.source), before.importTarget))
+            val pipe = ImportFixtureProvider.writer.get(10, TimeUnit.SECONDS)
+            ParcelFileDescriptor.AutoCloseOutputStream(pipe).use { source ->
+                await { state.importProgress?.phase == ImportPhase.Copying }
+                val task = checkNotNull(state.importProgress)
+                desk.cancelImport("previous")
+                check(state.importProgress == task)
+                source.write(ByteArray(4096))
+                fun staged() = (directories() - original).singleOrNull()?.resolve(ImportFixtureProvider.NAME)
+                await { staged()?.length() == 4096L }
+                // Advance beyond the progress throttle, not the time needed to copy.
+                SystemClock.sleep(200)
+                source.write(ByteArray(4096))
+                await { state.importProgress?.bytes == 8192L && staged()?.length() == 8192L && state.message == null }
+                for (tab in Folder.entries) {
+                    cabinetList().performScrollToNode(hasText(tab.label) and hasClickAction())
+                    ui.onNode(hasText(tab.label) and hasClickAction()).performClick().assertIsSelected()
+                    cabinetList().performScrollToNode(hasTestTag("import-progress"))
+                    ui.onNodeWithTag("import-progress").performScrollTo().assertIsDisplayed()
+                    ui.onNodeWithText(ImportFixtureProvider.NAME).assertIsDisplayed()
+                    ui.onNodeWithText("已复制 ", substring = true).assertIsDisplayed()
+                    ui.onNodeWithText("暂无进行中的传输").assertDoesNotExist()
+                    check(state.importProgress?.id == task.id)
+                }
+                screenshot("import")
+                step(Phase.IMPORT_CANCEL) {
+                    ui.onNodeWithTag("cancel-import").assert(hasText("取消导入")).performClick()
+                    // Release the write end after the stop signal, never before it.
+                    await { task.signal.isCanceled }
+                }
+            }
+        }
+        step(Phase.IMPORT_CLEANUP) {
+            await { state.canImport && !state.importing }
+            check(state.sameImportTarget(before.importTarget) && state.files == before.files && directories() == original)
+            ui.onNodeWithTag("import-progress").assertDoesNotExist()
+            request("/api/health")
+            cabinetList().performScrollToNode(hasText(Folder.Files.label) and hasClickAction())
+            ui.onNode(hasText(Folder.Files.label) and hasClickAction()).performClick()
+            cabinetList().performScrollToIndex(0)
+        }
+    }
 
     private fun checkSharedCopy() {
         val name = "share-${UUID.randomUUID()}.txt"
@@ -1027,6 +1146,9 @@ class QuickTransferTest {
     @Test fun quickTransfer() {
         check(report.createNewFile())
         step(Phase.READY) {
+            // Only the emulator fixture stays awake. Keep all foreground checks
+            // before and after capture, even if another window takes focus.
+            ui.activityRule.scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
             checkRecoveryGuards()
             await { state.ready && !state.busy }
             check(!state.running && !state.passwordRequired && state.files.isEmpty() && state.incoming.isEmpty())
@@ -1105,7 +1227,8 @@ class QuickTransferTest {
                     ui.onNodeWithText("停止共享").assertIsEnabled()
                     check(state.running && state.files == previousFiles && state.host == "127.0.0.1" && !state.autoHost)
                 }
-                // Copy only after both captures, never capture the clipboard overlay.
+                checkImportCancellation()
+                // Copy only after all three captures, never capture the clipboard overlay.
                 step(Phase.LOOPBACK_UI) { copyLoopbackAddress() }
                 checkVisitorAccess()
             }
