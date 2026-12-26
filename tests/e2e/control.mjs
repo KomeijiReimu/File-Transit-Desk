@@ -163,6 +163,7 @@ export async function setInboxAccess(desk, username, shot) {
   const row = resource(page, '收件箱')
   await button(row, '编辑').click()
   const form = dialog(page, '编辑共享内容')
+  await checkUploadOnlyHint(form.locator('#hd-upload-only-hint'))
   const scope = form.getByRole('group', { name: '访问范围', exact: true })
   await scope.getByRole('radio', { name: username ? '指定账号' : '所有登录用户', exact: true }).check()
   if (username) {
@@ -179,6 +180,11 @@ export async function setInboxAccess(desk, username, shot) {
   }, { localOnly: true })
   await form.waitFor({ state: 'hidden' })
   await row.getByText(/指定账号和管理员/).waitFor({ state: username ? 'visible' : 'detached' })
+}
+
+export async function checkUploadOnlyHint(hint) {
+  await hint.waitFor()
+  assert.equal(await hint.innerText(), '管理员仍可查看文件列表，但不能预览或下载文件。')
 }
 
 // Check both the initial submission and the committed selection. A later

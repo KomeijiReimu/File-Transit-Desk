@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 import { password, scratch, withDesktop } from './desktop.mjs'
-import { adminUsername, button, checkUndoAddition, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, savePrivateFile, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
+import { adminUsername, button, checkUndoAddition, checkUploadOnlyHint, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, savePrivateFile, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
 import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
 import { mobileWorkspace, staleDelivery } from './mobile.mjs'
 import { homeDownloads, previewLibrary, refreshFolder } from './previews.mjs'
@@ -1329,22 +1329,18 @@ async function startService(desk, root) {
   await mkdir(empty, { recursive: true })
   // The mobile fixture used a separate profile. Its resources must not be
   // substituted for the account directory after switching access methods.
-  try {
-    const admin = password()
-    const guest = password()
-    await configure(desk, 'accounts', { admin, guest })
-    assert(!desk.state.settings.resources.some(item => item.name === 'media-readonly' || item.name === 'mobile-inbox'))
-    // Account profiles own their resource list; never edit a visitor draft.
-    await setResource(desk, { path: shared, name: '收件箱', edit: true, download: true })
-    const { settings, adminConfigured, guestEnabled } = await startSharing(desk)
-    assert(adminConfigured && guestEnabled && settings.username === adminUsername)
-    assert(settings.mode === 'server' && settings.access === 'accounts')
-    const directory = settings.resources.find(resource => resource.path === shared)
-    assert(directory?.id && directory.type === 'directory' && directory.allowDownload && directory.allowUpload)
-    return { origin: desk.origin, shared, empty, dirId: directory.id, admin, guest }
-  } finally {
-    await desk.page.close()
-  }
+  const admin = password()
+  const guest = password()
+  await configure(desk, 'accounts', { admin, guest })
+  assert(!desk.state.settings.resources.some(item => item.name === 'media-readonly' || item.name === 'mobile-inbox'))
+  // Keep this window open to manage the same links later created in Web.
+  await setResource(desk, { path: shared, name: '收件箱', edit: true, download: true })
+  const { settings, adminConfigured, guestEnabled } = await startSharing(desk)
+  assert(adminConfigured && guestEnabled && settings.username === adminUsername)
+  assert(settings.mode === 'server' && settings.access === 'accounts')
+  const directory = settings.resources.find(resource => resource.path === shared)
+  assert(directory?.id && directory.type === 'directory' && directory.allowDownload && directory.allowUpload)
+  return { origin: desk.origin, shared, empty, dirId: directory.id, admin, guest }
 }
 
 async function login(page, username, secret, target) {
@@ -1613,6 +1609,15 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
   const member = account => people.getByRole('checkbox', { name: account.username, exact: true })
   await member(first).check()
   assert.equal(await people.getByRole('checkbox', { name: 'guest', exact: true }).count(), 0)
+  const download = form.getByRole('checkbox', { name: '允许浏览和下载', exact: true })
+  const upload = form.getByRole('checkbox', { name: '允许上传', exact: true })
+  await upload.check()
+  await download.uncheck()
+  const hint = form.locator('#resource-upload-only-hint')
+  await checkUploadOnlyHint(hint)
+  await download.check()
+  await upload.uncheck()
+  await hint.waitFor({ state: 'detached' })
   await shot(admin, 'web-account-selection')
   const endpoint = `${origin}/api/config/resources`
   const [created] = await Promise.all([admin.waitForResponse(endpoint), button(form, '添加').click()])
@@ -1809,7 +1814,55 @@ async function missingShareReply(admin, service) {
   })
 }
 
-async function shareReceipt(browser, admin, service) {
+async function revokeFromDesk(desk, admin, otherName, otherId) {
+  const name = 'receipt-check.txt'
+  const webRow = admin.locator('.tokens-table tbody tr').filter({ hasText: name })
+  await text(webRow, '可用').waitFor()
+  const id = await webLinkNumber(webRow)
+  assert.notEqual(id, otherId)
+  const { page, api } = desk
+  await page.bringToFront()
+  await button(page, '链接').click()
+  const records = dialog(page, '链接')
+  const target = records.locator(`#hd-link-${id}`)
+  const other = records.locator(`#hd-link-${otherId}`)
+  await text(target, name).waitFor()
+  await text(other, otherName).waitFor()
+  await text(target, `收件箱 · 下载 #${id}`).waitFor()
+  const revoke = button(records.locator('li').filter({ has: page.locator(`#hd-link-${id}`) }), '撤销链接')
+  assert.equal(await revoke.getAttribute('aria-describedby'), `hd-link-${id}`)
+  await revoke.click()
+  const confirm = dialog(page, '撤销链接？')
+  const summary = confirm.locator('#hd-confirm-target')
+  await text(summary, `收件箱 · 下载 #${id}`).waitFor()
+  await text(summary, name).waitFor()
+  const submit = button(confirm, '确认撤销')
+  assert.equal(await submit.getAttribute('aria-describedby'), 'hd-confirm-target')
+  await confirm.screenshot({ path: join(output, 'desk-revoke-target.png'), animations: 'disabled' })
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url().startsWith(`${api}/revoke?`) && r.request().method() === 'POST'), submit.click(),
+  ])
+  assert(response.ok() && response.request().postDataJSON().id === id)
+  await confirm.waitFor({ state: 'hidden' })
+  await target.getByText(/^已撤销/).waitFor()
+  await other.getByText(/^有效/).waitFor()
+  const [list] = await Promise.all([
+    admin.waitForResponse(r => new URL(r.url()).pathname === '/api/tokens' && r.request().method() === 'GET'),
+    admin.reload(),
+  ])
+  assert(list.ok())
+  await text(webRow, '已撤销').waitFor()
+  assert.equal(await webLinkNumber(webRow), id)
+  report.at(-1).deskRevoke = { relativePathMatched: true, recordNumberMatched: true, revokedOnWeb: true }
+}
+
+async function webLinkNumber(row) {
+  const match = (await row.locator('[id^=token-target-]').innerText()).match(/收件箱 · #(\d+)/)
+  assert(match && Number.isSafeInteger(Number(match[1])) && Number(match[1]) > 0)
+  return Number(match[1])
+}
+
+async function shareReceipt(browser, admin, service, desk) {
   // Create both through the UI so we can actually download from the other
   // address after revocation, not just trust that the list still says valid.
   const name = 'receipt-pair.txt'
@@ -1823,12 +1876,15 @@ async function shareReceipt(browser, admin, service) {
   await button(admin, '生成链接').click()
   await text(rows, '可用').waitFor()
   assert.equal(await rows.count(), 1)
+  const otherId = await webLinkNumber(rows)
   const other = new URL(await linkInput.inputValue())
   assert(other.origin === service.origin && /^\/share\/[^/]+$/.test(other.pathname))
   await button(admin, '生成链接').click()
   await rows.nth(1).waitFor()
   const current = rows.filter({ hasText: '本次创建' })
   await current.waitFor()
+  const currentId = await webLinkNumber(current)
+  assert.notEqual(otherId, currentId)
   assert.equal(await rows.count(), 2)
   assert.equal(await admin.locator('.tokens-table tbody tr.is-receipt').count(), 1)
   const address = new URL(await linkInput.inputValue())
@@ -1870,7 +1926,7 @@ async function shareReceipt(browser, admin, service) {
     await button(previous, '撤销').click()
     const confirm = dialog(admin, '撤销此分享链接？')
     await confirm.getByText(/这是上次创建的链接/).waitFor()
-    await text(confirm, `下载 · 收件箱 · ${name}`).waitFor()
+    await text(confirm, `下载 · 收件箱 · ${name} · #${currentId}`).waitFor()
     await button(confirm, '确认撤销').click()
     await created.waitFor({ state: 'detached' })
     await text(rows, '已撤销').waitFor()
@@ -1880,6 +1936,7 @@ async function shareReceipt(browser, admin, service) {
     await visitor.reload()
     await text(visitor, '该分享链接已被撤销。').waitFor()
     assert.equal(await button(visitor, '下载文件').count(), 0)
+    await revokeFromDesk(desk, admin, name, otherId)
     await visitor.goto(other.href)
     const [download] = await Promise.all([visitor.waitForEvent('download'), tap(button(visitor, '下载文件'))])
     assert.deepEqual(await readFile(await download.path()), bytes)
@@ -2069,7 +2126,8 @@ async function run() {
       await step('Anonymous: use a single-use download', () => oneTimeShare(browser, admin, service, 'download'))
       await step('Anonymous: use a single-use upload', () => oneTimeShare(browser, admin, service, 'upload'))
       await step('Administrator: check records after losing a committed share response', () => missingShareReply(admin, service))
-      await step('Administrator: edit the draft and revoke only the newly created link', () => shareReceipt(browser, admin, service))
+      await step('Administrator: identify and revoke distinct links on Web and desktop', () => shareReceipt(browser, admin, service, desk))
+      await desk.page.close()
       await step('Administrator: render and page a thousand-file directory', () =>
         observeDirectory(admin, service, shot, report.at(-1)))
       await step('Administrator: add a path without an ID and change access between two signed-in phones', () =>
