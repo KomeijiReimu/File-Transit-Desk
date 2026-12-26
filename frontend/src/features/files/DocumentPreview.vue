@@ -32,7 +32,7 @@ watch(() => props.source, () => move(0))
   <div v-if="page" class="document-preview">
     <div ref="reading" class="document-reading" role="region" aria-label="文档内容" tabindex="0">
       <strong><bdi>{{ name }}</bdi></strong>
-      <p>{{ page.rows ? '仅显示单元格的值，不显示公式和样式。' : '仅显示提取的文字，不含原排版和插图。' }}</p>
+      <p>{{ page.rows ? '部分工作表可能未显示。公式结果可能为空或不是最新值，日期可能显示为数字。' : '只预览文字，不显示原排版和插图。部分文字或页面可能未显示。' }}</p>
       <p v-if="source.truncated" class="document-cut">仅预览部分内容。下载文件可查看完整文档。</p>
       <h3><template v-if="page.rows">工作表：</template><bdi class="document-title">{{ page.title }}</bdi></h3>
       <div v-if="page.rows" :key="index" class="document-table" role="region" :aria-label="`工作表 ${page.title}`" tabindex="0">
@@ -51,7 +51,7 @@ watch(() => props.source, () => move(0))
     <div v-if="source.pages.length > 1" class="document-pages">
       <button type="button" class="file-tool" aria-label="上一页" :aria-description="source.pages[index - 1]?.title"
         :aria-disabled="index === 0" @click="move(index - 1)"><FileToolIcon name="back" /><span>上一页</span></button>
-      <span role="status" aria-atomic="true">{{ index + 1 }} / {{ source.pages.length }}<span class="visually-hidden">，{{ page.title }}</span></span>
+      <span role="status" aria-atomic="true">预览 {{ index + 1 }}/{{ source.pages.length }}<span class="visually-hidden">，{{ page.title }}</span></span>
       <button type="button" class="file-tool" aria-label="下一页" :aria-description="source.pages[index + 1]?.title"
         :aria-disabled="index === source.pages.length - 1" @click="move(index + 1)"><span>下一页</span><FileToolIcon name="chevron" /></button>
     </div>
