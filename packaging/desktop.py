@@ -24,7 +24,7 @@ def matrix():
     if os.environ["FULL"] == "true":
         targets += [
             ("ubuntu-24.04-arm", "linux", "arm64"),
-            ("macos-15", "darwin", "arm64"),
+            ("macos-26", "darwin", "arm64"),
             ("macos-15-intel", "darwin", "amd64"),
         ]
     if os.environ["WINDOWS_ARM64"] == "true":
