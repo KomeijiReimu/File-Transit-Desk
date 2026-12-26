@@ -23,7 +23,7 @@ import '@/features/host/host.css'
 
 const {
   state, storage, settings, system, pending, locked, busy, hasDrafts, error, connectionError, expired, exited,
-  selected, item, pendingResource, sharePath, panel, editing, waitingForExit, waitingForTransfers, interruptDisabled, acceptPending, ignorePending, offerImport,
+  selected, item, pendingResource, sharePath, panel, editing, waitingForExit, stopStatus, interruptDisabled, acceptPending, ignorePending, offerImport,
   importCopy, importFiles, importedPath, notice, undoable, undoAddition, refresh, open, fail, switchAccess, selectResource,
   saveResource, setStorage, save, start, generateLink, stop, quit, toggleIntegration,
 } = useHost(takeLaunchKey())
@@ -44,7 +44,6 @@ function openSettings(access = false) {
   open('settings')
 }
 const blocked = computed(() => connectionError.value || (locked.value ? '正在停止共享，请稍后重试。' : ''))
-const stopStatus = computed(() => waitingForTransfers.value ? '正在等待传输完成' : '正在停止共享')
 const additionImpact = computed(() => state.value ? resourceNotice(state.value, false) : '')
 const resourceAction = computed(() => {
   const resource = settings.value?.resources[editing.value]
@@ -303,7 +302,7 @@ async function closeTransfers() {
             <p>{{ resourceAction.text }}</p>
             <p v-if="resourceAction.impact">{{ resourceAction.impact }}</p>
           </template>
-          <p v-else-if="pending === 'stop' || pending === 'stop-now'" role="status">{{ stopStatus }}</p>
+          <p v-else-if="connectionError || pending === 'stop' || pending === 'stop-now'" role="status">{{ stopStatus }}</p>
           <p v-else>立即停止会中断 {{ state.active }} 项传输。</p>
           <p v-if="error || connectionError" role="alert" class="hd-error">{{ error || connectionError }}</p>
           <div class="hd-actions">

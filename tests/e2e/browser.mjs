@@ -331,7 +331,46 @@ async function checkQuickTarget(browser, root, desk) {
   return { path, destination }
 }
 
-async function escalateStop(page, panel, progress, upload, inbox, fileSize, before) {
+// The host has accepted the command, but the operator never gets its reply.
+// Only a later state read can establish that it is safe to start sharing again.
+async function loseStopReply(page, result) {
+  const api = new URL('/control/api/', page.url()).href
+  const force = api + 'stop-now'
+  let accepted = false, posts = 0
+  const withhold = async route => {
+    if (route.request().method() !== 'POST') return route.continue()
+    if (++posts === 1) {
+      const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 }).catch(() => null)
+      accepted = response?.ok() && (await response.json().catch(() => null))?.ok === true
+      await response?.dispose()
+    }
+    await route.abort('failed')
+  }
+  await page.route(force, withhold)
+  try {
+    const prompt = dialog(page, '停止共享？')
+    const [failed] = await Promise.all([
+      page.waitForEvent('requestfailed', req => req.url() === force && req.method() === 'POST'),
+      page.waitForResponse(async response => {
+        if (!accepted || response.url() !== api + 'state' || !response.ok()) return false
+        const state = await response.json().catch(() => null)
+        return state?.running === false && state.stopping === false && state.active === 0
+      }),
+      button(prompt, '立即停止').click(),
+    ])
+    assert(accepted && failed.failure())
+    await prompt.waitFor({ state: 'detached' })
+    await button(page, '开启共享').waitFor()
+    assert(await button(page, '开启共享').isEnabled())
+    assert.equal(await page.getByRole('alert').count(), 0)
+    assert.equal(posts, 1)
+    Object.assign(result, { posts, accepted, replyLost: true, stopped: true, startEnabled: true })
+  } finally {
+    await page.unroute(force, withhold)
+  }
+}
+
+async function escalateStop(page, panel, progress, upload, inbox, fileSize, before, loseReply) {
   const api = new URL('/control/api/', page.url()).href
   const result = report.at(-1).stopEscalation = {}
   const [stage, ...other] = (await readdir(inbox)).filter(name => !before.includes(name))
@@ -344,6 +383,7 @@ async function escalateStop(page, panel, progress, upload, inbox, fileSize, befo
   // active upload before asking to stop, or it could legitimately skip the dialog.
   await button(page, '传输').locator('small').filter({ hasText: /^1$/ }).waitFor()
   await button(page, '停止共享').click()
+  if (loseReply) return loseStopReply(page, result)
   const [stop, state] = await Promise.all([
     page.waitForResponse(api + 'stop'),
     page.waitForResponse(async response => {
@@ -378,13 +418,14 @@ async function escalateStop(page, panel, progress, upload, inbox, fileSize, befo
   assert(fresh?.ok())
   const current = await fresh.json()
   assert(current.stopping && current.waitingForTransfers && current.active === 1)
-  await panel.getByRole('alert').waitFor()
+  await panel.getByRole('alert').filter({ hasText: /^未能确认立即停止。请重试。$/ }).waitFor()
   await panel.getByTestId('host-draining').filter({ hasText: /^正在等待传输完成$/ }).waitFor()
   await progress.waitFor()
   assert(await button(panel, '立即停止').isEnabled())
   assert(!upload.destroyed)
   await shot(page, 'control-stop-retry')
   result.waitingAfterLostCommand = true
+  result.retryAfterReadback = true
 
   // Hold the retry briefly, then dispatch the real command. This makes the
   // feedback observable even on a host that finishes in a single frame.
@@ -414,7 +455,7 @@ async function escalateStop(page, panel, progress, upload, inbox, fileSize, befo
   }
 }
 
-async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false, escalate = false } = {}) {
+async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false, stopFault } = {}) {
   const before = await readdir(inbox)
   const fileName = quitting ? 'cancel-during-quit.txt' : 'cancel-me.txt'
   const fileSize = 1024 * 1024
@@ -444,8 +485,8 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
     const transfer = panel.getByTestId('host-transfer').filter({ hasText: fileName })
     const progress = transfer.locator('progress[value]:not([value="0"])')
     await progress.waitFor()
-    if (escalate) {
-      await escalateStop(page, panel, progress, upload, inbox, fileSize, before)
+    if (stopFault) {
+      await escalateStop(page, panel, progress, upload, inbox, fileSize, before, stopFault === 'reply')
       await closed
       assert(!deadline.aborted)
       assert.deepEqual(await readdir(inbox), before)
@@ -469,9 +510,27 @@ async function cancelInboxTransfer(page, origin, path, inbox, { quitting = false
       // The quit flow must reopen the live transfer list without another click.
       await page.getByTestId('host-draining').filter({ hasText: '正在等待传输完成' }).first().waitFor()
       await progress.waitFor()
+      // With quit still pending there is no fresh state snapshot. An unreachable
+      // stop endpoint cannot tell the operator whether the host acted or not.
+      const force = new URL('/control/api/stop-now', page.url()).href
+      await page.route(force, route => route.abort('connectionfailed'), { times: 1 })
+      const [lost] = await Promise.all([
+        page.waitForEvent('requestfailed', request => request.url() === force && request.method() === 'POST'),
+        button(panel, '立即停止').click(),
+      ])
+      assert(lost.failure())
+      const unknown = page.getByTestId('host-draining').filter({ hasText: /^暂时无法确认停止进度$/ })
+      await unknown.waitFor()
+      await panel.getByRole('alert').waitFor()
+      assert(!quitSettled && !upload.destroyed && await button(panel, '立即停止').isEnabled())
+      await shot(page, 'control-quit-uncertain')
       await button(panel, '关闭').click()
+      await unknown.waitFor()
       await button(page, '传输').click()
+      await panel.getByTestId('host-draining').filter({ hasText: /^暂时无法确认停止进度$/ }).waitFor()
+      assert(await button(panel, '立即停止').isEnabled())
       await progress.waitFor()
+      report.at(-1).quitInterrupt = { requestDropped: true, unknownAfterReopen: true, retryEnabled: true }
     } else {
       await shot(page, 'control-transfer-active')
     }
@@ -1477,26 +1536,31 @@ async function run() {
       }
     }
     await step('Offline QR fixture: keyboard, motion and theme', () => qrPreview(browser))
-    try {
-      await step('Desktop: retry a lost stop command while draining a real upload', () => withDesktop(async (control, root) => {
-        const page = await newPage(browser)
-        try {
-          const desk = await connectDesk(page, control, root)
-          await configure(desk, 'open')
-          await startSharing(desk)
-          const previous = join(desk.inbox, 'previous.txt')
-          const bytes = Buffer.from('Previous delivery\n先前已收件\n')
-          await writeFile(previous, bytes, { flag: 'wx' })
-          const path = await inboxLink(page, desk.origin, '收件箱')
-          await cancelInboxTransfer(page, desk.origin, path, desk.inbox, { escalate: true })
-          assert.deepEqual(await readFile(previous), bytes)
-          report.at(-1).stopEscalation.previousMatchedBytes = bytes.length
-        } finally {
-          await page.close()
-        }
-      }))
-    } catch (error) {
-      failures.push(error)
+    for (const [name, stopFault] of [
+      ['Desktop: retry a lost stop command while draining a real upload', 'request'],
+      ['Desktop: recover after losing the reply to an accepted immediate stop', 'reply'],
+    ]) {
+      try {
+        await step(name, () => withDesktop(async (control, root) => {
+          const page = await newPage(browser)
+          try {
+            const desk = await connectDesk(page, control, root)
+            await configure(desk, 'open')
+            await startSharing(desk)
+            const previous = join(desk.inbox, 'previous.txt')
+            const bytes = Buffer.from('Previous delivery\n先前已收件\n')
+            await writeFile(previous, bytes, { flag: 'wx' })
+            const path = await inboxLink(page, desk.origin, '收件箱')
+            await cancelInboxTransfer(page, desk.origin, path, desk.inbox, { stopFault })
+            assert.deepEqual(await readFile(previous), bytes)
+            report.at(-1).stopEscalation.previousMatchedBytes = bytes.length
+          } finally {
+            await page.close()
+          }
+        }))
+      } catch (error) {
+        failures.push(error)
+      }
     }
     await withDesktop(async (control, root) => {
       const desk = await step('Desktop: start passwordless loopback sharing without issuing a link', () => startOpen(browser, control, root))

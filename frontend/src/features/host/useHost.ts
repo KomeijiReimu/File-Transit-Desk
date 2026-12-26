@@ -18,6 +18,11 @@ type Saved = { state: HostState; added: SaveResult['added'] }
 const drainDelays = [60, 120, 250, 500]
 const staleForm = '设置已更改，请关闭后重新打开再保存。'
 const unconfirmedLink = '未能确认临时链接是否已创建。请先到主界面底部的「链接」中查看，以免重复创建。'
+const retryStop = '未能确认立即停止。请重试。'
+
+function isWaiting(current?: HostState) {
+  return current?.stopping && current.active > 0 && current.waitingForTransfers === true
+}
 
 function sameContent(a: Resource, b: Resource) {
   return a.type === b.type && a.path === b.path && a.name === b.name
@@ -89,14 +94,15 @@ export function useHost(launchKey: string | null) {
   const busy = computed(() => Boolean(pending.value || connectionError.value))
   const quitAttempt = ref<{ interrupting: boolean }>()
   const waitingForExit = computed(() => !!quitAttempt.value && Boolean(state.value?.running || locked.value))
-  const stopIntent = ref<'wait' | 'interrupt'>()
+  const stopIntent = ref<'wait' | 'interrupt' | 'unknown'>()
+  let checkLostStop = false
   const interruptDisabled = computed(() => (busy.value && !waitingForExit.value)
     || !!quitAttempt.value?.interrupting || stopIntent.value === 'interrupt')
-  const waitingForTransfers = computed(() => {
-    const current = state.value
-    if (!current || connectionError.value || pending.value === 'stop-now' || quitAttempt.value?.interrupting) return false
-    if (stopIntent.value) return stopIntent.value === 'wait'
-    return current.stopping && current.active > 0 && current.waitingForTransfers === true
+  const stopStatus = computed(() => {
+    if (connectionError.value || stopIntent.value === 'unknown') return '暂时无法确认停止进度'
+    const interrupting = pending.value === 'stop-now' || quitAttempt.value?.interrupting || stopIntent.value === 'interrupt'
+    const waiting = stopIntent.value === 'wait' || isWaiting(state.value)
+    return !interrupting && waiting ? '正在等待传输完成' : '正在停止共享'
   })
 
   // Each profile owns its edits. Polling updates the live service, not the working copies.
@@ -250,8 +256,16 @@ export function useHost(launchKey: string | null) {
       next.addresses ??= []
       const last = state.value
       const previous = last?.settings
+      const replaced = last?.running && last.managementId !== next.managementId
+      if (panel.value === 'stop' && (!next.running || replaced)) closePanel()
+      // Draining snapshots have no management ID. The new state only tells
+      // us whether a retry is useful now, not what the lost request did.
+      const canRetryStop = isWaiting(next) || panel.value === 'stop'
+      if (checkLostStop && canRetryStop && !error.value && !next.error) error.value = retryStop
+      else if (error.value === retryStop && !canRetryStop) error.value = ''
+      checkLostStop = false
       // Only an acknowledged interruption outranks a late waiting snapshot.
-      if (!next.stopping || stopIntent.value === 'wait' || (next.managementId && next.managementId !== last?.managementId)) {
+      if (!next.stopping || stopIntent.value !== 'interrupt' || (next.managementId && next.managementId !== last?.managementId)) {
         stopIntent.value = undefined
       }
       state.value = next
@@ -260,7 +274,6 @@ export function useHost(launchKey: string | null) {
         lastAddition.value = undefined
       }
       const changedDomain = previous && previous.access !== next.settings.access
-      const replaced = last?.running && last.managementId !== next.managementId
       // Older desktops have no revision. Keep following reorderings by full
       // identity, but never adopt a new revision into an already open form.
       const base = resourceBase.value
@@ -333,7 +346,12 @@ export function useHost(launchKey: string | null) {
       return await operation()
     } catch (reason) {
       if (action === 'quit') panel.value = undefined
-      fail(reason)
+      if ((action === 'stop-now' || action === 'stop' || action === 'quit') && stopIntent.value !== 'interrupt') {
+        stopIntent.value = 'unknown'
+      }
+      checkLostStop = action === 'stop-now' && reason instanceof TypeError
+      // A successful state read clears the outage, not an unrelated action error.
+      fail(reason, checkLostStop)
       if (state.value && ['start', 'stop', 'stop-now', 'link', 'quit', 'save', 'import'].includes(action)) await readState()
     } finally {
       pending.value = undefined
@@ -369,6 +387,7 @@ export function useHost(launchKey: string | null) {
   function reset() {
     closePanel()
     stopIntent.value = undefined
+    checkLostStop = false
     preview.value = undefined
     delete drafts.quick
     delete drafts.server
@@ -691,12 +710,17 @@ export function useHost(launchKey: string | null) {
     const attempt = quitAttempt.value
     if (!attempt) return
     attempt.interrupting = true
+    stopIntent.value = undefined
     error.value = ''
     try {
       await control.command('stop-now', lifetime.signal)
       if (quitAttempt.value === attempt) stopIntent.value = 'interrupt'
     } catch (reason) {
-      if (quitAttempt.value === attempt) fail(reason)
+      if (quitAttempt.value !== attempt) return
+      // The interruption may have taken effect even if its reply was lost.
+      // Quit suspends state polling, so the previous wait is no longer evidence.
+      stopIntent.value = 'unknown'
+      fail(reason)
     } finally {
       attempt.interrupting = false
     }
@@ -766,7 +790,7 @@ export function useHost(launchKey: string | null) {
 
   return {
     state, storage, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError: connectionAlert, expired, exited,
-    selected, item, pendingResource, sharePath, panel, editing, waitingForExit, waitingForTransfers, interruptDisabled,
+    selected, item, pendingResource, sharePath, panel, editing, waitingForExit, stopStatus, interruptDisabled,
     acceptPending, ignorePending, offerImport, importCopy, importFiles, importFile, importedPath, notice, undoable, undoAddition,
     refresh, open, discard, fail, switchAccess, selectResource, editResource, saveResource, setHost, setStorage,
     save, start, generateLink, stop, quit, toggleIntegration,
