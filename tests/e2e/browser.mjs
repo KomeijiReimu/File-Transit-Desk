@@ -1032,12 +1032,21 @@ async function privateCopy(browser, desk, root, restart) {
     const source = file('只共享原件.txt', 'Shared in place.\n')
     const original = join(root, source.name)
     await writeFile(original, source.buffer, { flag: 'wx' })
-    const before = await readdir(next.outbox)
-    await reopened.route(`${next.api}/system`, async route => {
-      const response = await route.fetch()
-      await route.fulfill({ response, json: { ...await response.json(), pendingFile: original } })
-    }, { times: 1 })
-    await button(reopened, '添加到共享文件').click()
+    const before = await readdir(next.outbox, { recursive: true })
+    const system = `${next.api}/system`
+    // A hidden desktop polls every 12s, the same as our normal click timeout.
+    // Observe the injected selection separately from the actual button action.
+    await Promise.all([
+      reopened.waitForResponse(async response => response.url() === system && response.ok()
+        && (await response.json()).pendingFile === original, { timeout: 25_000 }),
+      reopened.route(system, async route => {
+        const response = await route.fetch()
+        await route.fulfill({ response, json: { ...await response.json(), pendingFile: original } })
+      }, { times: 1 }),
+    ])
+    const pending = reopened.locator('[aria-label="待分享文件"]')
+    await text(pending, original).waitFor()
+    await button(pending, '添加到共享文件').click()
     const confirm = dialog(reopened, '共享原文件')
     await text(confirm, original).waitFor()
     await picker(confirm).getByRole('radio', { name: '仅指定账号', exact: true }).check()
@@ -1045,8 +1054,9 @@ async function privateCopy(browser, desk, root, restart) {
     await confirm.getByText(/所选账号和管理员可下载/).waitFor()
     await shot(reopened, 'desk-original-audience')
     const direct = await savePrivateFile(next, button(confirm, '确认添加'), source, { original })
-    await reopened.locator('[aria-label="待分享文件"]').waitFor({ state: 'hidden' })
-    assert.deepEqual((await readdir(next.outbox)).sort(), before.sort())
+    await pending.waitFor({ state: 'hidden' })
+    assert.deepEqual((await readdir(next.outbox, { recursive: true })).sort(), before.sort())
+    assert.deepEqual(await readFile(active.path), item.buffer)
     assert.notEqual(direct.accountAccess.members[0], active.accountAccess.members[0])
     await checkPhones('simulated-shell-original', direct, first, source)
     log.originalPathMatchedWithoutCopy = true
@@ -1356,6 +1366,7 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
 
   const phones = [await newPage(browser, phone), await newPage(browser, phone)]
   const sessions = []
+  const homeDocuments = []
   const visits = report.at(-1).accountVisits = []
   async function visibleTo(index, allowed) {
     const page = phones[index]
@@ -1378,7 +1389,12 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
     }
   }
   async function checkVisible(page, index, allowed, visit) {
-    const [response] = await Promise.all([page.waitForResponse(`${origin}/api/dirs`), page.goto(`${origin}/files`)])
+    const home = homeDocuments[index]
+    const refresh = index === 0 ? '刷新共享位置' : '刷新文件列表'
+    const [response] = await Promise.all([
+      page.waitForResponse(`${origin}/api/dirs`),
+      home ? tap(button(page, refresh)) : page.goto(`${origin}/files`),
+    ])
     assert(response.ok() && await response.request().headerValue('X-Session-Binding') === sessions[index])
     const dirs = await response.json()
     assert(dirs.some(dir => dir.id === dirId) && dirs.every(dir => !dir.root && !dir.accountAccess))
@@ -1386,6 +1402,16 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
     visit.listed = !!location
     assert.equal(visit.listed, allowed)
     const open = button(page, `打开 ${name}`)
+    if (home) {
+      // The old reader must lose the visible row. The new reader starts in
+      // their only folder and needs a way out without reloading the website.
+      await open.waitFor({ state: allowed ? 'visible' : 'detached' })
+      await page.locator('.file-collection').waitFor()
+      assert.equal(page.url(), `${origin}/files`)
+      assert(await home.evaluate(previous => previous === document))
+      visit.refreshedInPlace = true
+      await shot(page, allowed ? 'account-location-added' : 'account-location-removed', { fullPage: false })
+    }
     if (!allowed) {
       await text(page.locator('.file-target'), '收件箱').waitFor()
       assert.equal(await open.count(), 0)
@@ -1420,6 +1446,15 @@ async function accountScope(browser, admin, { origin, dirId }, root, first, seco
       await login(page, account.username, account.secret, '/account')
       sessions.push((await accountSession(page, origin)).user.sessionBinding)
       await visibleTo(index, index === 0)
+      if (index === 0) {
+        await tap(button(page, '返回上级'))
+        await button(page, `打开 ${name}`).waitFor()
+      } else {
+        await page.getByRole('table', { name: '文件列表', exact: true }).waitFor()
+        assert.equal(await button(page, '返回上级').count(), 0)
+      }
+      assert.equal(page.url(), `${origin}/files`)
+      homeDocuments.push(await page.evaluateHandle(() => document))
     }
     await button(row, '编辑').click()
     await button(selection, `移除 ${first.username}`).click()

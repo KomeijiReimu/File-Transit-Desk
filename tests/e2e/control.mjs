@@ -222,10 +222,14 @@ export async function savePrivateFile(desk, trigger, item, { previous, paused = 
     assert.deepEqual(await readFile(saved.path), item.buffer)
     await desk.page.getByRole('dialog').waitFor({ state: 'hidden' })
     const row = resource(desk.page, item.name)
+    // The dialog closes before Vue applies the post-save state. Wait for the
+    // existing row to settle too, including a member change that stays paused.
+    const toggle = { name: `共享 ${item.name}`, exact: true }
+    await row.getByRole('switch', { ...toggle, checked: !paused, disabled: false }).waitFor({ state: 'attached' })
     await row.getByText(/仅指定账号/).waitFor()
     if (!previous) assert.equal(await button(row, item.name).getAttribute('aria-pressed'), 'true')
     assert.equal(await button(row, '生成下载链接').count(), 0)
-    assert.equal(await row.getByRole('switch', { name: `共享 ${item.name}` }).isChecked(), !paused)
+    assert.equal(await row.getByRole('switch', toggle).isChecked(), !paused)
     return saved
   } finally {
     desk.page.off('request', observe)
