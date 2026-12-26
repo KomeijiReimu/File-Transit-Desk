@@ -247,8 +247,13 @@ jobs:
   # releases. Use the actual archives from master and this candidate, including
   # their respective Web bundles. Never substitute a rebuilt executable here.
   historical-upgrade:
-    if: github.repository == 'KomeijiReimu/File-Transit-Desk' && github.ref == 'refs/heads/candidate/desk-unified' && github.event_name == 'push'
-    needs: native
+    # A missing Mac runner must not suppress checks of existing x64 archives.
+    # Keep native as a required packaging job; each download still fails closed.
+    needs: [web, native]
+    if: >-
+      ${{ !cancelled() && needs.web.result == 'success' &&
+          github.repository == 'KomeijiReimu/File-Transit-Desk' &&
+          github.ref == 'refs/heads/candidate/desk-unified' && github.event_name == 'push' }}
     permissions:
       contents: read
       actions: read
