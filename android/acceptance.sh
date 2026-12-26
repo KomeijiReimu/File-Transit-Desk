@@ -69,7 +69,15 @@ if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-check
     -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) captureStep=($capture_steps)" \
     -e "(cycle=1 phase=(SCREENSHOT|VISITOR_SCREEN|IMPORT_PROGRESS)|cycle=5 phase=(INBOX_SCREEN|PENDING_SCREEN)) window=(NONE|SYSTEM_UI|OTHER|APP) awake=$bool locked=$bool" \
     -e 'cycle=1 phase=LIVE_FILES liveStep=(CREATE|WRITE|STALE|SELECT|AWAIT_FILE|LINK|REMOVE|CLEANUP|CLEANED)' \
+    -e 'cycle=1 phase=PICKER_BIND pickerStep=(LAUNCH|MAP)' \
+    -e 'cycle=1 phase=PICKER_STALE pickerStep=(BEFORE|MAP|DISPATCH|CONSUME|AFTER)' \
+    -e 'cycle=5 phase=PICKER_SOURCE pickerStep=BEFORE' \
+    -e 'cycle=5 phase=PICKER_LAUNCH pickerStep=(ORIGINAL|BEFORE|LAUNCH|MAP)' \
+    -e 'cycle=5 phase=PICKER_IMPORT pickerStep=(BEFORE|MAP|DISPATCH|CONSUME|WAIT|AFTER|FILES|ORIGINAL|COPIES|BYTES)' \
+    -e 'cycle=5 phase=PICKER_REPLAY pickerStep=(BEFORE|LAUNCH|MAP|REPLAY|CANCEL|DISPATCH|CONSUME|AFTER|ORIGINAL|COPIES|BYTES)' \
+    -e 'cycle=5 phase=PICKER_CLEANUP pickerStep=(DELETE_SOURCE|REMOVE_COPY|CLEAN)' \
     -e 'cycle=0 phase=NETWORK networkStep=(BUTTON|LOOPBACK|AUTO|RESTORE|CARD)' \
+    -e 'cycle=0 phase=NETWORK networkStep=(LOOPBACK|AUTO|RESTORE) wait=(STATE|IDLE|DONE)' \
     -e "cycle=[1-5] phase=STOPPED stopStep=($stop_steps)" \
     -e "cycle=[1-5] phase=STOPPED running=$bool stopping=$bool busy=$bool owned=$bool canStart=$bool error=$bool" \
     -e "cycle=[1-5] phase=STOPPED (notification|serviceGone)=$bool" \
@@ -90,21 +98,80 @@ event=NO_FAILURE_MARKER
 if grep -aqE '^INSTRUMENTATION_RESULT: shortMsg=Process crashed\.?[[:space:]]*$' "$result"; then
   event=PROCESS_CRASH
   # This emulator's crash buffer may contain arbitrary exception messages.
-  # Only export fixed categories and allowlisted app source positions, scoped
+  # Only export fixed categories and allowlisted source positions, scoped
   # to the process that created this run's private receipt. Never log the PID.
   pid=$(grep -aEx 'process=[1-9][0-9]{0,8}' "$result.report" 2>/dev/null || :)
   if [[ $pid =~ ^process=([1-9][0-9]{0,8})$ ]]; then
     timeout 10s adb logcat -d -b crash -v raw --pid="${BASH_REMATCH[1]}" 2>/dev/null |
       awk '
-        /^FATAL EXCEPTION: / { kind="JAVA" }
-        /^Fatal signal [0-9]+ / { kind="NATIVE" }
-        /^(Caused by: )?(java\.lang\.|android\.os\.)(IllegalStateException|IllegalArgumentException|SecurityException|NullPointerException|OutOfMemoryError|StackOverflowError|NoSuchMethodError|UnsatisfiedLinkError|RuntimeException|DeadObjectException)(:|$)/ {
-          sub(/^Caused by: /, ""); sub(/:.*/, ""); category=$0
+        # Never print a raw match except for an anchored, bounded source location.
+        # Keep the deepest recognized exception and first matching stack domain
+        # separate: a stack frame alone does not establish a cause.
+        function categoryOf(type) {
+          if (type == "java.lang.IllegalStateException") return "ILLEGAL_STATE"
+          if (type == "java.lang.IllegalArgumentException") return "ILLEGAL_ARGUMENT"
+          if (type == "java.lang.SecurityException") return "SECURITY"
+          if (type == "java.lang.NullPointerException") return "NULL_POINTER"
+          if (type == "java.lang.AssertionError") return "ASSERTION"
+          if (type == "java.lang.OutOfMemoryError") return "OUT_OF_MEMORY"
+          if (type == "java.lang.StackOverflowError") return "STACK_OVERFLOW"
+          if (type == "java.lang.NoSuchMethodError") return "NO_METHOD"
+          if (type == "java.lang.UnsatisfiedLinkError") return "NATIVE_LINK"
+          if (type == "java.lang.RuntimeException") return "RUNTIME"
+          if (type == "android.os.DeadObjectException") return "DEAD_OBJECT"
+          if (type ~ /^java\.lang\.(Array|String)?IndexOutOfBoundsException$/) return "BOUNDS"
+          if (type == "java.util.ConcurrentModificationException") return "CONCURRENT_MODIFICATION"
+          if (type == "java.util.NoSuchElementException") return "NO_ELEMENT"
+          if (type == "androidx.compose.runtime.ComposeRuntimeError") return "COMPOSE_RUNTIME"
+          if (type == "androidx.compose.runtime.snapshots.SnapshotApplyConflictException") return "SNAPSHOT_CONFLICT"
+          if (type ~ /^androidx\.compose\.ui\.test\..*ComposeTimeoutException$/) return "COMPOSE_TIMEOUT"
+          if (type ~ /^androidx\.compose\.ui\.test\..*ComposeNotIdleException$/) return "COMPOSE_NOT_IDLE"
+          if (type ~ /^androidx\.test\.espresso\.(AppNotIdleException|IdlingResourceTimeoutException)$/) return "TEST_NOT_IDLE"
+          if (type ~ /^androidx\.lifecycle\./) return "LIFECYCLE"
+          if (type ~ /^androidx\.(test\.|compose\.ui\.test\.)/) return "TEST_FRAMEWORK"
+          if (type ~ /^kotlinx\.coroutines\./) return "COROUTINE"
+          return ""
         }
-        /^[[:space:]]+at desk\.transit\./ && match($0, /\((Desk|DeskCabinet|DeskScreen|MainActivity|TransferService|PrivateFiles|QuickTransferTest)\.kt:[1-9][0-9]*\)/) && RLENGTH <= 32 && !frame {
-          frame=substr($0, RSTART+1, RLENGTH-2)
+        { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+        /^FATAL EXCEPTION: / || /^Fatal signal [0-9]+ / {
+          kind = /^FATAL EXCEPTION: / ? "JAVA" : "NATIVE"
+          thread = category = hint = domain = frame = library = "UNKNOWN"
+          if ($0 == "FATAL EXCEPTION: main") thread="MAIN"
+          else if (/^FATAL EXCEPTION: (Instr: |AndroidJUnitRunner)/) thread="INSTRUMENTATION"
+          else if (/^FATAL EXCEPTION: DefaultDispatcher-worker-/) thread="DISPATCHER"
+          next
         }
-        END { if (kind) print "phase=INSTRUMENTATION crash=" kind, "category=" (category ? category : "UNKNOWN"), "frame=" (frame ? frame : "UNKNOWN") }
+        kind != "JAVA" { next }
+        /^at / {
+          if (domain == "UNKNOWN") {
+            if (/^at androidx\.compose\.runtime\.snapshots\./) domain="SNAPSHOT"
+            else if (/^at androidx\.compose\.(ui\.(node|layout)|foundation\.lazy)\./) domain="LAYOUT"
+            else if (/^at androidx\.compose\.ui\.platform\./) domain="COMPOSE_VIEW"
+            else if (/^at androidx\.compose\.runtime\./) domain="COMPOSITION"
+            else if (/^at androidx\.(lifecycle|activity)\./) domain="LIFECYCLE"
+            else if (/^at (androidx\.(test\.|compose\.ui\.test\.)|org\.junit\.|android\.app\.Instrumentation\.)/) domain="TEST_FRAMEWORK"
+          }
+          if (frame == "UNKNOWN" && /^at desk\.transit\./ && match($0, /\((Desk|DeskArtwork|DeskCabinet|DeskOptics|DeskScreen|DeskSettings|DeskSheets|DeskStorage|DeskTheme|DocumentFolders|MainActivity|TransferService|PrivateFiles|QuickTransferTest|FolderChecks|PickerRequest|ImportFixtureProvider)\.kt:[1-9][0-9]?[0-9]?[0-9]?[0-9]?\)$/))
+            frame=substr($0, RSTART+1, RLENGTH-2)
+          if (library == "UNKNOWN" && /^at androidx\./ && match($0, /\(((LayoutNode|LayoutNodeLayoutDelegate|MeasurePassDelegate|LayoutModifierNodeCoordinator|NodeCoordinator|MeasureAndLayoutDelegate|LazyListMeasure|SubcomposeLayout|AndroidComposeView|Snapshot|SnapshotStateObserver|Recomposer|Composer|Composition|LifecycleRegistry|ComponentActivity|ActivityResultRegistry|ComposeUiTest|AndroidComposeTestRule)(\.android|\.jvm)?\.kt|(ActivityScenario|Espresso|MonitoringInstrumentation)\.java):[1-9][0-9]?[0-9]?[0-9]?[0-9]?\)$/))
+            library=substr($0, RSTART+1, RLENGTH-2)
+          next
+        }
+        {
+          sub(/^Caused by: /, "")
+          type=$0; sub(/:.*/, "", type)
+          found=categoryOf(type)
+          if (!found) next
+          category=found
+          hint="UNKNOWN"
+          if (/: (Reading a state that was created after the snapshot|Cannot modify a state object in a read-only snapshot|Unsupported concurrent change during composition)/) hint="SNAPSHOT_ACCESS"
+          else if (/: (measure\(\) may not be called multiple times|Placement happened before lookahead|LayoutNode should be attached|Layout state is not idle|Vertically scrollable component was measured)/) hint="LAYOUT_CONSTRAINT"
+          else if (/: (No LifecycleOwner|LifecycleOwner .*attempting to register|Cannot access ViewModels|State must be at least|ViewTreeLifecycleOwner not found)/) hint="LIFECYCLE_STATE"
+          else if (/: (No compose hierarchies found|Cannot perform this operation on the main|Functions that involve synchronization|Compose did not get idle)/) hint="TEST_SYNC"
+        }
+        END {
+          if (kind) print "phase=INSTRUMENTATION crash=" kind, "category=" category, "frame=" frame, "thread=" thread, "domain=" domain, "hint=" hint, "library=" library
+        }
       ' | tee -a acceptance/checks.txt || :
   fi
 elif grep -aqE '^INSTRUMENTATION_STATUS_CODE: -1[[:space:]]*$' "$result"; then

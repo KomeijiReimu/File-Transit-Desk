@@ -19,6 +19,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.StatFs
@@ -100,6 +101,7 @@ class QuickTransferTest {
     }
 
     private enum class NetworkStep { BUTTON, LOOPBACK, AUTO, RESTORE, CARD }
+    private enum class NetworkWait { STATE, IDLE, DONE }
 
     private enum class Failure {
         HTTP_400_FORMAT, HTTP_400_STREAM, HTTP_400_READ, HTTP_400_SIZE, HTTP_400,
@@ -582,7 +584,7 @@ class QuickTransferTest {
         }
         val oldRequest = step(Phase.PICKER_BIND) {
             check(state.canImport && state.sameImportTarget(pickedBeforeRestart))
-            onCurrentActivity { PickerRequest.launch(it) }
+            onCurrentActivity { activity, mark -> PickerRequest.launch(activity, mark) }
         }
         step(Phase.PASSWORD) {
             desk.setPassword("1234")
@@ -644,10 +646,12 @@ class QuickTransferTest {
                 liveStep(LiveStep.STALE)
                 check(state.serviceId == owner && state.managementId != pickedBeforeRestart.managementId)
                 step(Phase.PICKER_STALE) {
-                    onCurrentActivity { activity ->
+                    onCurrentActivity { activity, mark ->
+                        mark(PickerStep.BEFORE)
                         check(state.canImport)
                         desk.message(null)
-                        oldRequest.deliver(activity, uri)
+                        oldRequest.deliver(activity, uri, mark)
+                        mark(PickerStep.AFTER)
                         check(!state.importing && state.message == "共享状态已改变，请重新导入。")
                     }
                     check(state.files.none { it.name == name })
@@ -1206,72 +1210,135 @@ class QuickTransferTest {
         }
     }
 
-    // Query the scenario on every call; never route a result through an Activity
-    // cached before recreate(). Propagate assertions on the instrumentation thread.
-    private fun <T> onCurrentActivity(action: (MainActivity) -> T): T {
+    private fun pickerStep(part: PickerStep) = report.appendText("cycle=$cycle phase=$currentPhase pickerStep=$part\n")
+
+    // Reacquire the Activity after recreate(). Do registry work on main, but
+    // flush the fixed checkpoints and propagate failures on the test thread.
+    private fun <T> onCurrentActivity(action: (MainActivity, (PickerStep) -> Unit) -> T): T {
         var result: Result<T>? = null
-        ui.activityRule.scenario.onActivity { activity -> result = runCatching { action(activity) } }
+        val observed = mutableListOf<PickerStep>()
+        ui.activityRule.scenario.onActivity { activity ->
+            result = runCatching {
+                check(Looper.myLooper() == Looper.getMainLooper())
+                action(activity) { observed.add(it) }
+            }
+        }
+        observed.forEach(::pickerStep)
         return checkNotNull(result).getOrThrow()
     }
 
     private fun checkRecreatedPicker() {
-        val before = state.files
-        val original = state.importTarget
+        val initial = state
+        val before = initial.files
+        val original = initial.importTarget
+        fun checkStopped(snapshot: DeskState) {
+            check(snapshot.canStart && snapshot.canImport && snapshot.error == null)
+            check(!snapshot.running && snapshot.serviceId == null && !snapshot.managementId.isNullOrBlank())
+            check(snapshot.host == initial.host && snapshot.port == initial.port && snapshot.autoHost == initial.autoHost)
+        }
         val name = "picker-${UUID.randomUUID()}.txt"
         val outbox = File(app.filesDir.canonicalFile, "transit/outbox")
         fun copies() = checkNotNull(outbox.listFiles()).map { File(it, name) }.filter { it.isFile }
         val source = step(Phase.PICKER_SOURCE) {
-            check(cycle == 5 && state.canStart && state.canImport && before.single().name == "fixture.txt")
+            pickerStep(PickerStep.BEFORE)
+            checkStopped(initial)
+            check(cycle == 5 && before.single().name == "fixture.txt")
             check(copies().isEmpty())
             createDownload(name)
         }
+        fun checkOriginal() {
+            pickerStep(PickerStep.ORIGINAL)
+            checkNotNull(app.contentResolver.openInputStream(source)).use { check(it.readBytes().contentEquals(payload)) }
+        }
+        fun checkCopy(): File {
+            pickerStep(PickerStep.COPIES)
+            val copy = copies().single()
+            pickerStep(PickerStep.BYTES)
+            check(copy.canonicalFile == copy && copy.readBytes().contentEquals(payload))
+            return copy
+        }
         withCleanup({
             step(Phase.PICKER_CLEANUP) {
+                pickerStep(PickerStep.DELETE_SOURCE)
                 check(app.contentResolver.delete(source, null, null) == 1)
+                pickerStep(PickerStep.REMOVE_COPY)
                 state.files.singleOrNull { it.name == name && it !in before }?.let { added ->
                     desk.remove(added.id)
-                    await { state.canStart && added !in state.files }
+                    await { state.let { it.canStart && added !in it.files } }
                 }
-                check(state.files == before && copies().isEmpty())
+                pickerStep(PickerStep.CLEAN)
+                val cleaned = state
+                checkStopped(cleaned)
+                check(cleaned.files == before && copies().isEmpty())
             }
         }) {
             val request = step(Phase.PICKER_LAUNCH) {
                 checkNotNull(app.contentResolver.openOutputStream(source)).use { it.write(payload) }
-                onCurrentActivity { PickerRequest.launch(it) }
+                checkOriginal()
+                onCurrentActivity { activity, mark ->
+                    mark(PickerStep.BEFORE)
+                    check(state.sameImportTarget(original))
+                    PickerRequest.launch(activity, mark)
+                }
             }
             step(Phase.PICKER_RECREATE) {
-                val old = onCurrentActivity { activity ->
+                val old = onCurrentActivity { activity, _ ->
                     request.assertPending(activity)
                     activity.lifecycle
                 }
                 ui.activityRule.scenario.recreate()
-                onCurrentActivity { activity ->
+                onCurrentActivity { activity, _ ->
                     check(old.currentState == Lifecycle.State.DESTROYED && activity.lifecycle !== old)
                     check(activity.lifecycle.currentState == Lifecycle.State.RESUMED)
                     activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     request.assertPending(activity)
                 }
                 await { state.canImport }
-                check(state.sameImportTarget(original) && state.files == before && copies().isEmpty())
+                val restored = state
+                checkStopped(restored)
+                check(restored.sameImportTarget(original) && restored.files == before && copies().isEmpty())
             }
-            step(Phase.PICKER_IMPORT) {
-                onCurrentActivity { request.deliver(it, source) }
-                await { state.canStart && state.files.any { it.name == name } }
-                check(state.sameImportTarget(original) && state.files.size == before.size + 1)
-                check((state.files - before.toSet()).single().name == name)
-                val copy = copies().single()
-                check(copy.canonicalFile == copy && copy.readBytes().contentEquals(payload))
+            val (imported, copy) = step(Phase.PICKER_IMPORT) {
+                onCurrentActivity { activity, mark ->
+                    mark(PickerStep.BEFORE)
+                    val ready = state
+                    checkStopped(ready)
+                    check(ready.sameImportTarget(original) && ready.files == before)
+                    request.deliver(activity, source, mark)
+                }
+                pickerStep(PickerStep.WAIT)
+                await { state.let { snapshot -> snapshot.canStart && snapshot.files.any { it.name == name } } }
+                pickerStep(PickerStep.AFTER)
+                val saved = state
+                checkStopped(saved)
+                // While stopped, saveQuick replaces the config object. Its view
+                // generation must rotate on publication, not before dispatch.
+                check(saved.managementId != original.managementId)
+                pickerStep(PickerStep.FILES)
+                check(saved.files.size == before.size + 1 && saved.files.containsAll(before))
+                val added = (saved.files - before.toSet()).single()
+                check(added.name == name && added.size == payload.size.toLong() && !added.disabled)
+                checkOriginal()
+                saved to checkCopy()
             }
             step(Phase.PICKER_REPLAY) {
-                val imported = state.files
-                onCurrentActivity { activity ->
-                    val next = PickerRequest.launch(activity)
+                onCurrentActivity { activity, mark ->
+                    mark(PickerStep.BEFORE)
+                    check(state.sameImportTarget(imported.importTarget))
+                    val next = PickerRequest.launch(activity, mark)
+                    mark(PickerStep.REPLAY)
                     request.replayDuring(activity, source, next)
                     check(!state.importing)
-                    next.deliver(activity, null) // The new request still receives its own cancellation.
+                    mark(PickerStep.CANCEL)
+                    next.deliver(activity, null, mark) // The next request receives its own cancellation.
                 }
                 ui.waitForIdle()
-                check(state.canStart && state.files == imported && copies().size == 1)
+                pickerStep(PickerStep.AFTER)
+                val replayed = state
+                checkStopped(replayed)
+                check(replayed.sameImportTarget(imported.importTarget) && replayed.files == imported.files)
+                checkOriginal()
+                check(checkCopy() == copy)
             }
         }
     }
@@ -1297,17 +1364,24 @@ class QuickTransferTest {
         }
         step(Phase.NETWORK) {
             fun mark(part: NetworkStep) = report.appendText("cycle=0 phase=NETWORK networkStep=$part\n")
+            fun configure(part: NetworkStep, host: String, port: Int, matches: (DeskState) -> Boolean) {
+                fun waiting(at: NetworkWait) = report.appendText("cycle=0 phase=NETWORK networkStep=$part wait=$at\n")
+                mark(part)
+                desk.setNetwork(host, port)
+                waiting(NetworkWait.STATE)
+                await(beforeIdle = { waiting(NetworkWait.IDLE) }) {
+                    // Busy and the selected network can change in separate emissions.
+                    // Never combine readiness from one snapshot with another's address.
+                    val snapshot = state
+                    snapshot.canStart && matches(snapshot)
+                }
+                waiting(NetworkWait.DONE)
+            }
             mark(NetworkStep.BUTTON)
             ui.onNodeWithText("开启共享").assertIsDisplayed().assertIsEnabled()
-            mark(NetworkStep.LOOPBACK)
-            desk.setNetwork("127.0.0.1", 17878)
-            await { state.canStart && state.host == "127.0.0.1" && !state.autoHost }
-            mark(NetworkStep.AUTO)
-            desk.setNetwork("", 17879)
-            await { state.canStart && state.autoHost && state.port == 17879 && state.host != "127.0.0.1" }
-            mark(NetworkStep.RESTORE)
-            desk.setNetwork("127.0.0.1", 17878)
-            await { state.canStart && state.host == "127.0.0.1" && !state.autoHost && state.port == 17878 }
+            configure(NetworkStep.LOOPBACK, "127.0.0.1", 17878) { it.host == "127.0.0.1" && !it.autoHost }
+            configure(NetworkStep.AUTO, "", 17879) { it.autoHost && it.port == 17879 && it.host != "127.0.0.1" }
+            configure(NetworkStep.RESTORE, "127.0.0.1", 17878) { it.host == "127.0.0.1" && !it.autoHost && it.port == 17878 }
             mark(NetworkStep.CARD)
             checkNoQrWhileVisible(hasText("开启后仅本机可访问")) {
                 ui.onNodeWithText("开启共享").assertIsDisplayed().assertIsEnabled()
