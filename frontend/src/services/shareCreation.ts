@@ -2,7 +2,7 @@ import { ApiError, api } from '@/api'
 import type { CreateTokenPayload, TokenInfo } from '@/types'
 
 type ShareCreation =
-  | { status: 'created'; token: string }
+  | { status: 'created'; token: string; id?: TokenInfo['id'] }
   | { status: 'rejected'; message: string }
   | { status: 'uncertain' }
 
@@ -28,8 +28,9 @@ export function shareTokenFrom(value: Pick<TokenInfo, 'token' | 'url' | 'link'> 
 /** 每次调用只发起一次创建。没有收到有效明文不能证明服务端没有创建。 */
 export async function createShare(payload: CreateTokenPayload): Promise<ShareCreation> {
   try {
-    const token = shareTokenFrom(await api.createToken(payload))
-    return token ? { status: 'created', token } : { status: 'uncertain' }
+    const response = await api.createToken(payload)
+    const token = shareTokenFrom(response)
+    return token ? { status: 'created', token, id: response.id } : { status: 'uncertain' }
   } catch (err) {
     // API 也会在成功响应后因认证状态已更新而抛出此错误，不能断定创建未执行。
     if (err instanceof ApiError && err.status === 409 && err.code === 'session_subject_changed'

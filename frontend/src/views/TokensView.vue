@@ -29,10 +29,11 @@ const lastSuccessfulAt = ref<Date | null>(null)
 const dataStale = ref(false)
 const error = ref('')
 const uncertainTarget = ref('')
-const createdLink = ref('')
+const receipt = ref<{ id?: TokenInfo['id']; token: string; target: string }>()
+const createdToken = computed(() => receipt.value?.token || '')
+const createdLink = computed(() => createdToken.value ? buildShareUrl(createdToken.value) : '')
+const createdPath = computed(() => createdToken.value ? buildSharePath(createdToken.value) : '')
 const primaryLocalOnly = computed(() => isLoopbackAddress(createdLink.value))
-const createdPath = ref('')
-const createdToken = ref('')
 const copyState = ref('idle')
 const rowCopy = ref<{ id: TokenInfo['id']; target: string; ok: boolean } | null>(null)
 const rowCopyError = '链接复制失败，请重试。'
@@ -51,6 +52,7 @@ let pathPasteRejected = false
 const ttlInputRef = ref<HTMLInputElement | null>(null)
 const maxUsesInputRef = ref<HTMLInputElement | null>(null)
 let appliedInitialQuery = false
+let listRequest = 0
 
 const form = reactive({ type: 'download' as 'download' | 'upload', dirId: '', path: '', ttlMinutes: 60, maxUses: 1 })
 const fieldErrors = reactive({ dirId: '', path: '', ttlMinutes: '', maxUses: '' })
@@ -79,8 +81,42 @@ function tokenType(token: TokenInfo) {
   return token.type || token.kind || 'download'
 }
 
+function locationName(token: TokenInfo) {
+  const dir = dirs.value.find(dir => dir.id === token.dirId)
+  return token.dirName || dir?.label || dir?.name || token.dirId || token.dir || '未知位置'
+}
+
 function tokenTarget(token: TokenInfo) {
-  return `${tokenType(token) === 'upload' ? '上传' : '下载'} · ${token.dirName || token.dirId || token.dir || '未知目录'} · ${token.path || '/'}`
+  return `${tokenType(token) === 'upload' ? '上传' : '下载'} · ${locationName(token)} · ${token.path || '/'}`
+}
+
+// 同一文件可以有多条分享，不能根据表单当前的路径猜测回执对应哪一条。
+function matchesReceipt(token: TokenInfo) {
+  const saved = receipt.value
+  if (!saved) return false
+  return saved.id != null ? String(token.id) === String(saved.id) : shareTokenFrom(token) === saved.token
+}
+
+function clearReceipt() {
+  receipt.value = undefined
+  clearCopyFeedback()
+}
+
+function unidentifiedReceipt(token: TokenInfo) {
+  // 旧版创建响应可能没有 ID，列表也可能没有明文，不能根据同名文件判断。
+  return receipt.value && receipt.value.id == null && !shareTokenFrom(token)
+}
+
+function receiptNotice(token: TokenInfo | null) {
+  if (!token) return ''
+  if (matchesReceipt(token)) return '这是本次创建的链接。'
+  if (unidentifiedReceipt(token)) return '无法确认这条记录是否对应刚创建的链接。继续后将不再显示刚创建的链接，如需保留，请先取消并复制。'
+  return ''
+}
+
+function retireReceipt(token: TokenInfo) {
+  if (matchesReceipt(token) || unidentifiedReceipt(token)) clearReceipt()
+  else if (rowCopy.value?.id === token.id) clearCopyFeedback()
 }
 
 function shareUrlFor(token: TokenInfo): string {
@@ -140,7 +176,7 @@ function tokenStatusLabel(token: TokenInfo) {
 }
 
 function canCopyRow(token: TokenInfo) {
-  return Boolean(shareUrlFor(token))
+  return canRevoke(token) && token.valid !== false && Boolean(shareUrlFor(token))
 }
 
 function canRevoke(token: TokenInfo) {
@@ -188,6 +224,9 @@ function applyRouteQuery(force = false) {
 
 async function load() {
   if (!active()) return
+  // 较早的列表快照可能尚未包含新链接，不能用来清除之后才拿到的唯一明文。
+  const request = ++listRequest
+  const currentRequest = () => active() && request === listRequest
   loading.value = true
   loadError.value = ''
   try {
@@ -196,9 +235,13 @@ async function load() {
       api.tokens(),
       api.shareOrigins(typeof window !== 'undefined' ? window.location.origin : '').catch(() => [] as ShareOriginCandidate[]),
     ])
-    if (!active()) return
+    if (!currentRequest()) return
     dirs.value = dirList
     tokens.value = tokenList
+    if (receipt.value?.id != null) {
+      const current = tokenList.find(matchesReceipt)
+      if (!current || !canRevoke(current) || current.valid === false) clearReceipt()
+    }
     if (rowCopy.value) clearCopyFeedback()
     shareOrigins.value = originList
     if (appliedInitialQuery && form.dirId && !usableDirs.value.some(dir => dir.id === form.dirId)) clearUnavailableTarget(form.dirId)
@@ -206,11 +249,11 @@ async function load() {
     lastSuccessfulAt.value = new Date()
     dataStale.value = false
   } catch (err) {
-    if (!active()) return
+    if (!currentRequest()) return
     loadError.value = err instanceof ApiError ? err.message : '无法加载分享链接。'
     dataStale.value = lastSuccessfulAt.value !== null
   } finally {
-    if (active()) loading.value = false
+    if (currentRequest()) loading.value = false
   }
 }
 
@@ -251,10 +294,6 @@ async function createToken() {
   try {
     error.value = ''
     if (!(await validateForm()) || !active()) return
-    createdLink.value = ''
-    createdPath.value = ''
-    createdToken.value = ''
-    clearCopyFeedback()
     const payload = { ...form, path: selectedDirIsFile.value ? '' : form.path }
     const target = `${selectedDir.value?.label || selectedDir.value?.name || form.dirId} · ${payload.path || '/'}`
     const result = await createShare(payload)
@@ -263,13 +302,14 @@ async function createToken() {
       error.value = result.message
       return
     }
+    // 列表不能取回明文。下一次创建明确被拒绝时，上一条回执仍然有效。
+    clearReceipt()
     if (result.status === 'uncertain') {
       // 刷新只供人工核对；同一路径可以有多条分享，不能据此判断这次创建是否成功。
       uncertainTarget.value = target
     } else {
-      createdToken.value = result.token
-      createdLink.value = buildShareUrl(result.token)
-      createdPath.value = buildSharePath(result.token)
+      const purpose = payload.type === 'download' ? '下载' : '收件'
+      receipt.value = { id: result.id, token: result.token, target: `${purpose}链接已创建：${target}` }
     }
     await load()
   } finally {
@@ -334,6 +374,9 @@ async function confirmRevoke() {
   revoking.value = true
   try {
     await api.revokeToken(token.id)
+    if (!active()) return
+    retireReceipt(token)
+    token.revoked = true
     pendingRevoke.value = null
     await load()
   } catch (err) {
@@ -357,8 +400,12 @@ async function confirmRemove() {
   try {
     // 删除失败时错误显示在弹窗内部，避免被遮罩后的页面级错误提示挡住。
     await api.deleteToken(token.id)
+    if (!active()) return
+    retireReceipt(token)
     tokens.value = tokens.value.filter((item) => item.id !== token.id)
     pendingDelete.value = null
+    // 若还有较早的刷新，用删除后的快照替代它，避免把刚删除的记录放回列表。
+    if (loading.value) await load()
   } catch (err) {
     deleteError.value = err instanceof ApiError ? err.message : '分享记录删除失败。'
   } finally {
@@ -443,13 +490,13 @@ onBeforeUnmount(() => {
         <button class="primary-btn" type="submit" :disabled="saving || !!uncertainTarget || !usableDirs.length || !form.dirId">{{ uncertainTarget ? '等待核对' : saving ? '创建中…' : '生成链接' }}</button>
         </template>
 
-        <div v-if="createdLink" class="created-link">
-          <strong>分享已创建</strong>
+        <div v-if="receipt" class="created-link">
+          <strong id="created-target" role="status">{{ receipt.target }}</strong>
           <small>链接只在此次创建后显示，请及时复制保存。</small>
           <div class="share-link-row">
             <span id="created-link-label">分享链接</span>
             <input class="share-link-input" :value="createdLink" readonly aria-label="分享链接" :aria-describedby="primaryLocalOnly ? 'created-local-address' : undefined" @focus="selectReadonlyText" />
-            <button class="mini-btn" type="button" :aria-describedby="primaryLocalOnly ? 'created-link-label created-local-address' : 'created-link-label'" @click="copyValue(createdLink, 'link-ok')">{{ copyState === 'link-ok' ? '已复制' : '复制链接' }}</button>
+            <button class="mini-btn" type="button" :aria-describedby="primaryLocalOnly ? 'created-target created-link-label created-local-address' : 'created-target created-link-label'" @click="copyValue(createdLink, 'link-ok')">{{ copyState === 'link-ok' ? '已复制' : '复制链接' }}</button>
             <span v-if="primaryLocalOnly" id="created-local-address">这个地址只能在本机打开。</span>
           </div>
           <details><summary class="muted-text">其他地址与令牌</summary>
@@ -457,21 +504,21 @@ onBeforeUnmount(() => {
             <div class="share-link-row">
               <span id="created-path-label">分享路径</span>
               <input class="share-link-input" :value="createdPath" readonly aria-label="分享路径" @focus="selectReadonlyText" />
-              <button class="mini-btn" type="button" aria-describedby="created-path-label" @click="copyValue(createdPath, 'path-ok')">
+              <button class="mini-btn" type="button" aria-describedby="created-target created-path-label" @click="copyValue(createdPath, 'path-ok')">
                 {{ copyState === 'path-ok' ? '✓ 已复制' : '复制' }}
               </button>
             </div>
             <div v-for="(candidate, index) in shareLinks" :key="candidate.origin" class="share-link-row">
               <span :id="`created-origin-${index}`">{{ candidate.displayLabel }}<span v-if="candidate.localOnly"> · 仅本机</span><span class="visually-hidden">：{{ candidate.origin }}</span></span>
               <input class="share-link-input" :value="candidate.url" readonly :aria-label="candidate.label" :aria-describedby="`created-origin-${index}`" @focus="selectReadonlyText" />
-              <button class="mini-btn" type="button" :aria-describedby="`created-origin-${index}`" @click="copyValue(candidate.url, `origin:${candidate.origin}`)">
+              <button class="mini-btn" type="button" :aria-describedby="`created-target created-origin-${index}`" @click="copyValue(candidate.url, `origin:${candidate.origin}`)">
                 {{ copyState === `origin:${candidate.origin}` ? '✓ 已复制' : '复制' }}
               </button>
             </div>
             <div class="share-link-row">
               <span id="created-token-label">令牌</span>
               <input class="share-link-input" :value="createdToken" readonly aria-label="令牌" @focus="selectReadonlyText" />
-              <button class="mini-btn" type="button" aria-describedby="created-token-label" @click="copyValue(createdToken, 'token-ok')">
+              <button class="mini-btn" type="button" aria-describedby="created-target created-token-label" @click="copyValue(createdToken, 'token-ok')">
                 {{ copyState === 'token-ok' ? '✓ 已复制' : '复制' }}
               </button>
             </div>
@@ -479,7 +526,7 @@ onBeforeUnmount(() => {
           </details>
           <div class="created-actions">
             <span v-if="copyState === 'err'" class="copy-error">{{ createdCopyError }}</span>
-            <a class="ghost-btn" :href="createdLink" target="_blank" rel="noopener">在新窗口打开</a>
+            <a class="ghost-btn" :href="createdLink" aria-describedby="created-target" target="_blank" rel="noopener">在新窗口打开</a>
           </div>
         </div>
       </form>
@@ -492,7 +539,7 @@ onBeforeUnmount(() => {
         <tbody>
           <tr v-for="(token, index) in tokens" :key="token.id">
             <td data-label="类型"><span class="pill">{{ tokenType(token) === 'upload' ? '上传' : '下载' }}</span></td>
-            <td :id="`token-target-${index}`" data-label="文件位置">{{ token.dirName || token.dirId || token.dir || '—' }}<br /><small>{{ token.path || '/' }}</small></td>
+            <td :id="`token-target-${index}`" data-label="文件位置">{{ locationName(token) }}<br /><small>{{ token.path || '/' }}</small><span v-if="matchesReceipt(token)" class="pill">本次创建</span></td>
             <td data-label="使用">{{ token.uses ?? token.used ?? 0 }}{{ token.maxUses && token.maxUses > 0 ? ` / ${token.maxUses}` : ' 次 · 不限' }}</td>
             <td data-label="到期">{{ formatDate(token.expiresAt) }}</td>
             <td data-label="状态">
@@ -521,7 +568,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       :open="Boolean(pendingRevoke)"
       title="撤销此分享链接？"
-      message="此分享及其已生成的下载链接将立即失效。此操作无法撤销。"
+      :message="receiptNotice(pendingRevoke) + '此分享及其已生成的下载链接将立即失效。此操作无法撤销。'"
       :detail="pendingRevoke ? tokenTarget(pendingRevoke) : ''"
       :error="revokeError"
       confirm-label="确认撤销"
@@ -534,7 +581,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       :open="Boolean(pendingDelete)"
       :title="deleteDialogTitle"
-      :message="deleteDialogMessage"
+      :message="receiptNotice(pendingDelete) + deleteDialogMessage"
       :detail="deleteDialogDetail"
       :error="deleteError"
       :confirm-label="pendingDelete ? deleteLabel(pendingDelete) : '删除'"

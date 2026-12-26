@@ -9,6 +9,8 @@ const api = vi.hoisted(() => ({
   tokens: vi.fn().mockResolvedValue([]),
   shareOrigins: vi.fn().mockResolvedValue([]),
   createToken: vi.fn().mockResolvedValue({ token: 'sample' }),
+  revokeToken: vi.fn().mockResolvedValue({ ok: true }),
+  deleteToken: vi.fn().mockResolvedValue({ ok: true }),
 }))
 const route = vi.hoisted(() => ({ query: { dirId: 'desk', type: 'download', path: 'report' } }))
 const copyToClipboard = vi.hoisted(() => vi.fn())
@@ -89,7 +91,7 @@ describe('分享创建结果', () => {
     expect(created.get<HTMLInputElement>('input[aria-label="分享链接"]').element.value).toBe(`${address}/share/sample`)
     expect(created.find('#created-local-address').exists()).toBe(local)
     expect(created.get('button').attributes('aria-describedby')).toBe(
-      local ? 'created-link-label created-local-address' : 'created-link-label',
+      local ? 'created-target created-link-label created-local-address' : 'created-target created-link-label',
     )
     if (local) expect(created.get('#created-local-address').text()).toBe('这个地址只能在本机打开。')
     for (const candidate of alternatives) {
@@ -168,6 +170,108 @@ describe('分享创建结果', () => {
     await flushPromises()
     expect(api.createToken).toHaveBeenCalledTimes(2)
     expect(wrapper.find('.created-link').exists()).toBe(true)
+  })
+
+  it.each(['撤销', '删除并失效'])('在同一位置创建两条链接，%s 只收起对应的回执', async action => {
+    const old = { id: 13, dirId: 'desk', path: 'report', valid: true }
+    const latest = { ...old, id: 14 }
+    const wrapper = await mountForm()
+    let finish!: (result: unknown) => void
+    api.createToken.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    api.tokens.mockResolvedValueOnce([latest, old])
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('input[aria-describedby="token-path-help token-path-error"]').setValue('next.txt')
+    finish({ id: '14', token: 'last' })
+    await flushPromises()
+    const perform = async (row: number) => {
+      const buttons = wrapper.findAll('tbody tr')[row].findAll('button')
+      await buttons.find(b => b.text() === action)!.trigger('click')
+      const dialog = document.querySelector('.confirm-dialog')!
+      expect(dialog.textContent).toContain('下载 · 资料 · report')
+      dialog.querySelector<HTMLButtonElement>('.primary-btn')!.click()
+      await flushPromises()
+    }
+    expect(wrapper.get('#created-target').text()).toBe('下载链接已创建：资料 · report')
+    expect(wrapper.findAll('tbody tr').map(r => r.text().includes('本次创建'))).toEqual([true, false])
+    if (action === '撤销') api.tokens.mockResolvedValueOnce([latest, { ...old, revoked: true }])
+    await perform(1)
+    expect(wrapper.get<HTMLInputElement>('.created-link input').element.value).toContain('/share/last')
+    if (action === '撤销') api.tokens.mockRejectedValueOnce(new Error('refresh failed'))
+    await perform(0)
+    expect(action === '撤销' ? api.revokeToken : api.deleteToken).toHaveBeenLastCalledWith(14)
+    expect(wrapper.find('.created-link').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('本次创建')
+    if (action === '撤销') expect(wrapper.findAll('tbody tr')[0].text()).toContain('已撤销')
+  })
+
+  it('新路径被明确拒绝时仍可复制上一条链接，结果不确定时不混用回执', async () => {
+    const wrapper = await mountForm()
+    api.createToken.mockResolvedValueOnce({ id: 31, token: 'saved' })
+      .mockRejectedValueOnce(new ApiError('文件不存在。', 404))
+      .mockRejectedValueOnce(new Error('断开连接'))
+    api.tokens.mockResolvedValueOnce([{ id: 31, dirId: 'desk', path: 'report' }])
+    const form = wrapper.get('form')
+    await form.trigger('submit')
+    await flushPromises()
+    await form.get('input[aria-describedby~="token-path-help"]').setValue('missing.txt')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role=alert]').text()).toBe('文件不存在。')
+    expect(wrapper.get('#created-target').text()).toBe('下载链接已创建：资料 · report')
+    expect(wrapper.get<HTMLInputElement>('.created-link input').element.value).toContain('/share/saved')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role=alert]').text()).toContain('资料 · missing.txt')
+    expect(wrapper.find('.created-link').exists()).toBe(false)
+  })
+
+  it('撤销触发的旧刷新晚于下一次创建，不抹掉新回执和对应记录', async () => {
+    const old = { id: 1, dirId: 'desk', path: 'report' }
+    const latest = { ...old, id: 2 }
+    let release!: (rows: unknown) => void
+    api.tokens.mockResolvedValueOnce([old])
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+      .mockResolvedValueOnce([latest, { ...old, revoked: true }])
+    const wrapper = await mountForm()
+    await wrapper.get('tbody button').trigger('click')
+    document.querySelector<HTMLButtonElement>('.confirm-dialog .primary-btn')!.click()
+    await flushPromises()
+    expect(api.tokens).toHaveBeenCalledTimes(2)
+    api.createToken.mockResolvedValueOnce({ id: 2, token: 'new-address' })
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.tokens).toHaveBeenCalledTimes(3)
+    release([{ ...old, revoked: true }])
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('.created-link input').element.value).toContain('/share/new-address')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+    expect(wrapper.get('tbody tr').text()).toContain('本次创建')
+  })
+
+  it('旧版回执无编号且列表无明文，删除后不再展示无法确认的链接', async () => {
+    const wrapper = await mountForm()
+    api.tokens.mockResolvedValueOnce([{ id: 1, dirId: 'desk', path: 'report' }])
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('.created-link').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('本次创建')
+    await wrapper.get('tbody button.danger').trigger('click')
+    expect(document.querySelector('.confirm-dialog')!.textContent).toContain('请先取消并复制')
+    document.querySelector<HTMLButtonElement>('.confirm-dialog .primary-btn')!.click()
+    await flushPromises()
+    expect(wrapper.find('.created-link').exists()).toBe(false)
+  })
+
+  it('刷新时发现本次链接已不可用，不再提供复制或打开入口', async () => {
+    const wrapper = await mountForm()
+    api.createToken.mockResolvedValueOnce({ id: 15, token: 'spent' })
+    api.tokens.mockResolvedValueOnce([{ id: 15, token: 'spent', valid: false, reason: 'exhausted' }])
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已用尽')
+    expect(wrapper.text()).not.toContain('复制链接')
+    expect(wrapper.find('.created-link').exists()).toBe(false)
   })
 
   it.each(['切换身份', '卸载'])('表单校验期间%s，不再提交或刷新', async (change) => {
@@ -278,7 +382,8 @@ describe('分享目标路径', () => {
     for (const row of wrapper.findAll('.created-link .share-link-row')) {
       const ids = row.get('button').attributes('aria-describedby')?.match(/\S+/g) ?? []
       expect(ids.length).toBeGreaterThan(0)
-      for (const id of ids) expect(row.get(`#${id}`).text()).not.toBe('')
+      expect(ids).toContain('created-target')
+      for (const id of ids) expect(wrapper.get(`.created-link #${id}`).text()).not.toBe('')
     }
     expect(wrapper.get<HTMLInputElement>('.share-link-input').element.value).toContain('/share/sample')
     await wrapper.get('.created-link button').trigger('click')
