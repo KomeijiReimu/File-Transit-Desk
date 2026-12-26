@@ -32,6 +32,35 @@ data class SharedFile(val id: String, val name: String, val disabled: Boolean = 
 data class DeskSession(val name: String, val method: String, val lastSeenAt: String, val expiresAt: String)
 data class DeskEvent(val action: String, val ip: String, val createdAt: String, val detail: String, val actionLabel: String)
 data class DeskMessage(val id: Long, val author: String, val body: String, val mine: Boolean)
+enum class MessageRead { Unread, Loaded, Failed }
+
+// The receipt belongs to this send, not to a shared "last sent" slot. Separate
+// activities can submit identical text to the same visitor store.
+class MessageSubmission(val generation: String, val body: String) {
+    val id = UUID.randomUUID().toString()
+}
+
+internal fun exchangeMessages(
+    submission: MessageSubmission?, receipt: CompletableDeferred<String?>,
+    send: (String) -> Unit, read: () -> List<DeskMessage>,
+): List<DeskMessage>? {
+    // Resolve the send before starting a potentially slow or failed read.
+    // Keep propagating a rejected send to change() for its error handling.
+    try {
+        if (submission != null) send(submission.body)
+    } catch (failure: Throwable) {
+        receipt.complete(null)
+        throw failure
+    }
+    receipt.complete(submission?.id)
+    return try {
+        read()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+}
 
 internal data class ImportTarget(val serviceId: String?, val running: Boolean, val managementId: String?)
 
@@ -85,6 +114,7 @@ data class DeskState(
     val passwordRequired: Boolean = false,
     val visitorChat: Boolean = false,
     val messages: List<DeskMessage> = emptyList(),
+    val messageRead: MessageRead = MessageRead.Unread,
     internal val managementId: String? = null,
     val uploadMaxMB: Int = 102400,
     val uploadMaxFileMB: Int = 102400,
@@ -92,6 +122,7 @@ data class DeskState(
     val interfaces: List<String> = emptyList(),
     val addresses: List<String> = emptyList(),
     val incoming: List<String> = emptyList(),
+    val inboxReadFailed: Boolean = false,
     val exportFolder: String? = null,
     val exportFolderIssue: String? = null,
     val storageBusy: Boolean = false,
@@ -132,13 +163,22 @@ data class DeskState(
 
     // A failed scan is not an empty inbox. Once a successful scan drops a name,
     // a later file with that name must not inherit a retry or an in-flight job.
-    internal fun withInbox(names: List<String>?): DeskState = if (names == null) this else copy(
+    internal fun withInbox(names: List<String>?): DeskState = if (names == null) {
+        if (inboxReadFailed) this else copy(inboxReadFailed = true)
+    } else copy(
         incoming = names,
+        inboxReadFailed = false,
         pendingExports = pendingExports.filter { it in names },
         uncertainExports = uncertainExports.filterTo(mutableSetOf()) { it in names },
         exporting = exporting.filter { it in names },
         saveSources = saveSources.filterValues { it in names },
     )
+
+    internal fun withMessages(generation: String, items: List<DeskMessage>?): DeskState = when {
+        generation != messageGeneration -> this
+        items == null -> copy(messageRead = MessageRead.Failed)
+        else -> copy(messages = items, messageRead = MessageRead.Loaded)
+    }
 
     internal fun clearExports() = copy(pendingExports = emptyList(), uncertainExports = emptySet())
 
@@ -165,7 +205,7 @@ interface DeskActions {
     fun stopNow(owner: String?)
     fun setPassword(password: String)
     fun setVisitorChat(enabled: Boolean)
-    fun sendMessage(body: String)
+    fun sendMessage(submission: MessageSubmission): Deferred<String?>
     fun refreshMessages()
     fun setLimits(totalMB: Int, fileMB: Int)
     fun setNetwork(host: String, port: Int)
@@ -410,6 +450,7 @@ class Desk(private val app: Application) {
         }
         val incoming = scanInbox { storage.listInbox() }
         current.update {
+            val sameChat = generation != null && generation == it.messageGeneration
             it.withInbox(incoming).copy(
                 ready = true, running = running, draining = stopping, active = root.optInt("active"),
                 waitingForTransfers = root.optBoolean("waitingForTransfers"),
@@ -424,7 +465,8 @@ class Desk(private val app: Application) {
                 },
                 passwordRequired = settings.getString("access") == "password",
                 visitorChat = chat, managementId = managementId,
-                messages = if (generation != null && generation == it.messageGeneration) it.messages else emptyList(),
+                messages = if (sameChat) it.messages else emptyList(),
+                messageRead = if (sameChat) it.messageRead else MessageRead.Unread,
                 uploadMaxMB = settings.getInt("uploadMaxMB"), uploadMaxFileMB = settings.getInt("uploadMaxFileMB"),
                 interfaces = available, addresses = if (running) root.optJSONArray("addresses").strings() else emptyList(),
                 files = files,
@@ -445,7 +487,7 @@ class Desk(private val app: Application) {
             throw e
         } catch (_: Exception) {
             current.update { it.copy(ready = false, error = "暂时无法读取共享状态，请刷新重试。", link = null,
-                messages = emptyList(), managementId = null) }
+                messages = emptyList(), messageRead = MessageRead.Unread, managementId = null) }
             return
         }
         // Also handle a listener that stopped independently. Cancel before
@@ -733,29 +775,30 @@ class Desk(private val app: Application) {
         message(if (password.isEmpty()) "已取消访问密码。" else "已设置访问密码。")
     }
     fun setVisitorChat(enabled: Boolean) = edit { client.setVisitorChat(enabled) }
-    fun sendMessage(body: String) = loadMessages(body)
-    fun refreshMessages() = loadMessages(null)
+    fun sendMessage(submission: MessageSubmission) = loadMessages(submission)
+    fun refreshMessages() { loadMessages(null) }
 
-    private fun loadMessages(body: String?) {
+    private fun loadMessages(submission: MessageSubmission?): Deferred<String?> {
         val state = current.value
-        val owner = state.serviceId ?: return
-        val generation = state.messageGeneration ?: return
+        val receipt = CompletableDeferred<String?>()
         scope.launch {
+            val owner = state.serviceId ?: return@launch
+            val generation = state.messageGeneration ?: return@launch
             change(owner) {
                 // An Apply restart can keep the foreground service ID while
                 // replacing the entire visitor store. Never rebind a send.
-                check(current.value.messageGeneration == generation) { "共享已重新开启，请刷新消息。" }
-                if (body != null) client.sendMessage(generation, body)
-                val items = try {
+                check(current.value.messageGeneration == generation &&
+                    (submission == null || submission.generation == generation)) { "共享已重新开启，请刷新消息。" }
+                val items = exchangeMessages(submission, receipt, { client.sendMessage(generation, it) }) {
                     JSONArray(client.messages(generation)).objects {
                         DeskMessage(it.getLong("id"), it.getString("author"), it.getString("body"), it.getBoolean("mine"))
                     }
-                } catch (_: Exception) {
-                    error(if (body == null) "暂时无法读取消息，请刷新重试。" else "消息已发送，请稍后刷新查看。")
                 }
-                current.update { if (it.messageGeneration == generation) it.copy(messages = items) else it }
+                if (submission != null && items == null) message("消息已发送。")
+                current.update { it.withMessages(generation, items) }
             }
-        }
+        }.invokeOnCompletion { receipt.complete(null) } // No owner, stale generation or cancelled before launch.
+        return receipt
     }
     fun setLimits(totalMB: Int, fileMB: Int) = edit {
         client.setLimits(totalMB, fileMB)

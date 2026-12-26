@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.launch
 
 internal enum class SettingsPage(val title: String) {
     Home("设置"), Password("访问密码"), ClearPassword("移除访问密码？"), Limits("上传限制"),
@@ -241,31 +242,52 @@ private fun Preference(
 
 private const val ChatNotice = "本次共享的访客都能看到消息，停止共享后清空。"
 
+internal val DeskState.messageListHint: String?
+    get() = when {
+        messageRead == MessageRead.Failed && messages.isEmpty() -> "暂时无法读取消息，请刷新重试。"
+        messageRead == MessageRead.Failed -> "消息刷新失败，以下消息可能不是最新的。"
+        messages.isNotEmpty() -> null
+        messageRead == MessageRead.Unread -> "正在读取消息…"
+        else -> "还没有消息。"
+    }
+
+internal data class MessageDraft(val text: String = "", val pending: String? = null) {
+    fun finish(submission: MessageSubmission, receipt: String?, generation: String?): MessageDraft = when {
+        pending != submission.id || generation != submission.generation -> this
+        receipt == submission.id -> MessageDraft()
+        else -> copy(pending = null)
+    }
+}
+
 @Composable
 private fun Messages(state: DeskState, actions: DeskActions) {
-    if (!state.visitorChat || !state.running || state.stopping || !state.ready || state.messageGeneration == null) {
+    val generation = state.messageGeneration
+    if (!state.ready || generation == null) {
         Hint("当前共享未开放消息。")
         return
     }
     val field = LocalField.current
     val list = rememberLazyListState()
     val messages = remember(state.messages) { state.messages.sortedByDescending { it.id } }
-    var draft by remember { mutableStateOf("") }
-    var submitted by remember { mutableStateOf<Pair<Long?, String>?>(null) }
+    val scope = rememberCoroutineScope()
+    var draft by remember { mutableStateOf(MessageDraft()) }
+    var scrollAfter by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(Unit) { actions.refreshMessages() }
-    LaunchedEffect(messages.firstOrNull()?.id) {
-        val pending = submitted
-        if (pending != null && messages.any { it.mine && it.id > (pending.first ?: 0L) && it.body == pending.second }) {
-            if (draft.trim() == pending.second) draft = ""
-            submitted = null
+    LaunchedEffect(scrollAfter, messages.firstOrNull()?.id, state.messageRead, state.busy) {
+        val previous = scrollAfter ?: return@LaunchedEffect
+        if (state.messageRead == MessageRead.Loaded && messages.any { it.mine && it.id > previous }) {
             list.scrollToItem(0)
+            scrollAfter = null
+        } else if (!state.busy && state.messageRead == MessageRead.Failed) {
+            scrollAfter = null
         }
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(ChatNotice, Modifier.weight(1f), color = field.colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
         Tool("刷新消息", Symbol.Refresh, !state.busy, onClick = actions::refreshMessages)
     }
-    if (messages.isEmpty()) Hint("还没有消息。") else {
+    state.messageListHint?.let { Hint(it, error = state.messageRead == MessageRead.Failed) }
+    if (messages.isNotEmpty()) {
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp), state = list, reverseLayout = true,
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(messages, key = { it.id }) { message ->
@@ -280,12 +302,20 @@ private fun Messages(state: DeskState, actions: DeskActions) {
         }
     }
     if (LocalSheetNotice.current == null) state.message?.let { Hint(it) }
-    OutlinedTextField(draft, { draft = it }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "消息内容" },
+    // Any edit detaches the previous submission, even if the text is changed back.
+    OutlinedTextField(draft.text, { draft = MessageDraft(it) }, modifier = Modifier.fillMaxWidth().semantics { contentDescription = "消息内容" },
         maxLines = 4, shape = FieldShape, placeholder = { Text("输入消息") })
-    DeskButton("发送", Modifier.fillMaxWidth(), enabled = draft.isNotBlank() && !state.busy) {
-        val body = draft.trim()
-        submitted = messages.firstOrNull()?.id to body
-        actions.sendMessage(body)
+    DeskButton("发送", Modifier.fillMaxWidth(), enabled = draft.text.isNotBlank() && draft.pending == null && !state.busy) {
+        if (draft.pending != null || draft.text.isBlank()) return@DeskButton
+        val submission = MessageSubmission(generation, draft.text.trim())
+        draft = draft.copy(pending = submission.id)
+        val result = actions.sendMessage(submission)
+        // This Compose scope is disposed when the message generation changes.
+        scope.launch {
+            val receipt = result.await()
+            draft = draft.finish(submission, receipt, generation)
+            if (receipt == submission.id) scrollAfter = messages.firstOrNull()?.id
+        }
     }
 }
 

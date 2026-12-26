@@ -263,7 +263,7 @@ open class MainActivity : ComponentActivity(), DeskActions {
     override fun stopNow(owner: String?) { desk.stop(owner, immediate = true) }
     override fun setPassword(password: String) = desk.setPassword(password)
     override fun setVisitorChat(enabled: Boolean) = desk.setVisitorChat(enabled)
-    override fun sendMessage(body: String) = desk.sendMessage(body)
+    override fun sendMessage(submission: MessageSubmission) = desk.sendMessage(submission)
     override fun refreshMessages() = desk.refreshMessages()
     override fun setLimits(totalMB: Int, fileMB: Int) = desk.setLimits(totalMB, fileMB)
     override fun cancel(owner: String, id: String) = desk.cancel(owner, id)

@@ -50,7 +50,9 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import mobile.Mobile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -646,11 +648,19 @@ class QuickTransferTest {
             check(!state.visitorChat && state.messages.isEmpty())
             desk.setVisitorChat(true)
             await { state.running && !state.busy && state.visitorChat }
-            desk.sendMessage("fixture")
-            await { !state.busy && state.messages.singleOrNull()?.body == "fixture" }
+            check(state.messageRead == MessageRead.Unread)
+            desk.refreshMessages()
+            await { state.let { !it.busy && it.messageRead == MessageRead.Loaded } }
+            check(state.messages.isEmpty() && state.messageListHint == "还没有消息。")
+            val submission = MessageSubmission(checkNotNull(state.messageGeneration), "fixture")
+            val receipt = desk.sendMessage(submission)
+            await { receipt.isCompleted && state.let { !it.busy && it.messages.singleOrNull()?.body == "fixture" } }
+            check(runBlocking { receipt.await() } == submission.id)
             check(state.messages.single().mine && state.messages.single().author == "我")
+            check(state.messageListHint == null)
             desk.setVisitorChat(false)
             await { state.running && !state.busy && !state.visitorChat && state.messages.isEmpty() }
+            check(state.messageRead == MessageRead.Unread)
         }
         step(Phase.LIVE_FILES) {
             val name = "live-${UUID.randomUUID()}.txt"
@@ -998,9 +1008,76 @@ class QuickTransferTest {
         check(stopped.serviceId == null && stopped.canStart)
         val next = stopped.copy(serviceId = "next", starting = true)
         check(next.releaseIfStopped("old") == next)
-        check(scanInbox { throw java.io.IOException() } == null)
+        checkListReads(running.copy(visitorChat = true, managementId = "current"))
+    }
+
+    private fun checkListReads(initial: DeskState) {
+        val failed = scanInbox { throw java.io.IOException() }
+        check(failed == null)
         check(scanInbox { throw java.io.UncheckedIOException(java.io.IOException()) } == null)
-        check(scanInbox { emptyList() } == emptyList<String>())
+        val empty = scanInbox { emptyList() }
+        check(empty == emptyList<String>())
+        val unknown = initial.withInbox(failed)
+        check(unknown.ready && unknown.inboxReadHint("") != null && unknown.inboxReadHint("missing") != null)
+        val names = listOf("cached.txt")
+        val cached = unknown.withInbox(names)
+        check(cached.inboxReadHint("") == null)
+        val stale = cached.withInbox(failed)
+        check(stale.incoming == names && stale.withInbox(failed) === stale)
+        check(stale.inboxReadHint("")?.contains("过时") == true)
+        check(stale.inboxReadHint("missing")?.contains("可能不完整") == true)
+        val refreshed = stale.withInbox(empty)
+        check(refreshed.incoming.isEmpty() && refreshed.inboxReadHint("missing") == null)
+
+        check(initial.messageListHint == "正在读取消息…")
+        val unreadable = initial.withMessages("current", null)
+        check(unreadable.messageListHint?.contains("刷新重试") == true)
+        val messages = listOf(DeskMessage(1L, "访客", "fixture", false))
+        val loaded = unreadable.withMessages("current", messages)
+        check(loaded.messageListHint == null && loaded.withMessages("previous", null) === loaded)
+        val outdated = loaded.withMessages("current", null)
+        check(outdated.messages == messages && outdated.messageListHint?.contains("刷新失败") == true)
+        check(outdated.withMessages("previous", emptyList()) === outdated)
+        val recovered = outdated.withMessages("current", emptyList())
+        check(recovered.messages.isEmpty() && recovered.messageListHint == "还没有消息。")
+        checkMessageReceipts(initial)
+    }
+
+    private fun checkMessageReceipts(initial: DeskState) {
+        val generation = checkNotNull(initial.messageGeneration)
+        val submission = MessageSubmission(generation, "fixture")
+        val pending = MessageDraft(submission.body, submission.id)
+        var sends = 0
+        val sent = CompletableDeferred<String?>()
+        var acknowledgedBeforeRead = false
+        val items = exchangeMessages(submission, sent, { sends++ }) {
+            acknowledgedBeforeRead = sent.isCompleted
+            throw java.io.IOException()
+        }
+        check(acknowledgedBeforeRead && sends == 1 && items == null)
+        val receipt = runBlocking { sent.await() }
+        check(receipt == submission.id && !sent.complete(null))
+        check(initial.withMessages(generation, items).messageRead == MessageRead.Failed)
+        check(pending.finish(submission, receipt, generation) == MessageDraft())
+        for (draft in listOf(MessageDraft("edited"), MessageDraft(submission.body))) {
+            check(draft.finish(submission, receipt, generation) === draft)
+        }
+        val other = MessageSubmission(generation, submission.body)
+        check(pending.finish(other, other.id, generation) === pending)
+        check(pending.finish(submission, receipt, "another") === pending)
+        val failure = java.io.IOException()
+        val failed = CompletableDeferred<String?>()
+        val rejected = runCatching {
+            exchangeMessages(submission, failed, { throw failure }) { error("unexpected read") }
+        }
+        check(rejected.exceptionOrNull() === failure && failed.isCompleted)
+        val retry = pending.finish(submission, runBlocking { failed.await() }, generation)
+        check(retry.text == submission.body && retry.pending == null)
+        // A later refresh can find identical history but can never acknowledge a send.
+        val refresh = CompletableDeferred<String?>()
+        exchangeMessages(null, refresh, { sends++ }) { listOf(DeskMessage(9L, "我", submission.body, true)) }
+        check(refresh.isCompleted && runBlocking { refresh.await() } == null && sends == 1)
+        check(retry.finish(submission, null, generation) === retry)
     }
 
     private fun createDownload(name: String): Uri = checkNotNull(

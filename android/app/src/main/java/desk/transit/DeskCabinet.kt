@@ -56,6 +56,13 @@ import java.util.Locale
 internal enum class Folder(val label: String) { Files("共享文件"), Inbox("收件箱"), Transfers("传输") }
 internal data class FileSelection(val name: String, val sharedId: String? = null, val pause: Boolean = false)
 
+internal fun DeskState.inboxReadHint(query: String): String? = when {
+    !inboxReadFailed -> null
+    incoming.isEmpty() -> "请刷新收件箱，确认是否收到文件。"
+    query.isNotBlank() -> "搜索范围仅限上次读取的文件，结果可能不完整。"
+    else -> "文件列表可能已过时，请刷新收件箱。"
+}
+
 @Composable
 internal fun Cabinet(
     state: DeskState, actions: DeskActions, tab: Folder, selectTab: (Folder) -> Unit,
@@ -83,6 +90,7 @@ internal fun Cabinet(
     val tasks = state.transfers.takeIf { state.running || state.draining }.orEmpty()
     val localImport = state.importProgress
     val taskCount = tasks.size + if (localImport != null) 1 else 0
+    val inboxIssue = if (tab == Folder.Inbox) state.inboxReadHint(query) else null
     LazyColumn(Modifier.fillMaxSize().cabinetGlass(field, list, stacked), state = list) {
         if (stacked) item("connection") { Column { introduction() } }
         item("tabs") {
@@ -104,6 +112,16 @@ internal fun Cabinet(
                     }
                 } else {
                     FileToolbar(tab, state, actions, add, export, query, { query = it }, byName) { byName = it }
+                    if (inboxIssue != null) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(inboxIssue, Modifier.weight(1f), color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall)
+                            // While sharing, the toolbar's refresh slot is used by the inbox link.
+                            if (state.running && !state.stopping) {
+                                Tool("刷新收件箱", Symbol.Refresh, !state.busy, onClick = actions::refresh)
+                            }
+                        }
+                    }
                     if (state.storageBusy) {
                         Text("正在处理文件…",
                             Modifier.padding(vertical = 9.dp).semantics { liveRegion = LiveRegionMode.Polite },
@@ -148,7 +166,8 @@ internal fun Cabinet(
                 }
             }
         }
-        if (if (tab == Folder.Transfers) taskCount == 0 else visible.isEmpty()) {
+        val empty = if (tab == Folder.Transfers) taskCount == 0 else visible.isEmpty()
+        if (empty && inboxIssue == null) {
             item("empty") { EmptyShelf(tab, query, state) }
         }
         item("end") { Spacer(Modifier.fillMaxWidth().height(16.dp)) }
