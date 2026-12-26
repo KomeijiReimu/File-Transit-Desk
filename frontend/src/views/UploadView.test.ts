@@ -163,21 +163,41 @@ describe('UploadView upload identity lifecycle', () => {
     }
   })
 
+  it('管理员可以回到只收目录的原子文件夹核对文件', async () => {
+    const role = authState.role
+    authState.role = 'admin'
+    route.query = { dirId: 'uploads', path: '旅行' }
+    apiMocks.dirs.mockResolvedValueOnce([{ id: 'uploads', name: '收件箱', canUpload: true, canDownload: false }])
+    const wrapper = mount(UploadView, { global: { stubs: { RouterLink: RouterLinkStub } } })
+    try {
+      await flushPromises()
+      const link = wrapper.getComponent(RouterLinkStub)
+      expect(link.text()).toBe('查看文件')
+      expect(link.props('to')).toEqual({ name: 'files', query: { dirId: 'uploads', path: '旅行' } })
+    } finally {
+      wrapper.unmount()
+      authState.role = role
+    }
+  })
+
   it.each([false, true])('keeps visitor navigation contextual before and after upload (canDownload: %s)', async canDownload => {
     authState.user!.authMethod = 'visitor'
-    route.query = { dir: 'uploads', path: 'inbox' }
+    const path = canDownload ? 'inbox' : ''
+    route.query = { dir: 'uploads', path }
     apiMocks.dirs.mockResolvedValueOnce([{ id: 'uploads', name: '收件箱', canUpload: true, canDownload }])
-    stageFiles([new File(['a'], 'visitor.txt')], 'uploads', 'inbox')
+    stageFiles([new File(['a'], 'visitor.txt')], 'uploads', path)
     const wrapper = mount(UploadView, { global: { stubs: { RouterLink: RouterLinkStub } } })
     try {
       await flushPromises()
       expect(wrapper.findAll('h1')).toHaveLength(1)
       expect(wrapper.get('h1.visually-hidden').text()).toBe('上传')
       expect(wrapper.find('.page-header').exists()).toBe(canDownload)
+      expect(wrapper.find('#upload-target-path').exists()).toBe(canDownload)
       expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(canDownload ? 1 : 0)
       expect(wrapper.get('.upload-queue strong').text()).toBe('visitor.txt')
       await button(wrapper, '开始上传').trigger('click')
       await flushPromises()
+      expect(wrapper.get('.q-file small').text()).toBe(`已保存到 收件箱${path ? `/${path}` : ''}`)
       expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(1)
       const link = wrapper.getComponent(RouterLinkStub)
       expect(link.text()).toBe(canDownload ? '查看文件' : '返回首页')
@@ -187,6 +207,26 @@ describe('UploadView upload identity lifecycle', () => {
       await addFiles(wrapper, ['next.txt'])
       expect(wrapper.text()).not.toContain('返回首页')
       expect(button(wrapper, '开始上传').attributes('disabled')).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('does not send a staged visitor file to the root instead of its original subfolder', async () => {
+    authState.user!.authMethod = 'visitor'
+    route.query = { dir: 'uploads', path: 'original' }
+    apiMocks.dirs.mockResolvedValueOnce([{ id: 'uploads', name: '收件箱', allowUpload: true, allowDownload: false }])
+    stageFiles([new File(['a'], 'staged.txt')], 'uploads', 'original')
+    const wrapper = await mountView()
+    try {
+      expect(wrapper.text()).toContain('这里不能指定子文件夹')
+      expect(wrapper.find('#upload-target-path, .upload-queue').exists()).toBe(false)
+      expect(apiMocks.createUploadLease).not.toHaveBeenCalled()
+      await addFiles(wrapper, ['fresh.txt'])
+      await button(wrapper, '开始上传').trigger('click')
+      await flushPromises()
+      expect(apiMocks.createUploadLease).toHaveBeenCalledTimes(1)
+      expect(apiMocks.createUploadLease.mock.calls[0][0]).toMatchObject({ fileName: 'fresh.txt', path: '' })
     } finally {
       wrapper.unmount()
     }
@@ -229,7 +269,8 @@ describe('UploadView upload identity lifecycle', () => {
       expect(wrapper.find('.upload-summary, [role="progressbar"], .q-status').exists()).toBe(false)
       const receipt = wrapper.get('.upload-queue [data-status="success"]')
       expect(receipt.get('strong').text()).toBe(savedName)
-      expect(receipt.text()).toContain('保存到 上传目录/旅行')
+      expect(receipt.text()).toContain('已保存到 上传目录/旅行')
+      expect(receipt.text()).toContain('原文件名：photo.jpg')
       expect(receipt.text()).toContain('4 B')
       expect(receipt.get('button').text()).toBe('移除记录')
       expect(receipt.get('button').classes()).not.toContain('danger')

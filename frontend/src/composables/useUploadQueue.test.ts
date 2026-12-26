@@ -60,6 +60,21 @@ describe('useUploadQueue', () => {
     expect(upload.mock.calls[0][1].operationId).not.toBe(upload.mock.calls[1][1].operationId)
   })
 
+  it('offers a way to verify delivery without a receipt or permission to list the target', async () => {
+    const upload = vi.fn(async (_entry: UploadItem, options: UploadRunOptions) => {
+      options.onUnconfirmed()
+      throw new Error('连接中断')
+    })
+    const state = queueWith(upload)
+    state.add(item('a'))
+    await state.uploadAll()
+    const entry = state.queue.value[0]
+    expect(entry.status).toBe('unknown')
+    expect(entry.error).toContain('联系接收方确认')
+    expect(await state.retry(entry)).toBe(false)
+    expect(upload).toHaveBeenCalledTimes(1)
+  })
+
   it.each(['completed', 'cancelled', 'failed'] as const)('does not resubmit before a definitive %s result', async (terminal) => {
     const checkOperation = vi.fn().mockResolvedValueOnce({ state: 'committing' }).mockResolvedValueOnce({ state: terminal, fileName: 'saved.txt' })
     const upload = vi.fn(async (_entry: UploadItem, options: UploadRunOptions) => {

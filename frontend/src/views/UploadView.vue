@@ -60,9 +60,12 @@ const hasBlockedTarget = computed(() => uploadQueue.value.some(item => item.stat
 const readyToSend = computed(() => uploadQueue.value.every(item => item.status === 'queued'))
 const allUploaded = computed(() => finishedCount.value > 0 && finishedCount.value === uploadQueue.value.length)
 // 只收位置没有列表可看，返回首页才能看到共享方新添加的文件。
-const canViewTarget = computed(() => !!selectedDir.value && selectedDir.value.canDownload !== false
-  && selectedDir.value.allowDownload !== false && !pathError.value)
 const visitor = computed(() => authState.user?.authMethod === 'visitor')
+const uploadOnly = computed(() => selectedDir.value?.canDownload === false || selectedDir.value?.allowDownload === false)
+const canViewTarget = computed(() => !!selectedDir.value && (!uploadOnly.value || authState.role === 'admin') && !pathError.value)
+// Visitors can deliver only to the root of a drop box. Account uploads still
+// support a named subfolder without granting access to a directory listing.
+const rootOnly = computed(() => visitor.value && uploadOnly.value)
 // 访客的主导航已有首页。仅在能直接查看目标目录时保留页首快捷入口。
 const showHeaderLink = computed(() => !visitor.value || canViewTarget.value)
 const filesRoute = computed(() => canViewTarget.value
@@ -86,6 +89,11 @@ function applyRouteTarget() {
   }
   if (!staged) {
     error.value = locationChangedMessage
+    return
+  }
+  if (rootOnly.value && targetPath.value) {
+    targetPath.value = ''
+    error.value = '这里不能指定子文件夹。请重新选择文件。'
     return
   }
   if (staged.length) addUploadFiles(staged)
@@ -220,8 +228,9 @@ watch(() => route.query, () => {
           <li v-for="item in uploadQueue" :key="item.id" :data-status="item.status">
             <AppIcon class="q-icon" :name="item.status === 'success' ? 'check' : item.status === 'error' ? 'alert-triangle' : 'file'" />
             <div class="q-file">
-              <strong>{{ item.savedName || item.file.name }}</strong>
-              <small>保存到 {{ item.dirName }}/{{ item.path }}</small>
+              <strong dir="auto">{{ item.savedName || item.file.name }}</strong>
+              <small v-if="item.status === 'success' && item.savedName && item.savedName !== item.file.name">原文件名：<bdi>{{ item.file.name }}</bdi></small>
+              <small>{{ item.status === 'success' ? '已保存到' : '保存到' }} <bdi>{{ item.dirName }}{{ item.path ? `/${item.path}` : '' }}</bdi></small>
               <small>
                 {{ formatBytes(item.file.size) }}<template v-if="!allUploaded"> · <span class="q-status">{{
                   item.status === 'queued' ? '待上传'
@@ -270,7 +279,7 @@ watch(() => route.query, () => {
           <GlassSelect :model-value="selectedDirId" :options="dirOptions" aria-label="选择保存位置" placeholder="选择共享位置" :disabled="uploadBusy" @update:model-value="requestDirectoryChange" />
           <small v-if="selectedDir.description">{{ selectedDir.description }}</small>
         </label>
-        <div class="upload-path-field">
+        <div v-if="!rootOnly" class="upload-path-field">
           <label for="upload-target-path"><span>子文件夹（选填）</span></label>
           <input id="upload-target-path" v-model="targetPath" placeholder="留空使用共享位置" :disabled="uploadBusy"
             :aria-invalid="!!pathError" :aria-describedby="pathError ? 'upload-path-error' : undefined" @paste="onPathPaste" @input="pathPasteRejected = false" />

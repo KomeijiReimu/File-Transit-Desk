@@ -264,7 +264,7 @@ export function useUploadQueue<T extends UploadItem = UploadItem>(options: UseUp
     } catch (error) {
       if (unconfirmed || (error as { code?: string } | null)?.code === 'upload_operation_conflict') {
         item.status = 'unknown'
-        item.error = item.operationToken ? '尚未确认是否已保存，请稍后查询。' : '无法确认是否已保存，请先核对目标文件夹。'
+        item.error = item.operationToken ? '尚未确认是否已保存，请稍后查询。' : '无法确认是否已保存。请查看保存位置，或联系接收方确认。'
         stopRequested.value = true
         return false
       }
