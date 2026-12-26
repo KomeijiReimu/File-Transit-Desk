@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -24,7 +25,21 @@ func openUI(url string) error {
 	if runtime.GOOS == "darwin" {
 		return exec.Command("/usr/bin/open", url).Run()
 	}
-	return exec.Command("xdg-open", url).Run()
+	cmd := exec.Command("xdg-open", url)
+	if runtime.GOOS != "linux" {
+		return cmd.Run()
+	}
+	// xdg-open can live as long as the browser. Don't hold windowMu until
+	// the browser exits: another launch must be able to reopen the tab.
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		if cmd.Wait() != nil {
+			log.Print("未能打开控制中心。请先退出程序，再用 -no-open 重新启动。")
+		}
+	}()
+	return nil
 }
 
 func pickNative(ctx context.Context, kind string) (string, error) {
