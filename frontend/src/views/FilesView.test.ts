@@ -212,6 +212,86 @@ describe('FilesView file actions', () => {
       wrapper.unmount()
     })
 
+    it('keeps a sole versioned visitor file on the home table at startup, after remount and on refresh', async () => {
+      const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+      viewMocks.dirs.mockResolvedValue([file])
+      const first = await mountView()
+      try {
+        expect(first.get('table[aria-label="共享位置"]').find(action).exists()).toBe(true)
+        expect(first.find('.file-send, [aria-label="返回上级"]').exists()).toBe(false)
+        await first.get(action).trigger('click')
+        await flushPromises()
+        expect(viewMocks.createDownloadLease.mock.calls).toEqual([[file.id, '', 'v1']])
+      } finally {
+        first.unmount()
+      }
+
+      setCurrentSessionBinding('reconnected')
+      viewMocks.authState!.user = { authenticated: true, authMethod: 'visitor', sessionBinding: 'reconnected' }
+      const renewed = { ...file, resourceVersion: 'v2' }
+      viewMocks.dirs.mockResolvedValue([renewed])
+      viewMocks.watchDirs.mockResolvedValueOnce({ revision: 'fresh', dirs: [renewed] })
+      const wrapper = await mountView()
+      try {
+        const home = wrapper.get('table[aria-label="共享位置"]')
+        await wrapper.get('[aria-label="刷新共享位置"]').trigger('click')
+        await flushPromises()
+        expect(viewMocks.watchDirs).toHaveBeenCalledOnce()
+        expect(wrapper.get('table').element).toBe(home.element)
+        await home.get(action).trigger('click')
+        await flushPromises()
+        expect(viewMocks.dirs).toHaveBeenCalledTimes(2)
+        expect(viewMocks.listFiles).not.toHaveBeenCalled()
+        expect(viewMocks.push).not.toHaveBeenCalled()
+        expect(viewMocks.createDownloadLease.mock.calls).toEqual([[file.id, '', 'v1'], [file.id, '', 'v2']])
+        expect(assign).toHaveBeenCalledTimes(2)
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it.each(['open', 'dirId', 'dir'])('opens a visitor file with %s and returns to its direct download without listing again', async source => {
+      viewMocks.dirs.mockResolvedValue([file])
+      viewMocks.listFiles.mockResolvedValue({ entries: [{ name: file.name, type: 'file', size: 30 }], canDownload: true })
+      if (source !== 'open') viewMocks.route.query = { [source]: file.id, path: 'old' }
+      const wrapper = await mountView()
+      try {
+        if (source === 'open') {
+          expect(viewMocks.listFiles).not.toHaveBeenCalled()
+          await wrapper.get('[aria-label="打开 合影.jpg"]').trigger('click')
+          await flushPromises()
+        }
+        expect(viewMocks.listFiles.mock.calls).toEqual([[file.id, '', 1, 100]])
+        expect(wrapper.get('table[aria-label="文件列表"]').find('[aria-label="预览 合影.jpg"]').exists()).toBe(true)
+        expect(wrapper.find('.file-location-download').exists()).toBe(false)
+        await wrapper.get('[aria-label="返回上级"]').trigger('click')
+        await flushPromises()
+        expect(viewMocks.route.query).toEqual({})
+        expect(wrapper.get('table[aria-label="共享位置"]').find(action).exists()).toBe(true)
+        expect(wrapper.find('[aria-label="返回上级"]').exists()).toBe(false)
+        expect(viewMocks.listFiles).toHaveBeenCalledOnce()
+        expect(viewMocks.createDownloadLease).not.toHaveBeenCalled()
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it.each(['account', 'admin', 'unversioned', 'denied'])('preserves the original single-resource handling for %s', async mode => {
+      const auth = viewMocks.authState!
+      if (mode === 'account' || mode === 'admin') auth.user.authMethod = 'account'
+      auth.admin = mode === 'admin'
+      viewMocks.dirs.mockResolvedValue([{ ...file, resourceVersion: mode === 'unversioned' ? undefined : 'v1', allowDownload: mode !== 'denied' }])
+      viewMocks.listFiles.mockResolvedValue({ entries: [{ name: file.name, size: 10 }], canDownload: true })
+      const wrapper = await mountView()
+      try {
+        expect(viewMocks.listFiles.mock.calls).toEqual([[file.id, '', 1, 100]])
+        expect(wrapper.find('.file-location-download, [aria-label="返回上级"]').exists()).toBe(false)
+        expect(wrapper.find('.file-download').exists()).toBe(mode !== 'denied')
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
     it('keeps the last file downloadable on the home page after the inbox is removed', async () => {
       const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
       viewMocks.watchDirs.mockResolvedValueOnce({ revision: 'only-photo', dirs: [file] })
@@ -345,6 +425,60 @@ describe('FilesView file actions', () => {
       }
       if (reason !== 'unmount') wrapper.unmount()
     })
+  })
+
+  it.each(['dirId', 'dir'])('requires an explicit choice instead of reusing an unavailable %s and its subpath', async key => {
+    viewMocks.authState!.user.authMethod = 'visitor'
+    viewMocks.route.query = { [key]: 'gone', path: '旧项目/合同' }
+    const next = { id: 'other', name: '新项目', canUpload: true, canDownload: key === 'dirId', resourceVersion: 'new' }
+    viewMocks.dirs.mockResolvedValue([next])
+    const wrapper = await mountView()
+    try {
+      expect(wrapper.get('.file-target [role=status]').text()).toContain('请重新选择')
+      expect(wrapper.text()).not.toContain('旧项目')
+      expect(wrapper.find('.file-send, input[type=file], .file-dropzone, .file-crumbs').exists()).toBe(false)
+      await wrapper.get('.files-pane').trigger('drop', { dataTransfer: { files: [new File(['secret'], 'old.txt')] } })
+      expect(takeStagedFiles(next.id, '', next.resourceVersion)).toEqual([])
+      expect(viewMocks.push).not.toHaveBeenCalled()
+      expect(viewMocks.listFiles).not.toHaveBeenCalled()
+      await wrapper.get('[aria-label="打开 新项目"]').trigger('click')
+      await flushPromises()
+      expect(viewMocks.route.query).toEqual({ dirId: next.id })
+      expect(viewMocks.listFiles.mock.calls).toEqual([[next.id, '', 1, 100]])
+      expect(wrapper.find('.file-send').exists()).toBe(true)
+      expect(wrapper.text()).not.toContain('请重新选择')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('discards a pending listing on navigation to a stale URL and never opens a returning ID without a new choice', async () => {
+    viewMocks.authState!.user.authMethod = 'visitor'
+    const shared = { id: 'shared', name: '资料', canUpload: true, canDownload: true }
+    const returned = { ...shared, id: 'gone', name: '新共享' }
+    let finish!: (value: unknown) => void
+    viewMocks.dirs.mockResolvedValue([shared])
+    viewMocks.listFiles.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    viewMocks.watchDirs.mockResolvedValueOnce({ revision: 'again', dirs: [returned] })
+    const wrapper = await mountView()
+    try {
+      viewMocks.route.query = { dirId: 'gone', path: '原子目录' }
+      await flushPromises()
+      finish({ entries: [{ name: '不应出现.txt' }], canUpload: true, canDownload: true })
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('不应出现.txt')
+      await wrapper.get('[aria-label="刷新共享位置"]').trigger('click')
+      await flushPromises()
+      expect(viewMocks.listFiles.mock.calls).toEqual([[shared.id, '', 1, 100]])
+      expect(wrapper.find('.file-send').exists()).toBe(false)
+      expect(viewMocks.push).not.toHaveBeenCalled()
+      await wrapper.get('[aria-label="打开 新共享"]').trigger('click')
+      await flushPromises()
+      expect(viewMocks.listFiles.mock.calls).toEqual([[shared.id, '', 1, 100], [returned.id, '', 1, 100]])
+      expect(viewMocks.route.query).toEqual({ dirId: returned.id })
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('keeps downloads but hides all anonymous links for an account-restricted location', async () => {

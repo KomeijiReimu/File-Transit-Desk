@@ -7,7 +7,7 @@ import { button, configure, dialog, pauseVisitorResource, setResource, startShar
 import { tap } from './visitor.mjs'
 
 // Hold the first real request so a second tap can't replace its pending result.
-export async function homeDownloads(page, desk, root, shot) {
+export async function homeDownloads(page, desk, root, shot, record) {
   await configure(desk, 'open')
   const files = []
   for (const name of ['出发时间.txt', '会合地点.txt']) {
@@ -19,14 +19,27 @@ export async function homeDownloads(page, desk, root, shot) {
   }
   await startSharing(desk)
   await page.setViewportSize({ width: 320, height: 568 })
-  await page.goto(desk.origin)
+  const visits = `${desk.origin}/api/auth/visit`
+  const progress = record.homeProgress = { matchedFiles: 0, rejoined: 0, visitRequests: 0, listRequests: 0 }
+  const bindings = []
+  page.on('request', request => {
+    if (request.url() === visits) progress.visitRequests++
+    if (new URL(request.url()).pathname === '/api/files/list') progress.listRequests++
+  })
+  const [visit] = await Promise.all([page.waitForResponse(visits), page.goto(desk.origin)])
+  const initialBinding = (await visit.json()).sessionBinding
+  assert(visit.ok() && initialBinding)
+  const original = await page.evaluateHandle(() => document)
   const home = page.getByRole('table', { name: '共享位置', exact: true })
   const [first, second] = files.map(f => button(home, `下载 ${f.name}`))
   await second.waitFor()
   const endpoint = `${desk.origin}/api/files/download-lease`
   const requests = []
   page.on('request', request => {
-    if (request.url() === endpoint) requests.push(request.postDataJSON())
+    if (request.url() === endpoint) {
+      requests.push(request.postDataJSON())
+      bindings.push(request.headers()['x-session-binding'])
+    }
   })
   let release
   const gate = new Promise(resolve => { release = resolve })
@@ -62,24 +75,48 @@ export async function homeDownloads(page, desk, root, shot) {
     assert.equal(requests.length, index + 1)
     const selected = requests[index]
     assert(selected.dirId === file.id && selected.path === '' && selected.resourceVersion)
+    assert(bindings[index] === initialBinding)
     assert(await home.isVisible() && await button(page, '发送文件').isVisible())
+    progress.matchedFiles++
   }
-  // Stay on the original home page when the host leaves a single file and no inbox.
+  // Revoking access restarts the open service. Check each reconnect separately:
+  // the document stays, the credential must change, and no user reload is needed.
   const inbox = desk.state.settings.resources.find(item => item.path === desk.inbox)
   assert(inbox)
-  await pauseVisitorResource(desk, files[0])
-  await pauseVisitorResource(desk, inbox)
-  await first.waitFor({ state: 'hidden' })
-  await button(page, '发送文件').waitFor({ state: 'hidden' })
-  await second.waitFor()
+  let binding = initialBinding
+  for (const target of [files[0], inbox]) {
+    const owner = desk.state.managementId
+    const [joined] = await Promise.all([page.waitForResponse(visits), pauseVisitorResource(desk, target)])
+    assert(owner && desk.state.managementId && desk.state.managementId !== owner)
+    const identity = await joined.json()
+    assert(joined.ok() && identity.authMethod === 'visitor' && identity.access === 'open')
+    assert(identity.sessionBinding && identity.sessionBinding !== binding && identity.sessionBinding !== initialBinding)
+    binding = identity.sessionBinding
+    progress.rejoined++
+    await first.waitFor({ state: 'detached' })
+    if (target === inbox) await button(page, '发送文件').waitFor({ state: 'detached' })
+    await second.waitFor()
+    assert(await original.evaluate(doc => doc === document) && page.url() === `${desk.origin}/files`)
+    assert.equal(await first.count(), 0)
+    assert.equal(await button(page, '发送文件').count(), target === inbox ? 0 : 1)
+  }
+  assert.equal(progress.listRequests, 0)
   await shot(page, 'visitor-home-single', { fullPage: false })
   const [remaining] = await Promise.all([page.waitForEvent('download'), tap(second)])
   assert.deepEqual(await readFile(await remaining.path()), files[1].bytes)
   assert.equal(requests.length, 3)
   assert(requests[2].dirId === files[1].id && requests[2].path === '' && requests[2].resourceVersion)
+  assert(bindings[2] === binding)
+  await tap(button(home, `打开 ${files[1].name}`))
+  await page.getByRole('table', { name: '文件列表', exact: true }).waitFor()
+  await tap(button(page, '返回上级'))
+  await second.waitFor()
+  assert.equal(progress.listRequests, 1)
+  assert.equal(requests.length, 3)
+  assert(await original.evaluate(doc => doc === document))
   await page.goto('about:blank')
   await stopSharing(desk)
-  return { blockedWhilePending: true, matchedFiles: files.length, singleRemainingMatched: true, leases: requests.length }
+  return { blockedWhilePending: true, matchedFiles: files.length, singleRemainingMatched: true, leases: requests.length, returnedHome: true }
 }
 
 // Use generated local files only, never a network image or a user's document.

@@ -72,6 +72,13 @@ const loadMoreButtonRef = ref<HTMLButtonElement | null>(null)
 
 const selectedDir = computed(() => dirs.value.find((dir) => dir.id === selectedDirId.value))
 const visitor = computed(() => authState.user?.authMethod === 'visitor')
+const requestedDirId = computed(() => route.query.dirId !== undefined ? route.query.dirId : route.query.dir)
+// 访客能直接下载的唯一文件仍留在首页。只有明确打开时才读取文件列表。
+const defaultDir = computed(() => {
+  const only = dirs.value.length === 1 ? dirs.value[0] : undefined
+  return only && visitor.value && !isAdmin.value && canDownloadLocation(only) ? undefined : only
+})
+const needsReselection = computed(() => requestedDirId.value !== undefined && !selectedDir.value)
 const canShare = computed(() => isAdmin.value && !!selectedDir.value && selectedDir.value.accountAccess?.mode !== 'selected')
 const uploadReady = computed(() => {
   const dir = selectedDir.value
@@ -97,10 +104,10 @@ const visibleChecked = computed(() => selectableFiles.value.filter((entry) => ch
 const canSelect = computed(() => entries.value.some(entryCanDownload))
 const crumbs = computed(() => [{ name: selectedDir.value?.label || selectedDir.value?.name || '目录', path: '' }, ...currentPath.value.split('/').filter(Boolean).map((part, index, arr) => ({ name: part, path: arr.slice(0, index + 1).join('/') }))])
 
-// 多个共享位置时，首页直接列出可浏览的内容。只收目录是发送目标，不当作空文件夹展示给访客。
+// 常规首页只收目录是发送目标。旧链接失效时，先让用户明确选择位置，再允许发送。
 const recipients = computed(() => dirs.value.filter((dir) => permitsUpload(dir)))
 const recipient = computed(() => {
-  if (loading.value || listError.value) return
+  if (loading.value || listError.value || needsReselection.value) return
   if (selectedDir.value) return uploadReady.value ? selectedDir.value : undefined
   return recipients.value.find((dir) => dir.id === recipientId.value) ?? recipients.value[0]
 })
@@ -108,13 +115,14 @@ const targetKey = computed(() => {
   const dir = recipient.value
   return dir && JSON.stringify([dir.id, dir.resourceVersion, dir.root, dir.name, dir.label, currentPath.value])
 })
-const locations = computed(() => dirs.value.filter((dir) => isAdmin.value || permitsDownload(dir)))
+const locations = computed(() => dirs.value.filter((dir) => isAdmin.value || permitsDownload(dir)
+  || (needsReselection.value && permitsUpload(dir))))
 const visibleLocations = computed(() => {
   const rows = locations.value.map((dir) => ({ name: dir.label || dir.name, dir }))
   return (filterAndSort(rows, search.value, order.value) as typeof rows).map((row) => row.dir)
 })
 const inboxOnly = computed(() => !!recipient.value && (selectedDir.value ? !canBrowse.value : !locations.value.length))
-const hasParent = computed(() => !!selectedDir.value && (!!currentPath.value || dirs.value.length > 1))
+const hasParent = computed(() => !!selectedDir.value && (!!currentPath.value || !defaultDir.value))
 // 访客根页确认能浏览之前，只提供始终可用的入口，不预先显示选中的“共享文件”。
 const actionsOnly = computed(() => visitor.value && !hasParent.value
   && (loading.value || !!listError.value || inboxOnly.value))
@@ -132,6 +140,7 @@ const targetName = computed(() => {
 const targetCaption = computed(() => {
   if (loading.value) return '正在读取…'
   if (listError.value) return '读取失败'
+  if (needsReselection.value) return locations.value.length ? '原共享位置已不可用，请重新选择。' : '原共享位置已不可用。'
   if (inboxOnly.value) return '只能发送文件，无法查看这里的内容。'
   if (!selectedDir.value && recipient.value) return '收件位置'
   if (itemCount.value === undefined) return canBrowse.value ? `已加载 ${entries.value.length} 项` : '暂不可访问'
@@ -444,9 +453,12 @@ function syncDirectories(incoming: DirectoryInfo[]) {
     const unavailable = !updated || updated.resourceVersion !== current.resourceVersion || updated.type !== current.type
       || updated.root !== current.root || permitsDownload(updated) !== permitsDownload(current)
       || permitsUpload(updated) !== permitsUpload(current)
-    const autoInbox = inboxOnly.value && !currentPath.value && !route.query.dirId && !route.query.dir
+    const autoInbox = inboxOnly.value && !currentPath.value && requestedDirId.value === undefined
     // 原位置失效时清除其内容和待执行操作，不自动进入其他位置。
-    if (unavailable || (autoInbox && next.length > 1)) changeLocation('', '')
+    if (unavailable || (autoInbox && next.length > 1)) {
+      changeLocation('', '')
+      search.value = ''
+    }
   }
   dirs.value = next
 }
@@ -554,11 +566,12 @@ function changeLocation(dirId: string, path: string) {
 // 前进、后退、面包屑和共享位置都走同一次读取。
 async function restoreLocation() {
   if (route.name !== 'files' || !dirs.value.length || binding !== currentSessionBinding()) return
-  const dir = dirs.value.find((item) => item.id === (route.query.dirId || route.query.dir))
-    ?? (dirs.value.length === 1 ? dirs.value[0] : undefined)
+  // 明确指定的位置不存在时，不能把旧路径接到另一个目录或默认收件箱。
+  const requested = requestedDirId.value
+  const dir = requested === undefined ? defaultDir.value : dirs.value.find(item => item.id === requested)
   const browsable = dir && (dir === selectedDir.value ? canBrowse.value : permitsDownload(dir) || canInspectDirectory(dir))
   const path = browsable && dir.type !== 'file' && typeof route.query.path === 'string' ? route.query.path : ''
-  if (selectedDirId.value === (dir?.id ?? '') && currentPath.value === path) return
+  if (!needsReselection.value && selectedDirId.value === (dir?.id ?? '') && currentPath.value === path) return
   rememberLocation()
   changeLocation(dir?.id ?? '', path)
   const id = locationId
@@ -843,7 +856,7 @@ onBeforeUnmount(() => {
         <div class="file-target">
           <div class="file-destination" :title="targetName">
             <h2>{{ targetName }}</h2>
-            <template v-if="!selectedDir && recipients.length > 1">
+            <template v-if="!selectedDir && !needsReselection && recipients.length > 1">
               <AppIcon name="chevron-down" :size="18" />
               <select :value="recipient?.id" aria-label="收件位置" @change="recipientId = ($event.target as HTMLSelectElement).value">
                 <option v-for="dir in recipients" :key="dir.id" :value="dir.id">{{ dir.label || dir.name }}</option>
@@ -883,7 +896,7 @@ onBeforeUnmount(() => {
         <StateBlock :loading="loading" :error="listError" retry-label="重新加载列表" @retry="retryListLoad" />
       </div>
       <template v-else-if="!dirs.length">
-        <EmptyState title="还没有共享内容" />
+        <EmptyState :title="needsReselection ? '原共享位置已不可用' : '还没有共享内容'" />
         <button v-if="visitor" class="ghost-btn" type="button" @click="refreshDirectories(true)">刷新共享位置</button>
       </template>
       <div v-else ref="listCard" class="file-collection" :aria-busy="loadingMore">
