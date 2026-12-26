@@ -767,6 +767,193 @@ describe('FilesView file actions', () => {
     })
   })
 
+  describe('manual account location refresh', () => {
+    const locations = 'button[aria-label="刷新共享位置"]'
+    const files = 'button[aria-label="刷新文件列表"]'
+    const shared = { id: 'shared', name: '收件箱', type: 'directory', resourceVersion: 'v1', canUpload: true, canDownload: true }
+    const group = { ...shared, id: 'group', name: '小组资料', resourceVersion: 'group-v1' }
+
+    beforeEach(() => {
+      viewMocks.authState!.user.authMethod = 'account'
+      viewMocks.dirs.mockResolvedValue([shared])
+    })
+
+    it('shows new grants on the same /files page without background requests or relisting the old folder', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      viewMocks.listFiles.mockResolvedValueOnce({ entries: [{ name: 'old.txt' }] })
+        .mockResolvedValueOnce({ entries: [{ name: 'reading.txt' }] })
+      const wrapper = await mountView()
+      try {
+        await wrapper.get('input[type=search]').setValue('old')
+        viewMocks.dirs.mockResolvedValue([group, shared])
+        window.dispatchEvent(new Event('online'))
+        await vi.advanceTimersByTimeAsync(11_000)
+        expect(viewMocks.dirs).toHaveBeenCalledOnce()
+        expect(viewMocks.watchDirs).not.toHaveBeenCalled()
+        await wrapper.get(files).trigger('click')
+        await flushPromises()
+        expect(viewMocks.dirs).toHaveBeenCalledTimes(2)
+        expect(viewMocks.listFiles).toHaveBeenCalledOnce()
+        expect(viewMocks.push).not.toHaveBeenCalled()
+        expect(wrapper.get('.file-target h2').text()).toBe(shared.name)
+        expect(wrapper.find('[aria-label="返回上级"]').exists()).toBe(false)
+        expect(wrapper.get('table[aria-label="共享位置"]').text()).not.toContain('old.txt')
+        await wrapper.get('[aria-label="打开 小组资料"]').trigger('click')
+        await flushPromises()
+        expect(viewMocks.listFiles).toHaveBeenLastCalledWith(group.id, '', 1, 100)
+        expect(wrapper.find('[aria-label="下载 reading.txt"]').exists()).toBe(true)
+        viewMocks.dirs.mockResolvedValue([shared])
+        await wrapper.get(files).trigger('click')
+        await flushPromises()
+        expect(wrapper.text()).not.toMatch(/小组资料|reading\.txt/)
+        expect(wrapper.get('.file-target [role=status]').text()).toContain('请重新选择')
+        expect(wrapper.find('.file-send').exists()).toBe(false)
+        expect(wrapper.find('[aria-label="打开 收件箱"]').exists()).toBe(true)
+        expect(viewMocks.listFiles).toHaveBeenCalledTimes(2)
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it('checks the unique root before scanning it and retains the folder filter, sort and layout', async () => {
+      let finish!: (result: unknown) => void
+      viewMocks.dirs.mockResolvedValueOnce([shared]).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      viewMocks.listFiles.mockResolvedValueOnce({ entries: [{ name: 'old.txt' }] })
+        .mockResolvedValueOnce({ entries: [{ name: '10.txt' }, { name: '2.txt' }, { name: 'other.jpg' }] })
+      const wrapper = await mountView()
+      try {
+        await wrapper.get('input[type=search]').setValue('txt')
+        await wrapper.get('[aria-label="排序方式"]').setValue('nameAsc')
+        await wrapper.get('[aria-label="切换到网格视图"]').trigger('click')
+        const button = wrapper.get<HTMLButtonElement>(files).element
+        button.click()
+        button.click()
+        await flushPromises()
+        expect(button.disabled).toBe(true)
+        expect(viewMocks.dirs).toHaveBeenCalledTimes(2)
+        expect(viewMocks.listFiles).toHaveBeenCalledOnce()
+        expect(wrapper.find('.file-send, .file-rows').exists()).toBe(false)
+        finish([{ ...shared }])
+        await flushPromises()
+        expect(viewMocks.listFiles.mock.calls).toEqual([[shared.id, '', 1, 100], [shared.id, '', 1, 100]])
+        expect(wrapper.get('input[type=search]').element).toHaveProperty('value', 'txt')
+        expect(wrapper.get('#files-list-table').attributes('data-layout')).toBe('grid')
+        expect(wrapper.findAll('.file-name').map(row => row.text())).toEqual(['2.txt', '10.txt'])
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it.each(['empty', 'receive-only', 'file'])('provides location refresh on a %s root', async mode => {
+      const original = mode === 'receive-only' ? { ...shared, canDownload: false } : { ...shared, type: 'file', canUpload: false }
+      viewMocks.dirs.mockResolvedValueOnce(mode === 'empty' ? [] : [original]).mockResolvedValue([original, group])
+      const wrapper = await mountView()
+      try {
+        expect(wrapper.find(files).exists()).toBe(false)
+        await wrapper.get(locations).trigger('click')
+        await flushPromises()
+        expect(wrapper.find('[aria-label="打开 小组资料"]').exists()).toBe(true)
+        expect(viewMocks.listFiles).toHaveBeenCalledTimes(mode === 'empty' ? 0 : 1)
+        expect(viewMocks.dirs).toHaveBeenCalledTimes(2)
+        expect(viewMocks.watchDirs).not.toHaveBeenCalled()
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it('preserves the active home filter and focus, but never sends to another recipient when a grant disappears', async () => {
+      let finish!: (result: unknown) => void
+      viewMocks.dirs.mockResolvedValueOnce([shared, group]).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      const wrapper = await mountView(document.body)
+      try {
+        await wrapper.get('[aria-label="收件位置"]').setValue(group.id)
+        const input = wrapper.get<HTMLInputElement>('input[type=file]')
+        vi.spyOn(input.element, 'click').mockImplementation(() => {})
+        await wrapper.get('.file-send').trigger('click')
+        await wrapper.get(locations).trigger('click')
+        const search = wrapper.get<HTMLInputElement>('input[type=search]')
+        search.element.focus()
+        await search.setValue('收件')
+        finish([shared])
+        await flushPromises()
+        expect(document.activeElement).toBe(search.element)
+        expect(search.element.value).toBe('收件')
+        expect(wrapper.find('[aria-label="打开 收件箱"]').exists()).toBe(true)
+        expect(wrapper.find('.file-send, .file-dropzone').exists()).toBe(false)
+        Object.defineProperty(input.element, 'files', { value: [new File(['x'], 'note.txt')] })
+        await input.trigger('change')
+        expect(viewMocks.push).not.toHaveBeenCalled()
+        expect(viewMocks.listFiles).not.toHaveBeenCalled()
+        expect(takeStagedFiles(shared.id, '', shared.resourceVersion)).toEqual([])
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it('rechecks grants on retry and requires an explicit choice when the only resource is replaced in place', async () => {
+      viewMocks.dirs.mockResolvedValueOnce([shared]).mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValue([{ ...shared, resourceVersion: 'v2' }])
+      viewMocks.listFiles.mockResolvedValueOnce({ entries: [{ name: 'private.txt' }] })
+      const wrapper = await mountView()
+      try {
+        await wrapper.get(files).trigger('click')
+        await flushPromises()
+        expect(wrapper.text()).not.toContain('private.txt')
+        expect(wrapper.get('[role=alert]').text()).toContain('共享位置刷新失败')
+        await wrapper.get('[role=alert] button').trigger('click')
+        await flushPromises()
+        expect(viewMocks.dirs).toHaveBeenCalledTimes(3)
+        expect(viewMocks.listFiles).toHaveBeenCalledOnce()
+        expect(wrapper.find('.file-send, [role=alert]').exists()).toBe(false)
+        await wrapper.get('[aria-label="打开 收件箱"]').trigger('click')
+        await flushPromises()
+        expect(viewMocks.listFiles).toHaveBeenCalledTimes(2)
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it('does not interrupt an admin share or recheck root permissions on an explicit subfolder refresh', async () => {
+      viewMocks.authState!.admin = true
+      viewMocks.route.query = { dirId: shared.id, path: '行程' }
+      const wrapper = await mountView()
+      try {
+        await wrapper.get(files).trigger('click')
+        await flushPromises()
+        expect(viewMocks.dirs).toHaveBeenCalledOnce()
+        expect(viewMocks.listFiles.mock.calls).toEqual([[shared.id, '行程', 1, 100], [shared.id, '行程', 1, 100]])
+        await wrapper.get('.file-inbox-link').trigger('click')
+        await flushPromises()
+        expect(wrapper.get<HTMLButtonElement>(files).element.disabled).toBe(true)
+        expect(wrapper.find('.file-share-form').exists()).toBe(true)
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it.each(['open', 'session', 'unmount'])('discards a late response after %s', async reason => {
+      let finish!: (result: unknown) => void
+      viewMocks.dirs.mockResolvedValueOnce(reason === 'open' ? [shared, group] : [shared])
+        .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      viewMocks.listFiles.mockResolvedValue({ entries: [{ name: 'current.txt' }] })
+      const wrapper = await mountView()
+      try {
+        await wrapper.get(reason === 'open' ? locations : files).trigger('click')
+        if (reason === 'open') await wrapper.get('[aria-label="打开 小组资料"]').trigger('click')
+        if (reason === 'session') viewMocks.authState!.user.sessionBinding = 'other'
+        if (reason === 'unmount') wrapper.unmount()
+        await flushPromises()
+        finish([{ ...shared, name: '迟到位置' }])
+        await flushPromises()
+        if (reason !== 'unmount') expect(wrapper.text()).not.toContain('迟到位置')
+        if (reason === 'open') expect(wrapper.find('[aria-label="下载 current.txt"]').exists()).toBe(true)
+        expect(viewMocks.listFiles).toHaveBeenCalledOnce()
+      } finally {
+        if (reason !== 'unmount') wrapper.unmount()
+      }
+    })
+  })
+
   describe('file selection gestures', () => {
     function point(target: Element, type: string, init: PointerEventInit = {}) {
       const event = new PointerEvent(type, {

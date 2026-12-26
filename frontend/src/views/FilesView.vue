@@ -31,6 +31,9 @@ const currentPath = ref('')
 const entries = ref<FileEntry[]>([])
 const loading = ref(true)
 const refreshing = ref(false)
+const checkingLocations = ref(false)
+const locationCheckFailed = ref(false)
+const chooseLocation = ref(false)
 const navigationBlocked = computed(() => loading.value && !refreshing.value)
 const loadingMore = ref(false)
 const listError = ref('')
@@ -80,7 +83,7 @@ const defaultDir = computed(() => {
   const only = dirs.value.length === 1 ? dirs.value[0] : undefined
   return only && visitor.value && !isAdmin.value && canDownloadLocation(only) ? undefined : only
 })
-const needsReselection = computed(() => requestedDirId.value !== undefined && !selectedDir.value)
+const needsReselection = computed(() => !selectedDir.value && (requestedDirId.value !== undefined || chooseLocation.value))
 const canShare = computed(() => isAdmin.value && !!selectedDir.value && selectedDir.value.accountAccess?.mode !== 'selected')
 const uploadReady = computed(() => {
   const dir = selectedDir.value
@@ -90,7 +93,8 @@ const canDownload = computed(() => !!selectedDir.value && permitsDownload(select
 // 管理员能核对只收目录的列表；预览、下载、多选仍只看下载权限。
 const canBrowse = computed(() => canDownload.value || (!!selectedDir.value && canInspectDirectory(selectedDir.value)))
 const folderListing = computed(() => !!selectedDir.value && selectedDir.value.type !== 'file' && canBrowse.value && !listError.value)
-const refreshBlocked = computed(() => loading.value || loadingMore.value || !!share.value || !!downloadingPath.value)
+const refreshBlocked = computed(() => loading.value || loadingMore.value || checkingLocations.value
+  || !!share.value || !!details.value || !!downloadingPath.value || !!directDownload.value)
 const {
   layout, search, order, visibleEntries: filteredEntries, savePosition, restorePosition,
   canPreview, preview, openPreview, closePreview, mediaRef, previewFailed,
@@ -110,10 +114,11 @@ const crumbs = computed(() => [{ name: selectedDir.value?.label || selectedDir.v
 
 // 常规首页只收目录是发送目标。旧链接失效时，先让用户明确选择位置，再允许发送。
 const recipients = computed(() => dirs.value.filter((dir) => permitsUpload(dir)))
+const homeRecipient = computed(() => recipients.value.find((dir) => dir.id === recipientId.value) ?? recipients.value[0])
 const recipient = computed(() => {
   if (loading.value || listError.value || needsReselection.value) return
   if (selectedDir.value) return uploadReady.value ? selectedDir.value : undefined
-  return recipients.value.find((dir) => dir.id === recipientId.value) ?? recipients.value[0]
+  return homeRecipient.value
 })
 const targetKey = computed(() => {
   const dir = recipient.value
@@ -307,6 +312,7 @@ function dropFiles(event: DragEvent) {
 }
 
 function openPicker() {
+  if (checkingLocations.value) return
   pickerTarget = targetKey.value
   fileInput.value?.click()
 }
@@ -322,7 +328,7 @@ function chooseFiles(event: Event) {
 
 function sendFiles(files: File[], destination: string | undefined) {
   const target = recipient.value
-  if (!target || !files.length || !sameSession()) return
+  if (!target || checkingLocations.value || !files.length || !sameSession()) return
   if (destination !== targetKey.value) {
     actionError.value = '收件位置已变，请确认位置后重新选择文件。'
     return
@@ -438,6 +444,12 @@ function sameSession() {
   return !!binding && binding === currentSessionBinding() && authState.authenticated && authState.user?.sessionBinding === binding
 }
 
+function sameLocation(previous: DirectoryInfo, next: DirectoryInfo) {
+  return next.id === previous.id && next.resourceVersion === previous.resourceVersion && next.type === previous.type
+    && next.root === previous.root && permitsDownload(next) === permitsDownload(previous)
+    && permitsUpload(next) === permitsUpload(previous)
+}
+
 // 只合并共享位置。首次通知可能仍是已显示的列表，不重新读取或定位文件。
 function syncDirectories(incoming: DirectoryInfo[]) {
   const previous = new Map(dirs.value.map(dir => [dir.id, dir]))
@@ -454,9 +466,7 @@ function syncDirectories(incoming: DirectoryInfo[]) {
   }
   if (current) {
     const updated = next.find(dir => dir.id === current.id)
-    const unavailable = !updated || updated.resourceVersion !== current.resourceVersion || updated.type !== current.type
-      || updated.root !== current.root || permitsDownload(updated) !== permitsDownload(current)
-      || permitsUpload(updated) !== permitsUpload(current)
+    const unavailable = !updated || !sameLocation(current, updated)
     const autoInbox = inboxOnly.value && !currentPath.value && requestedDirId.value === undefined
     // 原位置失效时清除其内容和待执行操作，不自动进入其他位置。
     if (unavailable || (autoInbox && next.length > 1)) {
@@ -551,6 +561,9 @@ function changeLocation(dirId: string, path: string) {
   locationId++
   filesRequestId++
   refreshing.value = false
+  checkingLocations.value = false
+  locationCheckFailed.value = false
+  chooseLocation.value = false
   selectedDirId.value = dirId
   currentPath.value = path
   closeDetails()
@@ -596,14 +609,64 @@ async function restoreLocation() {
   saved.applyScroll()
 }
 
-// 共享位置通知不扫描文件夹。主动刷新只读取当前位置的第一页，不恢复旧分页和选择。
-function refreshFiles() {
-  if (!folderListing.value || refreshBlocked.value || disposed || route.name !== 'files' || !sameSession()) return
+function beginListRefresh() {
   cancelPress()
   pickerTarget = undefined
   changeLocation(selectedDirId.value, currentPath.value)
   // 刷新不锁住已有的上级路径。离开时 changeLocation 会作废本次读取。
   refreshing.value = true
+}
+
+// 账号仅在手动刷新根页时核对授权。位置表等待期间保持可搜索、可打开，不覆盖用户后续导航。
+async function refreshAccountLocations() {
+  if (visitor.value || currentPath.value || refreshBlocked.value || disposed || route.name !== 'files' || !sameSession()) return
+  const selected = selectedDir.value
+  const previous = selected ?? (needsReselection.value ? undefined : homeRecipient.value)
+  if (selected) {
+    rememberLocation()
+    beginListRefresh()
+    loading.value = true
+  } else {
+    pickerTarget = undefined
+  }
+  const id = locationId
+  const request = ++dirsRequestId
+  const current = () => id === locationId && request === dirsRequestId && !disposed && !visitor.value
+    && route.name === 'files' && sameSession()
+  checkingLocations.value = true
+  try {
+    const next = await api.dirs()
+    if (!current()) return
+    const retained = previous && next.some(dir => sameLocation(previous, dir))
+    locationCheckFailed.value = false
+    listError.value = ''
+    checkingLocations.value = false
+    if (selected && retained && (next.length === 1 || requestedDirId.value !== undefined)) {
+      dirs.value = next
+      void loadFiles()
+      return
+    }
+    if (selected) {
+      // 自动进入的目录和位置表使用同一个 /files 地址，不能靠重复导航退出。
+      changeLocation('', '')
+      restorePosition()
+    }
+    if (previous && !retained) chooseLocation.value = true
+    if (previous && retained && permitsUpload(previous)) recipientId.value = previous.id
+    dirs.value = next
+    liveMessage.value = '已刷新共享位置。'
+  } catch (err) {
+    if (!current()) return
+    checkingLocations.value = refreshing.value = loading.value = false
+    locationCheckFailed.value = true
+    listError.value = err instanceof ApiError ? err.message : '共享位置刷新失败，请重试。'
+  }
+}
+
+function refreshFiles() {
+  if (!folderListing.value || refreshBlocked.value || disposed || route.name !== 'files' || !sameSession()) return
+  if (!visitor.value && !currentPath.value) return void refreshAccountLocations()
+  beginListRefresh()
   focusSummaryAfterLoad = true
   void loadFiles()
 }
@@ -704,6 +767,7 @@ function navigateToPath(path: string, dirId = selectedDirId.value) {
 }
 
 function retryListLoad() {
+  if (locationCheckFailed.value) return void refreshAccountLocations()
   focusSummaryAfterLoad = true
   if (selectedDirId.value && dirs.value.length) void loadFiles(1, false)
   else void loadDirs()
@@ -761,7 +825,7 @@ function hasDownloadTarget(id: string, resourceVersion: string) {
 // 共享位置中的单个文件与当前收件目标无关，不能借用收件箱的路径或版本。
 async function downloadLocation(dir: DirectoryInfo) {
   const { id, resourceVersion } = dir
-  if (directDownload.value || !resourceVersion || !canDownloadLocation(dir)) return
+  if (checkingLocations.value || directDownload.value || !resourceVersion || !canDownloadLocation(dir)) return
   const location = locationId
   const valid = () => !disposed && sameSession() && route.name === 'files' && location === locationId
     && !selectedDirId.value && !currentPath.value && !loading.value && hasDownloadTarget(id, resourceVersion)
@@ -822,7 +886,11 @@ watch(dirs, () => {
   const pending = directDownload.value
   if (pending && !hasDownloadTarget(pending.id, pending.resourceVersion)) directDownload.value = undefined
 }, { flush: 'sync' })
-watch([() => route.name, () => authState.authenticated, () => authState.user?.sessionBinding], () => {
+watch([() => route.name, () => authState.authenticated, () => authState.user?.sessionBinding, visitor], () => {
+  if (checkingLocations.value || (!visitor.value && refreshing.value && !currentPath.value)) {
+    changeLocation('', '')
+    dirs.value = []
+  }
   directDownload.value = undefined
 }, { flush: 'sync' })
 watch(watchReady, ready => ready ? scheduleSync() : stopSync(), { flush: 'sync' })
@@ -831,6 +899,7 @@ watch(isAdmin, admin => {
   // 降权后旧的子目录、页数和仍在路上的管理员列表都不能带回只收页。
   locationId++
   filesRequestId++
+  checkingLocations.value = refreshing.value = false
   loading.value = false
   listError.value = ''
   search.value = ''
@@ -872,20 +941,24 @@ onBeforeUnmount(() => {
     <h1 class="visually-hidden">文件</h1>
     <p class="visually-hidden" aria-live="polite">{{ liveMessage }}</p>
     <div class="files-pane" :class="{ 'is-dragging': dragging }" @dragover="dragOver" @dragleave="dragLeave" @drop.prevent="dropFiles">
-      <header v-if="dirs.length" class="file-recipient files-toolbar" :class="{ 'inbox-only': inboxOnly }">
+      <header v-if="dirs.length && !locationCheckFailed" class="file-recipient files-toolbar" :class="{ 'inbox-only': inboxOnly }">
         <button v-if="folderListing" class="file-device file-list-refresh" type="button" title="刷新文件列表" aria-label="刷新文件列表"
           :aria-description="targetName" :disabled="refreshBlocked" :aria-busy="loading" @click="refreshFiles">
           <AppIcon name="refresh" :size="18" /><span>刷新</span>
         </button>
         <button v-else-if="visitor && !hasParent" class="file-device" type="button" title="刷新共享位置" aria-label="刷新共享位置"
           :disabled="!watchReady" @click="refreshDirectories(true)"><AppIcon name="refresh" :size="21" /></button>
+        <button v-else-if="!visitor && !hasParent" class="file-device file-list-refresh" type="button" title="刷新共享位置" aria-label="刷新共享位置"
+          :disabled="refreshBlocked" :aria-busy="checkingLocations" @click="refreshAccountLocations">
+          <AppIcon name="refresh" :size="18" /><span>刷新</span>
+        </button>
         <span v-else class="file-device"><AppIcon :name="inboxOnly ? 'inbox' : 'monitor'" :size="25" /></span>
         <div class="file-target">
           <div class="file-destination" :title="targetName">
             <h2>{{ targetName }}</h2>
             <template v-if="!selectedDir && !needsReselection && recipients.length > 1">
               <AppIcon name="chevron-down" :size="18" />
-              <select :value="recipient?.id" aria-label="收件位置" @change="recipientId = ($event.target as HTMLSelectElement).value">
+              <select :value="recipient?.id" aria-label="收件位置" :disabled="checkingLocations" @change="recipientId = ($event.target as HTMLSelectElement).value">
                 <option v-for="dir in recipients" :key="dir.id" :value="dir.id">{{ dir.label || dir.name }}</option>
               </select>
             </template>
@@ -899,13 +972,13 @@ onBeforeUnmount(() => {
         </div>
         <template v-if="recipient">
           <input :key="targetKey" ref="fileInput" type="file" multiple hidden @change="chooseFiles" />
-          <button type="button" class="primary-btn file-send" @click="openPicker"><FileToolIcon name="upload" :size="18" />发送文件</button>
+          <button type="button" class="primary-btn file-send" :disabled="checkingLocations" @click="openPicker"><FileToolIcon name="upload" :size="18" />发送文件</button>
         </template>
       </header>
 
       <WorkspaceTabs :actions-only="actionsOnly" :count="itemCount" />
 
-      <div v-if="hasParent" class="file-trail">
+      <div v-if="hasParent && !locationCheckFailed" class="file-trail">
         <div class="toolbar-actions">
           <button class="file-tool file-back" type="button" aria-label="返回上级" :disabled="navigationBlocked"
             @click="currentPath ? navigateToPath(parentPath(currentPath)) : navigateToPath('', '')">
@@ -920,11 +993,12 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="loading || listError" ref="listStateRef" class="list-state-anchor" :tabindex="listError ? -1 : undefined">
-        <StateBlock :loading="loading" :error="listError" retry-label="重新加载列表" @retry="retryListLoad" />
+        <StateBlock :loading="loading || checkingLocations" :error="listError" retry-label="重新加载列表" @retry="retryListLoad" />
       </div>
       <template v-else-if="!dirs.length">
         <EmptyState :title="needsReselection ? '原共享位置已不可用' : '还没有共享内容'" />
         <button v-if="visitor" class="ghost-btn" type="button" @click="refreshDirectories(true)">刷新共享位置</button>
+        <button v-else class="ghost-btn" type="button" aria-label="刷新共享位置" :disabled="refreshBlocked" :aria-busy="checkingLocations" @click="refreshAccountLocations">刷新共享位置</button>
       </template>
       <div v-else ref="listCard" class="file-collection" :aria-busy="loadingMore">
         <h3 v-if="!selectedDir && recipient && locations.length" class="file-location-heading">共享内容</h3>
@@ -972,7 +1046,7 @@ onBeforeUnmount(() => {
               <FileRow v-for="dir in visibleLocations" :key="dir.id" :name="dir.label || dir.name" :directory="dir.type !== 'file'"
                 :action="`打开 ${dir.label || dir.name}`" :caption="resourcePermissionLabel(dir)" :forward="!canDownloadLocation(dir)" @open="navigateToPath('', dir.id)">
                 <button v-if="canDownloadLocation(dir)" :key="dir.resourceVersion" type="button" class="file-tool file-download file-location-download"
-                  :aria-label="`下载 ${dir.label || dir.name}`" :disabled="!!directDownload" :aria-busy="directDownload?.id === dir.id"
+                  :aria-label="`下载 ${dir.label || dir.name}`" :disabled="!!directDownload || checkingLocations" :aria-busy="directDownload?.id === dir.id"
                   :aria-description="directDownload ? directDownload.id === dir.id ? '正在准备下载…' : '正在准备另一项下载，请稍候。' : undefined" @click="downloadLocation(dir)">
                   <span v-if="directDownload?.id === dir.id" class="loader" aria-hidden="true" />
                   <FileToolIcon v-else name="download" /><span class="file-action-name">下载</span>
@@ -1023,7 +1097,7 @@ onBeforeUnmount(() => {
             >{{ loadingMore ? '加载中…' : hasMore ? '加载更多' : truncated ? '已显示扫描范围内的项目' : '已全部显示' }}</button>
           </div>
         </div>
-        <button v-if="recipient && !inboxOnly" class="file-dropzone" type="button" @click="openPicker">
+        <button v-if="recipient && !inboxOnly" class="file-dropzone" type="button" :disabled="checkingLocations" @click="openPicker">
           <span class="file-device"><FileToolIcon name="upload" /></span>拖入文件，或点击选择
         </button>
       </div>
