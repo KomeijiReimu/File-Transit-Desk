@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { lstat, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -165,6 +165,8 @@ async function desk(page) {
     assert(await receive('uploaded') === 'ok')
     await confirmDelivery({ page, inbox }, incoming.name)
     assert((await readFile(join(inbox, incoming.name))).equals(incoming.buffer))
+    stage = 'wait-for-idle-phone'
+    assert(await receive('watching') === 'ok')
     stage = 'import'
     const [chooser] = await Promise.all([
       page.waitForEvent('filechooser'), button(page, '拖入文件，或点此导入副本').click(),
@@ -222,7 +224,82 @@ async function desk(page) {
   }
 }
 
-async function visitor(page) {
+async function downloadFromHome(page, address, binding) {
+  const open = button(page, `打开 ${outgoing.name}`)
+  await open.waitFor()
+  assert(page.url() === `${address}/files`)
+  assert.equal(await button(page, '返回上级').count(), 0)
+  assert(await button(page, '发送文件').isVisible() && !await button(page, '打开 收件箱').count())
+  assert(!await page.getByText(incoming.name, { exact: true }).count())
+  await tap(open)
+  const action = button(page, `下载 ${outgoing.name}`)
+  await action.waitFor()
+  assert.equal(await button(page, '发送文件').count(), 0)
+  const [lease, download] = await Promise.all([
+    page.waitForResponse(`${address}/api/files/download-lease`), page.waitForEvent('download'), tap(action),
+  ])
+  assert(lease.ok() && lease.request().method() === 'POST' && new URL(download.url()).origin === address)
+  assert(binding && await lease.request().headerValue('X-Session-Binding') === binding)
+  assert((await readFile(await download.path())).equals(outgoing.buffer))
+}
+
+// A separate browser context stays on the inbox while the first phone remains
+// on /upload. Do not release the desktop import until this phone is ready.
+async function idlePhone(browser, options, address, uploaderBinding) {
+  stage = 'idle-inbox'
+  const page = await browser.newPage(options)
+  page.setDefaultTimeout(12_000)
+  let visits = 0, errors = 0, navigations = 0
+  page.on('pageerror', () => { errors++ })
+  page.on('request', request => { if (request.url() === `${address}/api/auth/visit`) visits++ })
+  try {
+    const [visit, list] = await Promise.all([
+      page.waitForResponse(`${address}/api/auth/visit`), page.waitForResponse(`${address}/api/files/list?*`), page.goto(address),
+    ])
+    assert(visit.ok() && visit.request().method() === 'POST' && list.ok())
+    const identity = await visit.json()
+    const binding = identity.sessionBinding
+    assert(identity.authenticated && identity.authMethod === 'visitor' && identity.access === 'open')
+    assert(binding && binding !== uploaderBinding && await list.request().headerValue('X-Session-Binding') === binding)
+    const inbox = await list.json()
+    assert(inbox.canUpload && !inbox.canDownload && inbox.scannedEntries === 0)
+    assert.deepEqual(inbox.entries, [])
+    assert(!JSON.stringify(inbox).includes(incoming.name))
+    await page.waitForURL(`${address}/files`)
+    await page.getByRole('heading', { name: '收件箱', exact: true }).waitFor()
+    await page.getByText('只能发送文件，无法查看这里的内容。', { exact: true }).waitFor()
+    await button(page, '发送文件').waitFor()
+    const open = button(page, `打开 ${outgoing.name}`)
+    assert.equal(await open.count(), 0)
+    assert(!await page.getByText(incoming.name, { exact: true }).count())
+    const original = await page.evaluateHandle(() => document)
+    assert(await original.evaluate(doc => doc.visibilityState === 'visible'))
+    page.on('framenavigated', frame => { if (frame === page.mainFrame()) navigations++ })
+    await publish('watching')
+    stage = 'idle-wait-import'
+    assert(await receive('imported') === 'ok')
+    stage = 'idle-auto-discovery'
+    const start = performance.now()
+    await open.waitFor({ timeout: 15_000 })
+    const elapsed = Math.round(performance.now() - start)
+    assert.equal(navigations, 0)
+    assert(page.url() === `${address}/files` && await original.evaluate(doc => doc === document && !doc.hidden))
+    assert.equal(visits, 1)
+    stage = 'idle-screenshot'
+    await mkdir('artifacts', { recursive: true })
+    await page.screenshot({ path: 'artifacts/lan-mobile-auto-discovery.png', fullPage: true, animations: 'disabled' })
+    stage = 'idle-download'
+    await downloadFromHome(page, address, binding)
+    assert(await original.evaluate(doc => doc === document))
+    assert.equal(visits, 1)
+    assert.equal(errors, 0)
+    console.log(`visitor: idle-visits=1 idle-navigations=0 idle-download=1 discovery-after-import-signal-ms=${elapsed}`)
+  } finally {
+    await page.close()
+  }
+}
+
+async function visitor(page, options) {
   stage = 'address'
   const address = publicOrigin(await receive('address'))
   let visits = 0
@@ -245,27 +322,15 @@ async function visitor(page) {
   await tap(button(page, '开始上传'))
   await page.locator('.upload-queue [data-status=success]').filter({ hasText: incoming.name }).waitFor()
   await publish('uploaded')
+  await idlePhone(page.context().browser(), options, address, identity.sessionBinding)
 
   stage = 'download'
-  assert(await receive('imported') === 'ok')
+  assert(new URL(page.url()).pathname === '/upload')
   const home = page.getByRole('link', { name: '返回首页', exact: true })
   const [dirs] = await Promise.all([page.waitForResponse(`${address}/api/dirs`), tap(home)])
   assert(dirs.ok() && identity.sessionBinding && await dirs.request().headerValue('X-Session-Binding') === identity.sessionBinding)
   await page.waitForURL(`${address}/files`)
-  const open = button(page, `打开 ${outgoing.name}`)
-  await open.waitFor()
-  assert.equal(await button(page, '返回上级').count(), 0)
-  assert(await send.isVisible() && !await button(page, '打开 收件箱').count())
-  assert(!await page.getByText(incoming.name, { exact: true }).count())
-  await tap(open)
-  const action = button(page, `下载 ${outgoing.name}`)
-  await action.waitFor()
-  assert.equal(await send.count(), 0)
-  const [lease, download] = await Promise.all([
-    page.waitForResponse(`${address}/api/files/download-lease`), page.waitForEvent('download'), tap(action),
-  ])
-  assert(lease.ok() && lease.request().method() === 'POST' && new URL(download.url()).origin === address)
-  assert((await readFile(await download.path())).equals(outgoing.buffer))
+  await downloadFromHome(page, address, identity.sessionBinding)
   assert.equal(visits, 1)
   await page.goto('about:blank')
   await publish('downloaded')
@@ -278,6 +343,7 @@ async function visitor(page) {
   const member = await renewed.json()
   assert(renewed.ok() && member.authMethod === 'visitor' && member.visitorChat === true && member.sessionBinding)
   assert(member.sessionBinding !== identity.sessionBinding && visits === 2)
+  const open = button(page, `打开 ${outgoing.name}`)
   await open.waitFor()
   await tap(chat)
   await page.waitForURL(`${address}/chat`)
@@ -306,14 +372,15 @@ async function run() {
   const browser = await chromium.launch()
   try {
     const mobile = role === 'visitor'
-    const page = await browser.newPage({
+    const options = {
       locale: 'zh-CN', reducedMotion: 'reduce', serviceWorkers: 'block', hasTouch: mobile, isMobile: mobile,
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 850 },
-    })
+    }
+    const page = await browser.newPage(options)
     page.setDefaultTimeout(12_000)
     let errors = 0
     page.on('pageerror', () => { errors++ })
-    await (mobile ? visitor(page) : desk(page))
+    await (mobile ? visitor(page, options) : desk(page))
     assert.equal(errors, 0)
   } finally {
     await browser.close()
@@ -326,5 +393,6 @@ run().catch(async error => {
   if (stage !== 'environment') await publish('failed').catch(() => {})
   const line = error.stack?.match(/lan\.mjs:(\d+):\d+/)?.[1] ?? 0
   const node = ['desk', 'visitor'].includes(role) ? role : 'guard'
-  console.error(`${node}: ${stage} failed line=${line}`)
+  const kind = error.name === 'TimeoutError' ? 'timeout' : error.code === 'ERR_ASSERTION' ? 'assertion' : 'other'
+  console.error(`${node}: ${stage} failed kind=${kind} line=${line}`)
 })

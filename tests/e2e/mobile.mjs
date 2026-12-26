@@ -178,7 +178,7 @@ export async function mobileWorkspace(page, desk, root, shot) {
     for (const item of items) {
       const row = record(item)
       assert.equal(await row.getAttribute('data-status'), status)
-      await row.getByText(target.name).waitFor()
+      await row.getByText(`${status === 'success' ? '已保存到' : '保存到'} ${target.name}`, { exact: true }).waitFor()
     }
   }
   await start.waitFor()

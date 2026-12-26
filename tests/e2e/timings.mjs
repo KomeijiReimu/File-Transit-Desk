@@ -122,5 +122,25 @@ export async function observeDirectory(page, service, shot) {
   await page.locator('#files-list-table[data-layout=grid]').waitFor()
   await table.locator('.file-name').first().scrollIntoViewIfNeeded()
   await shot(page, 'directory-grid', { fullPage: false })
-  return { total: files.length, first, more }
+  // On compact screens the content scrolls independently of the bottom bar.
+  // Use browser history: scrolling up to a breadcrumb would lose the offset.
+  const original = page.viewportSize()
+  await page.setViewportSize({ width: 390, height: 640 })
+  const main = page.locator('#main-content')
+  const anchor = table.locator('.file-name').nth(170)
+  await anchor.scrollIntoViewIfNeeded()
+  const saved = await main.evaluate(el => el.scrollTop)
+  assert(saved > 0)
+  await page.goBack()
+  await button(page, '打开 library').click()
+  await anchor.waitFor()
+  await page.waitForFunction(top => Math.abs(document.getElementById('main-content').scrollTop - top) <= 1, saved)
+  const restored = await main.evaluate(el => el.scrollTop)
+  assert(await anchor.evaluate(el => {
+    const r = el.getBoundingClientRect()
+    return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+  }))
+  await shot(page, 'directory-grid-restored', { fullPage: false })
+  await page.setViewportSize(original)
+  return { total: files.length, first, more, mobileScroll: { saved, restored } }
 }

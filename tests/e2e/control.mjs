@@ -150,6 +150,31 @@ export async function stopSharing(desk) {
   await button(desk.page, '开启共享').waitFor()
 }
 
+// Use the local-only administrator while the account service is stopped. This
+// also verifies that restoring all users is explicit, not an omitted field.
+export async function setInboxAccess(desk, username, shot) {
+  const { page } = desk
+  const row = resource(page, '收件箱')
+  await button(row, '编辑').click()
+  const form = dialog(page, '编辑共享内容')
+  const scope = form.getByRole('group', { name: '访问范围', exact: true })
+  await scope.getByRole('radio', { name: username ? '仅指定账号' : '所有登录用户', exact: true }).check()
+  if (username) {
+    await scope.getByRole('checkbox', { name: username, exact: true }).check()
+    await button(scope.getByRole('group', { name: '已选账号' }), `移除 ${username}`).waitFor()
+    await form.getByText(/链接将失效/).waitFor()
+    await shot(page, 'desk-account-selection')
+  }
+  await transition(desk, 'save', button(form, '应用'), state => {
+    const inbox = state.settings.resources.find(item => item.id === 'inbox')
+    return !state.running && inbox?.allowUpload && !inbox.allowDownload && (username
+      ? inbox.accountAccess?.mode === 'selected' && inbox.accountAccess.members.length === 1
+      : !inbox.accountAccess)
+  }, { localOnly: true })
+  await form.waitFor({ state: 'hidden' })
+  assert.equal((await row.innerText()).includes('仅指定账号'), !!username)
+}
+
 export async function confirmDelivery({ page, inbox }, name) {
   const tabs = page.getByRole('group', { name: '文件与传输', exact: true })
   await button(tabs, '收件箱').click()
@@ -189,6 +214,19 @@ export async function confirmImportCopy(desk, item) {
   await form.waitFor({ state: 'hidden' })
   await resource(page, item.name).waitFor()
   return saved.id
+}
+
+export async function checkUndoAddition(desk, path, item) {
+  const { page } = desk
+  const previous = desk.state.settings.resources
+  const added = await setResource(desk, { name: item.name, path, file: true })
+  await page.locator('#hd-undo-impact').filter({ hasText: '不删除本机文件' }).waitFor()
+  const state = await transition(desk, 'save', button(page, '撤销添加'), next =>
+    !next.running && next.settings.resources.every(entry => entry.id !== added.id))
+  assert.deepEqual(state.settings.resources, previous)
+  await resource(page, item.name).waitFor({ state: 'detached' })
+  await page.getByText('已撤销添加，本机文件已保留。', { exact: true }).waitFor()
+  assert.deepEqual(await readFile(path), item.buffer)
 }
 
 export async function pauseVisitorResource(desk, target) {

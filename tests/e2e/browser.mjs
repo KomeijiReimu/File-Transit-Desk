@@ -4,7 +4,7 @@ import { request } from 'node:http'
 import { join } from 'node:path'
 import { chromium } from 'playwright'
 import { password, scratch, withDesktop } from './desktop.mjs'
-import { adminUsername, button, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, setResource, startSharing, stopSharing } from './control.mjs'
+import { adminUsername, button, checkUndoAddition, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
 import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
 import { mobileWorkspace } from './mobile.mjs'
 import { observeDirectory, observeUpload } from './timings.mjs'
@@ -675,6 +675,8 @@ async function importedDownload(browser, desk, { dropRoot } = {}) {
   if (dropRoot) {
     const source = join(dropRoot, item.name)
     await writeFile(source, item.buffer, { flag: 'wx' })
+    await checkUndoAddition(desk, source, item)
+    report.at(-1).undo = { originalUnchanged: true, previousSharesRestored: true }
     await dropFiles(page, [source])
   } else {
     const [chooser] = await Promise.all([
@@ -713,8 +715,14 @@ async function localAccount(browser, desk) {
   await text(accounts, username).waitFor()
   await button(accounts, '关闭').click()
 
+  await setInboxAccess(desk, username, shot)
+  const inbox = desk.state.inbox
+  const item = file('assignment.txt', 'Second submission\n')
+  const existing = 'First submission\n'
+  await writeFile(join(inbox, item.name), existing, { flag: 'wx' })
   const state = await startSharing(desk)
   assert(state.settings.access === 'accounts' && state.settings.remoteAdmin === false && !state.adminConfigured)
+  assert.equal(await button(resource(page, '收件箱'), '生成收件链接').count(), 0)
   const web = await newPage(browser)
   try {
     const [response] = await Promise.all([web.waitForResponse(`${origin}/api/auth/options`), web.goto(origin)])
@@ -723,9 +731,28 @@ async function localAccount(browser, desk) {
     assert(options.accountLoginEnabled === true && options.adminLoginEnabled === false)
     await web.getByRole('tab', { name: '账号登录', exact: true }).waitFor()
     assert.equal(await web.getByRole('tab', { name: '管理员', exact: true }).count(), 0)
-    await login(web, username, secret, '/files')
+    const [listing] = await Promise.all([
+      web.waitForResponse(`${origin}/api/files/list?*`), login(web, username, secret, '/files'),
+    ])
+    assert(listing.ok())
+    const contents = await listing.json()
+    assert(contents.canUpload && !contents.canDownload && contents.scannedEntries === 0)
+    assert.deepEqual(contents.entries, [])
     const { user } = await accountSession(web, origin)
     assert(user.role === 'user' && user.authMethod === 'account' && !user.hostGuest && user.username === username)
+    const [chooser] = await Promise.all([web.waitForEvent('filechooser'), button(web, '发送文件').click()])
+    await chooser.setFiles(item)
+    await button(web, '开始上传').click()
+    const receipt = web.locator('.upload-queue [data-status=success]')
+    await receipt.waitFor()
+    const saved = await receipt.locator('strong').innerText()
+    assert(saved && saved !== item.name && !/[\\/]/.test(saved))
+    await text(receipt, '已保存到 收件箱').waitFor()
+    assert.deepEqual(await readFile(join(inbox, saved)), item.buffer)
+    assert.equal(await readFile(join(inbox, item.name), 'utf8'), existing)
+    await confirmDelivery({ page, inbox }, saved)
+    await shot(web, 'account-renamed-receipt')
+    report.at(-1).inbox = { selectedAccounts: 1, previousEntriesShown: contents.entries.length, renamedCopyMatched: true }
     await button(web, '设置').click()
     const settings = dialog(web, '设置')
     await link(settings, '账号设置').waitFor()
@@ -735,6 +762,8 @@ async function localAccount(browser, desk) {
     await web.close()
   }
   await stopSharing(desk)
+  await setInboxAccess(desk, null, shot)
+  return { username, secret }
 }
 
 async function startService(desk, root) {
@@ -814,6 +843,43 @@ async function pickEmpty(page, service) {
   await button(page, '添加共享位置').waitFor()
 }
 
+async function checkMobileDock(page, dock) {
+  const tabs = page.getByRole('navigation', { name: '主导航', exact: true })
+  const layouts = []
+  for (const size of [{ width: 320, height: 568 }, { width: 844, height: 390 }]) {
+    await page.setViewportSize(size)
+    assert.equal(await tabs.count(), 1)
+    assert.equal(await tabs.getByRole('link').count(), 3)
+    const bounds = await tabs.evaluate(nav => {
+      const main = document.getElementById('main-content').getBoundingClientRect()
+      const dock = document.querySelector('.transfer-dock').getBoundingClientRect()
+      const bar = nav.getBoundingClientRect()
+      const links = [...nav.querySelectorAll('a')].map(link => {
+        const rect = link.getBoundingClientRect()
+        return rect.width >= 44 && rect.height >= 44 && rect.left >= 0 && rect.right <= innerWidth + 1 &&
+          link.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+      })
+      return { links, mainHeight: main.height, overlap: Math.max(main.bottom - dock.top, dock.bottom - bar.top, bar.bottom - innerHeight) }
+    })
+    assert(bounds.links.every(Boolean) && bounds.mainHeight > 0 && bounds.overlap <= 1)
+    layouts.push({ ...size, ...bounds })
+    await shot(page, 'mobile-dock', { fullPage: false })
+  }
+  await page.setViewportSize({ width: 320, height: 568 })
+  await tap(button(dock, '查看上传进度'))
+  const sheet = dialog(page, '上传进度')
+  for (const item of batch) await text(sheet, item.name).waitFor()
+  await shot(page, 'mobile-dock-detail', { fullPage: false })
+  await tap(button(sheet, '取消当前上传'))
+  const warning = dialog(page, '取消当前上传？')
+  await text(warning, batch[0].name).waitFor()
+  await tap(button(warning, '继续上传'))
+  await tap(button(sheet, '收起'))
+  await sheet.waitFor({ state: 'hidden' })
+  await page.setViewportSize(phone)
+  return layouts
+}
+
 async function uploadAcrossNavigation(page, service) {
   await page.locator('input[type=file]').setInputFiles(batch)
   await text(page, 'empty.txt').waitFor()
@@ -852,6 +918,7 @@ async function uploadAcrossNavigation(page, service) {
     await text(dock, '总进度').waitFor()
     assert.deepEqual((await dock.innerText()).match(/\d+%/g), [`${await bar.getAttribute('aria-valuenow')}%`])
     await shot(page, 'tasks-active')
+    report.at(-1).mobileDock = await checkMobileDock(page, dock)
     // Hold a native pointer press across the queue transition. Releasing at
     // the same location must not turn it into a click on the second upload.
     await cancel.scrollIntoViewIfNeeded()
@@ -868,11 +935,21 @@ async function uploadAcrossNavigation(page, service) {
     } finally {
       await page.mouse.up()
     }
+    assert.equal(await page.getByRole('dialog').count(), 0)
+    await tap(cancel)
+    const warning = dialog(page, '取消当前上传？')
+    await text(warning, batch[1].name).waitFor()
     await release(1)
+    await warning.waitFor({ state: 'hidden' })
     assert.equal(intercepted, batch.length)
     await text(dock, '已上传 2 / 2').waitFor()
     assert.equal(await cancel.count(), 0)
     assert.equal(await text(dock, batch[0].name).count(), 0)
+    await tap(button(dock, '查看上传记录'))
+    const receipt = dialog(page, '上传记录')
+    for (const item of batch) await text(receipt, item.name).waitFor()
+    assert.equal(await receipt.locator('li[data-status=success]').count(), batch.length)
+    await tap(button(receipt, '收起'))
     await button(dock, '关闭上传浮窗').click()
   } finally {
     for (const gate of gates) gate.resolve()
@@ -943,6 +1020,80 @@ async function changePassword(browser, admin, service, guestId) {
   await shot(page, 'password-changed')
   await login(page, username, replacement, '/files')
   await page.close()
+  return { username, secret: replacement }
+}
+
+// Use the two personal accounts created through different management surfaces.
+// Both phones keep their original sessions through the change of membership.
+async function accountScope(browser, admin, { origin, dirId }, root, first, second) {
+  const folder = join(root, 'account-library')
+  const name = '小组资料'
+  const item = file('reading.txt', 'Shared with one person at a time.\n')
+  await mkdir(folder)
+  await writeFile(join(folder, item.name), item.buffer)
+  await admin.goto(`${origin}/config`)
+  await button(admin, '添加共享位置').click()
+  const form = admin.locator('.resource-form')
+  await form.getByRole('textbox', { name: /显示名称/ }).fill(name)
+  await form.locator('.path-picker-line input').fill(folder)
+  assert(!await form.locator('details').evaluate(el => el.open))
+  const selection = form.getByRole('group', { name: '访问范围', exact: true })
+  await selection.getByRole('radio', { name: '仅指定账号' }).check()
+  const people = selection.getByRole('group', { name: '可选账号' })
+  const member = account => people.getByRole('checkbox', { name: account.username, exact: true })
+  await member(first).check()
+  assert.equal(await people.getByRole('checkbox', { name: 'guest', exact: true }).count(), 0)
+  await shot(admin, 'web-account-selection')
+  const endpoint = `${origin}/api/config/resources`
+  const [created] = await Promise.all([admin.waitForResponse(endpoint), button(form, '添加').click()])
+  assert(created.ok() && !created.request().postDataJSON().id)
+  const entry = await created.json()
+  assert(entry.id && entry.accountAccess.mode === 'selected' && entry.accountAccess.members.length === 1)
+  const row = admin.locator('.resource-card').filter({ has: text(admin, name) })
+  await text(row, '仅限指定账号（1）').waitFor()
+
+  const phones = [await newPage(browser, phone), await newPage(browser, phone)]
+  const sessions = []
+  async function visibleTo(index, allowed) {
+    const page = phones[index]
+    const [response] = await Promise.all([page.waitForResponse(`${origin}/api/dirs`), page.goto(`${origin}/files`)])
+    assert(response.ok() && await response.request().headerValue('X-Session-Binding') === sessions[index])
+    const dirs = await response.json()
+    assert(dirs.some(dir => dir.id === dirId) && dirs.every(dir => !dir.root && !dir.accountAccess))
+    assert.equal(dirs.some(dir => dir.id === entry.id), allowed)
+    const open = button(page, `打开 ${name}`)
+    if (!allowed) {
+      await text(page.locator('.file-target'), '收件箱').waitFor()
+      assert.equal(await open.count(), 0)
+      return
+    }
+    await tap(open)
+    const [download] = await Promise.all([page.waitForEvent('download'), tap(button(page, `下载 ${item.name}`))])
+    assert.deepEqual(await readFile(await download.path()), item.buffer)
+  }
+  try {
+    for (const [index, account] of [first, second].entries()) {
+      const page = phones[index]
+      await page.goto(`${origin}/account`)
+      await login(page, account.username, account.secret, '/account')
+      sessions.push((await accountSession(page, origin)).user.sessionBinding)
+      await visibleTo(index, index === 0)
+    }
+    await button(row, '编辑').click()
+    await button(selection, `移除 ${first.username}`).click()
+    await member(second).check()
+    await button(form, '保存修改').click()
+    const warning = dialog(admin, `修改共享位置“${name}”？`)
+    await warning.getByText(/已有的分享链接和传输授权将失效/).waitFor()
+    const [changed] = await Promise.all([admin.waitForResponse(`${endpoint}/${entry.id}`), button(warning, '确认保存').click()])
+    assert(changed.ok() && changed.request().method() === 'PUT')
+    await form.waitFor({ state: 'hidden' })
+    await visibleTo(0, false)
+    await visibleTo(1, true)
+    report.at(-1).selection = { generatedId: true, accounts: 2, matchedDownloads: 2, membershipSwapped: true }
+  } finally {
+    for (const page of phones) await page.close()
+  }
 }
 
 async function sendPublicFile(page, directory, item) {
@@ -1093,7 +1244,7 @@ async function run() {
         return desk
       })
       await step('Desktop: import a copy and download it as a password-authorized visitor', () => importedDownload(browser, desk))
-      await step('Desktop: create a local account without enabling web administration', () => localAccount(browser, desk))
+      const local = await step('Desktop: local-only administration, selected inbox and renamed upload receipt', () => localAccount(browser, desk))
       const service = await step('Desktop: configure and start account access through the UI', () => startService(desk, root))
       const admin = await newPage(browser)
       await step('Administrator: browse and select an empty directory', () => pickEmpty(admin, service))
@@ -1104,13 +1255,15 @@ async function run() {
         report.at(-1).upload = await observeUpload(guest, service, shot)
       })
       const guestId = await step('Managed guest: no password form and API rejects changes', () => checkManagedGuest(guest, service))
-      await step('Personal account: password change notice and new login', () => changePassword(browser, admin, service, guestId))
+      const personal = await step('Personal account: password change notice and new login', () => changePassword(browser, admin, service, guestId))
       await step('Anonymous: use a single-use download', () => oneTimeShare(browser, admin, service, 'download'))
       await step('Anonymous: use a single-use upload', () => oneTimeShare(browser, admin, service, 'upload'))
       await step('Administrator: check records after losing a committed share response', () => missingShareReply(admin, service))
       await step('Administrator: render and page a thousand-file directory', async () => {
         report.at(-1).directory = await observeDirectory(admin, service, shot)
       })
+      await step('Administrator: add a path without an ID and change access between two signed-in phones', () =>
+        accountScope(browser, admin, service, root, local, personal))
       await admin.close()
     })
     await step('Desktop: drop a file, confirm import and download the copy after removing the source', () =>
