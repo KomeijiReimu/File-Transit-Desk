@@ -76,6 +76,9 @@ if timeout 15s adb exec-out run-as desk.transit cat "files/acceptance-$run-check
     -e 'cycle=5 phase=PICKER_IMPORT pickerStep=(BEFORE|MAP|DISPATCH|CONSUME|WAIT|AFTER|FILES|ORIGINAL|COPIES|BYTES)' \
     -e 'cycle=5 phase=PICKER_REPLAY pickerStep=(BEFORE|LAUNCH|MAP|REPLAY|CANCEL|DISPATCH|CONSUME|AFTER|ORIGINAL|COPIES|BYTES)' \
     -e 'cycle=5 phase=PICKER_CLEANUP pickerStep=(DELETE_SOURCE|REMOVE_COPY|CLEAN)' \
+    -e 'cycle=5 phase=(EXPORT_BYTES|LEGACY_INBOX) exportSize=(WAIT|MATCHED)' \
+    -e 'cycle=5 phase=EXPORT_CLEANUP exportDelete=(ENTER|THREW_ILLEGAL_STATE|THREW_ASSERTION|THREW_OTHER|ZERO|ONE|MANY|NEGATIVE)' \
+    -e 'cycle=5 phase=EXPORT_CLEANUP exportPresence=(PRESENT|ABSENT|UNKNOWN)' \
     -e 'cycle=0 phase=NETWORK networkStep=(BUTTON|LOOPBACK|AUTO|RESTORE|CARD)' \
     -e 'cycle=0 phase=NETWORK networkStep=(LOOPBACK|AUTO|RESTORE) wait=(STATE|IDLE|DONE)' \
     -e "cycle=[1-5] phase=STOPPED stopStep=($stop_steps)" \

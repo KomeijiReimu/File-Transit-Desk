@@ -1244,6 +1244,56 @@ class QuickTransferTest {
         }
     }
 
+    private fun awaitExportSize(destination: Uri, expected: Int, ready: () -> Boolean = { true }) {
+        val label = "cycle=$cycle phase=$currentPhase exportSize="
+        report.appendText("${label}WAIT\n")
+        await(beforeIdle = { report.appendText("${label}MATCHED\n") }) {
+            ready() && app.contentResolver.query(destination, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use {
+                it.moveToFirst() && !it.isNull(0) && it.getLong(0) == expected.toLong()
+            } == true
+        }
+    }
+
+    private enum class ExportDelete { ENTER, THREW_ILLEGAL_STATE, THREW_ASSERTION, THREW_OTHER, ZERO, ONE, MANY, NEGATIVE }
+    private enum class ExportPresence { PRESENT, ABSENT, UNKNOWN }
+
+    private fun deleteExport(destination: Uri) {
+        val label = "cycle=$cycle phase=EXPORT_CLEANUP"
+        fun mark(result: ExportDelete) {
+            // Diagnostics must never prevent the one delete or replace its failure.
+            runCatching { report.appendText("$label exportDelete=$result\n") }
+        }
+        fun probeFailure() {
+            val presence = runCatching {
+                app.contentResolver.query(destination, arrayOf(android.provider.BaseColumns._ID), null, null, null)?.use {
+                    if (it.moveToFirst()) ExportPresence.PRESENT else ExportPresence.ABSENT
+                }
+            }.getOrNull() ?: ExportPresence.UNKNOWN
+            runCatching { report.appendText("$label exportPresence=$presence\n") }
+        }
+
+        mark(ExportDelete.ENTER)
+        val deleted = try {
+            app.contentResolver.delete(destination, null, null)
+        } catch (failure: Throwable) {
+            mark(when (failure) {
+                is IllegalStateException -> ExportDelete.THREW_ILLEGAL_STATE
+                is AssertionError -> ExportDelete.THREW_ASSERTION
+                else -> ExportDelete.THREW_OTHER
+            })
+            probeFailure()
+            throw failure
+        }
+        mark(when {
+            deleted < 0 -> ExportDelete.NEGATIVE
+            deleted == 0 -> ExportDelete.ZERO
+            deleted == 1 -> ExportDelete.ONE
+            else -> ExportDelete.MANY
+        })
+        if (deleted != 1) probeFailure()
+        check(deleted == 1)
+    }
+
     private fun checkInboxExport() {
         val name = "inbound-4.txt" // Only the fifth cycle's successfully verified synthetic upload.
         val destination = step(Phase.EXPORT_PICK) {
@@ -1251,7 +1301,7 @@ class QuickTransferTest {
             createDownload("export-${UUID.randomUUID()}.txt")
         }
         withCleanup({
-            step(Phase.EXPORT_CLEANUP) { check(app.contentResolver.delete(destination, null, null) == 1) }
+            step(Phase.EXPORT_CLEANUP) { deleteExport(destination) }
         }) {
             step(Phase.EXPORT_BYTES) {
                 val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -1273,11 +1323,7 @@ class QuickTransferTest {
                         cabinetList().performScrollToNode(export)
                     }
                     ui.onNode(export).performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
-                    await {
-                        picked.get() && app.contentResolver.query(destination, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use {
-                            it.moveToFirst() && it.getLong(0) == payload.size.toLong()
-                        } == true
-                    }
+                    awaitExportSize(destination, payload.size) { picked.get() }
                     checkNotNull(app.contentResolver.openInputStream(destination)).use {
                         check(it.readBytes().contentEquals(payload))
                     }
@@ -1302,7 +1348,10 @@ class QuickTransferTest {
                     val legacy = File(app.filesDir, "transit/inbox/$name")
                     val bytes = "legacy".toByteArray()
                     check(legacy.createNewFile())
-                    try {
+                    withCleanup({
+                        check(legacy.delete())
+                        desk.refresh()
+                    }) {
                         legacy.writeBytes(bytes)
                         desk.refresh()
                         await { name in state.incoming && "旧收件箱/$name" in state.incoming }
@@ -1311,10 +1360,9 @@ class QuickTransferTest {
                         checkNotNull(app.contentResolver.openInputStream(destination)).use {
                             check(it.readBytes().contentEquals(bytes))
                         }
+                        // The same row can still report the first export's longer size after close.
+                        awaitExportSize(destination, bytes.size)
                         check(runCatching { storage.export("旧收件箱/../desk-inbox/$name", destination) }.isFailure)
-                    } finally {
-                        check(legacy.delete())
-                        desk.refresh()
                     }
                 }
             }
