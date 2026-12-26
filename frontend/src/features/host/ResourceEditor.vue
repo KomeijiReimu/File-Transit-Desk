@@ -142,7 +142,7 @@ function apply() {
             <!-- Unlike input[type=text], a one-row textarea keeps line breaks visible to validation. -->
             <textarea id="hd-path" v-model="path" rows="1" wrap="off" data-initial-focus spellcheck="false" autocomplete="off"
               autocapitalize="off" autocorrect="off" required placeholder="输入本机完整路径"
-              :aria-invalid="!!pathError" :aria-describedby="pathError ? 'hd-editor-error' : needsFolder ? 'hd-folder-hint' : undefined"
+              :aria-invalid="!!pathError" :aria-describedby="pathError ? 'hd-editor-error' : needsFolder ? 'hd-folder-hint' : file && !blockedFile ? 'hd-file-hint' : undefined"
               @input="selectionError = ''" @paste="checkPaste" @keydown.enter="submitPath" />
             <button class="hd-button" type="button" @click="pick">{{ picking ? '选择中…' : '浏览' }}</button>
           </div>
@@ -158,7 +158,7 @@ function apply() {
         <div v-else-if="blockedFile" class="hd-permissions">
           <label><input v-model="download" type="checkbox" />允许下载</label>
         </div>
-        <p v-else class="hd-tip">文件仅供下载。</p>
+        <p v-else id="hd-file-hint" class="hd-tip">直接共享所选文件供下载，不另存副本。</p>
         <AccountAccessPicker v-if="accountMode && managementId === state.managementId" v-model="accountAccess" :load-page="loadAccessPage" />
       </fieldset>
       <p v-if="blocked || pathError || error || problem" id="hd-editor-error" class="hd-error" role="alert">{{ blocked || pathError || error || problem }}</p>

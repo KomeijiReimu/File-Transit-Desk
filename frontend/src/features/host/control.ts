@@ -40,6 +40,11 @@ export interface SaveRequest extends Settings {
   disableGuest?: boolean
 }
 
+export interface SaveResult {
+  ok: boolean
+  added?: Array<{ inputPath: string; path: string; id: string }>
+}
+
 export interface HostState {
   managementId: string
   settings: Settings
@@ -249,7 +254,7 @@ export const control = {
   storage: (signal?: AbortSignal) => request<StorageInfo>('storage', undefined, signal),
   setStorage: (path: string, migrate = false) => request<{ ok: boolean }>('storage', { path, migrate }),
   profile: (mode: Mode, signal?: AbortSignal) => request<Settings>(`profile?mode=${mode}`, undefined, signal),
-  save: (settings: SaveRequest, signal?: AbortSignal) => request('save', settings, signal),
+  save: (settings: SaveRequest, signal?: AbortSignal) => request<SaveResult>('save', settings, signal),
   command: (name: 'start' | 'stop' | 'stop-now' | 'quit', signal?: AbortSignal) => request(name, {}, signal),
   integration: (name: 'autostart' | 'contextMenu', enabled: boolean) => request(name === 'autostart' ? name : 'context-menu', { enabled }),
   transfers: (signal: AbortSignal) => request<{ items: HostTransfer[] }>('transfers', undefined, signal),

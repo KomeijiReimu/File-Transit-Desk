@@ -1261,6 +1261,177 @@ def check_directory_drop(page, origin, data, resources, output, evidence):
         print('Directory drop probe:', json.dumps(result), flush=True)
 
 
+def check_send_file(exe, proc, pair, page, origin, data, resources, output, evidence):
+    # Exercise the Explorer verb's -send argument, not the registry or Explorer.
+    # The added -data always routes the second instance to this disposable owner.
+    result = evidence['sendFile'] = {'stage': 'prepare', 'verified': False, 'senderExits': [],
+                                   'senderWindowChecks': []}
+    main, tray = pair
+    expected = ((main, window_thread(proc, main, 'control'), 'FileTransitDeskControl'),
+                (tray, window_thread(proc, tray, 'tray'), 'FileTransitDeskWindow'))
+    banner = page.get_by_role('region', name='待分享文件', exact=True)
+    search = page.get_by_role('searchbox', name='搜索名称或路径', exact=True)
+    rows = page.get_by_test_id('host-resource')
+    source = data.parent / '发送 示例.txt'
+    content = b'Disposable direct-share check.\n'
+    row = rows.filter(has=page.get_by_role('button', name=source.name, exact=True))
+    toggle = row.get_by_role('switch', name='共享 ' + source.name, exact=True)
+    writes = []
+
+    def observe(request):
+        if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            writes.append(request.method == 'POST' and request.url == origin + '/control/api/save')
+
+    def unchanged():
+        return (source.resolve(strict=True) == source and os.path.samestat(original, source.stat())
+                and source.read_bytes() == content)
+
+    def sample_sender(sender, sample):
+        # Inspect either class immediately, including hidden and owned top-level
+        # windows. The normal windows() helper instead waits for a complete pair.
+        @callback
+        def inspect(hwnd, _):
+            if owned(sender, hwnd):
+                name = C.create_unicode_buffer(64)
+                user.GetClassNameW(hwnd, name, len(name))
+                if name.value in ('FileTransitDeskControl', 'FileTransitDeskWindow'):
+                    sample['observed'] = name.value
+                    return False
+            return True
+
+        for thread in psutil.Process(sender.pid).threads():
+            if sender.poll() is not None:
+                break
+            user.EnumThreadWindows(thread.id, inspect, 0)
+            sample['threadScans'] += 1
+            require(not sample['observed'], 'Sampled a control or tray window in the sender process.')
+
+    def send(argument):
+        require(unchanged() and not banner.count() and control_origin(proc) == origin,
+                'Unexpected source, pending request or listener.')
+        post(proc, main, WM_CLOSE)
+        wait_for(proc, lambda: not user.IsWindowVisible(main), 'hide original control before send')
+        sender = subprocess.Popen([exe, '-data', data, '-send', argument], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            # Sampling cannot exclude transient HWNDs between scans or before the first scan.
+            sample = {'mode': 'sampled', 'threadScans': 0, 'observed': None}
+            result['senderWindowChecks'].append(sample)
+            deadline = time.monotonic() + 10
+            while sender.poll() is None:
+                try:
+                    sample_sender(sender, sample)
+                    sender.wait(timeout=0.05)
+                except psutil.NoSuchProcess:
+                    break  # Exited between poll and enumeration; still require exit code zero below.
+                except subprocess.TimeoutExpired:
+                    require(time.monotonic() < deadline, 'Sender did not exit promptly.')
+            code = sender.wait(timeout=1)
+            result['senderExits'].append(code)
+            require(code == 0, 'Second instance did not forward the file.')
+        finally:
+            if sender.poll() is None:
+                sender.kill()
+                sender.wait()
+        wait_for(proc, lambda: windows(proc, expected) == pair and user.IsWindowVisible(main)
+                 and not user.IsIconic(main), 'original control restored by send')
+        # Only the app may consume /system; a separate fetch could steal pendingFile.
+        banner.wait_for(state='visible', timeout=20000)
+        require(Path(banner.locator('p').text_content()) == source, 'Pending file does not match the source.')
+
+    def snapshot(save_count):
+        # Wait for a fresh application poll, not the pre-click snapshot or optimistic UI.
+        with page.expect_response(origin + '/control/api/state', timeout=15000) as poll:
+            pass
+        state = poll.value.json() if poll.value.ok else {}
+        settings = state.get('settings', {})
+        require(state.get('running') is False and state.get('stopping') is False and not state.get('error')
+                and settings.get('mode') == 'quick' and settings.get('access') == 'open'
+                and settings.get('autoHost') is False and settings.get('host') == '127.0.0.1'
+                and control_origin(proc) == origin and start_button(page).is_visible(), 'Expected stopped visitor profile.')
+        require(writes == [True] * save_count and not os.path.lexists(data / 'outbox'),
+                'Unexpected write request or imported copy during send.')
+        wait_for(proc, lambda: windows(proc, expected) == pair, 'original send HWND pair')
+        require(document.evaluate('original => original === document') and page.context.pages == [page]
+                and user.IsWindowVisible(main) and not user.IsIconic(main),
+                'Original window or document not retained after send.')
+        return settings['resources']
+
+    def save(button):
+        with page.expect_response(origin + '/control/api/save', timeout=10000) as response:
+            button.click(timeout=5000)
+        require(response.value.ok and response.value.json().get('ok') is True, 'Send resource save failed.')
+
+    def located(paused):
+        # No click, trial, focus or scroll on the row: locateResources must do this itself.
+        page.wait_for_function('''path => {
+            const el = document.activeElement;
+            if (document.visibilityState !== 'visible' || !el.matches('.hd-resource[aria-pressed="true"]') ||
+                el.title !== path || !el.checkVisibility({opacityProperty: true, visibilityProperty: true})) return false;
+            const r = el.getBoundingClientRect();
+            return el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+        }''', arg=str(source), timeout=5000)
+        require(search.input_value() == '' and row.count() == 1 and row.is_visible() and toggle.is_checked() != paused
+                and ('已暂停' in row.locator('.hd-item-copy small').inner_text()) == paused,
+                'Located row not unique, unfiltered, or in the expected state.')
+
+    document = page.evaluate_handle('document')
+    page.on('request', observe)
+    try:
+        require(data.is_absolute() and data.resolve(strict=True) == data and data.parent.parent == Path(os.environ['RUNNER_TEMP'])
+                and not os.path.lexists(data / 'outbox'), 'Expected the disposable interaction profile.')
+        with source.open('xb') as f:
+            f.write(content)
+        original = source.stat()
+        result['stage'] = 'first send'
+        send(source)
+        require(snapshot(0) == resources and not row.count(), 'File shared before confirmation.')
+        result.update(pendingOnly=True, stage='confirm add')
+        save(banner.get_by_role('button', name='添加到共享文件', exact=True))
+        banner.wait_for(state='hidden', timeout=5000)
+        located(False)
+        added = snapshot(1)
+        matches = [entry for entry in added if Path(entry['path']) == source]
+        require(len(matches) == 1 and [r for r in added if r not in matches] == resources,
+                'Expected exactly one added original file.')
+        entry = matches[0]
+        require(entry.get('id') and entry['type'] == 'file' and entry['name'] == source.name
+                and entry['allowDownload'] and not entry['allowUpload'] and not entry.get('disabled'),
+                'Expected a saved download-only file.')
+        result.update(addedOriginal=True, stage='confirm pause')
+        toggle.click(timeout=5000)
+        confirm = page.get_by_role('dialog', name='暂停共享这项内容？', exact=True)
+        save(confirm.get_by_role('button', name='确认暂停', exact=True))
+        confirm.wait_for(state='hidden', timeout=5000)
+        paused = snapshot(2)
+        require(paused == [*resources, dict(entry, disabled=True)] and not toggle.is_checked(),
+                'Paused state or original resource identity not persisted.')
+        # Deselect the file as well as filtering it out, so stale selection cannot pass.
+        rows.get_by_role('button', name='收件箱', exact=True).click(timeout=5000)
+        search.fill('desk-inbox', timeout=5000)
+        require(not row.count() and rows.count() == 1, 'Search did not exclude the paused file.')
+        result.update(pausedAndFiltered=True, stage='repeat send')
+        alternate = source.as_posix()
+        require(alternate != str(source), 'Expected a different spelling for the second send.')
+        send(alternate)
+        require('仍处于暂停' in banner.locator('#hd-pending-hint').inner_text()
+                and search.input_value() == 'desk-inbox' and not row.count() and snapshot(2) == paused,
+                'Repeat send did not preserve the filtered, paused resource.')
+        result['stage'] = 'locate existing'
+        banner.get_by_role('button', name='在列表中查看', exact=True).click(timeout=5000)
+        banner.wait_for(state='hidden', timeout=5000)
+        located(True)
+        require(snapshot(2) == paused and rows.count() == len(paused), 'Viewing the file changed saved resources.')
+        require(unchanged(), 'Original file was replaced or modified.')
+        result.update(stage='complete', verified=True, sameWindowAndDocument=True, stopped=True,
+                      selectedPausedOriginal=True, alternateSeparators=True, searchCleared=True, saves=len(writes), outboxAbsent=True)
+    finally:
+        (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+        print('Send file:', json.dumps(result), flush=True)
+        page.remove_listener('request', observe)
+        document.dispose()
+
+
 def measure_loopback(exe, data, output, playwright, evidence):
     # New, empty smoke profile only. No captures here, and no direct API calls or credentials.
     data.mkdir()
@@ -1333,6 +1504,7 @@ def measure_loopback(exe, data, output, playwright, evidence):
         print('Loopback button timing:', json.dumps(timing), flush=True)
         check_inbox(proc, page, origin, data, state, output, evidence)
         check_directory_drop(page, origin, data, settings['resources'], output, evidence)
+        check_send_file(exe, proc, pair, page, origin, data, settings['resources'], output, evidence)
         quit_from_tray(proc, pair)
     finally:
         if proc.poll() is None:

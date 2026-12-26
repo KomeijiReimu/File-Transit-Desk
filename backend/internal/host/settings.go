@@ -248,13 +248,29 @@ func (c *Controller) profileSnapshot(mode string) (Settings, bool) {
 
 var errSettingsChanged = errors.New("设置已更改。请重新打开设置，确认最新内容后再保存。")
 
-func (c *Controller) Save(in Settings) error { return c.apply(in, false) }
+func (c *Controller) Save(in Settings) error { return c.apply(in, false, nil) }
 
 // Apply validates the proposed settings before retiring an idle runtime. A
 // visitor restart drops the whole in-memory identity and capability store.
-func (c *Controller) Apply(in Settings) error { return c.apply(in, true) }
+func (c *Controller) Apply(in Settings) error { return c.apply(in, true, nil) }
 
-func (c *Controller) apply(in Settings, restart bool) (err error) {
+type ResourceAddition struct {
+	InputPath string `json:"inputPath"`
+	Path      string `json:"path"`
+	ID        string `json:"id"`
+}
+
+// ApplyWithAdditions reports only IDs assigned by this successful apply, even
+// when another edit replaces the resources before the caller refreshes state.
+func (c *Controller) ApplyWithAdditions(in Settings) ([]ResourceAddition, error) {
+	var added []ResourceAddition
+	if err := c.apply(in, true, &added); err != nil {
+		return nil, err
+	}
+	return added, nil
+}
+
+func (c *Controller) apply(in Settings, restart bool, added *[]ResourceAddition) (err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer func() {
@@ -315,7 +331,8 @@ func (c *Controller) apply(in Settings, restart bool) (err error) {
 	for i := range resources {
 		d := &resources[i]
 		unchangedPath := d.ID != "" && savedPaths[d.ID] == d.Path
-		if d.ID == "" {
+		newID := d.ID == ""
+		if newID {
 			id, _, err := security.NewToken()
 			if err != nil {
 				return err
@@ -336,6 +353,9 @@ func (c *Controller) apply(in Settings, restart bool) (err error) {
 		// Re-resolving a saved canonical path must not silently retarget it.
 		if unchangedPath && real != d.Path {
 			return errors.New("共享路径已改变，请重新选择。")
+		}
+		if newID && added != nil {
+			*added = append(*added, ResourceAddition{InputPath: d.Path, Path: real, ID: d.ID})
 		}
 		d.Path = real
 		if strings.TrimSpace(d.Name) == "" {

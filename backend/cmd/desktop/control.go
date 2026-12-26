@@ -244,7 +244,12 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 			reject(w, http.StatusConflict, "请重新打开设置，确认最新内容后再保存。")
 			return
 		}
-		err = c.engine.Apply(settings)
+		var added []host.ResourceAddition
+		added, err = c.engine.ApplyWithAdditions(settings)
+		if err == nil && len(added) != 0 {
+			respond(w, 200, map[string]any{"ok": true, "added": added})
+			return
+		}
 	case "start":
 		err = c.engine.Start()
 		notifyShareStart(err == nil)

@@ -23,7 +23,7 @@ import '@/features/host/host.css'
 
 const {
   state, storage, settings, system, pending, locked, busy, hasDrafts, error, connectionError, expired, exited,
-  selected, item, sharePath, panel, editing, waitingForExit, acceptPending, ignorePending, offerImport,
+  selected, item, pendingResource, sharePath, panel, editing, waitingForExit, acceptPending, ignorePending, offerImport,
   importCopy, importFiles, importedPath, notice, undoable, undoAddition, refresh, open, fail, switchAccess, selectResource,
   saveResource, setStorage, save, start, generateLink, stop, quit, toggleIntegration,
 } = useHost(takeLaunchKey())
@@ -31,6 +31,7 @@ const router = inject(routerKey, null)
 if (router?.currentRoute.value.hash.startsWith('#key=')) void router.replace({ hash: '', query: router.currentRoute.value.query })
 
 const files = ref<HTMLInputElement>()
+const resourceList = ref<HTMLUListElement>()
 const transferButton = ref<HTMLButtonElement>()
 const dragging = ref(false)
 const toggling = ref(false)
@@ -97,6 +98,28 @@ watch([item, origin, pending], () => {
   open()
   error.value = problem
 })
+
+// Only explicit, confirmed actions locate a row. Polling may replace every
+// resource object, and viewing a pending file may not change selection at all.
+async function locateResources(result: Promise<Resource[] | undefined> | undefined) {
+  const targets = await result
+  if (!targets?.length || targets[0] !== item.value || panel.value) return
+  if (query.value) {
+    const visible = new Set(rows.value.map(row => row.resource))
+    if (targets.some(target => !visible.has(target))) query.value = ''
+  }
+  await nextTick()
+  if (targets[0] !== item.value || panel.value) return
+  const row = resourceList.value?.querySelector<HTMLElement>('.hd-item.is-selected')
+  row?.querySelector<HTMLButtonElement>('.hd-resource')?.focus({ preventScroll: true })
+  row?.scrollIntoView({ block: 'nearest' })
+}
+
+function confirmPending(event: MouseEvent) {
+  if (event.currentTarget instanceof HTMLButtonElement && event.currentTarget.isConnected) {
+    return locateResources(acceptPending())
+  }
+}
 
 function dragOver(event: DragEvent) {
   const data = event.dataTransfer
@@ -169,11 +192,15 @@ async function closeTransfers() {
       <template v-if="state && settings">
         <section v-if="system?.pendingFile" class="hd-banner" aria-label="待分享文件">
           <FileGlyph :name="system.pendingFile" /><div><strong>待分享文件</strong><p>{{ system.pendingFile }}</p>
-            <small v-if="additionImpact && !settings.resources.some(entry => entry.type === 'file' && entry.path === system?.pendingFile)">{{ additionImpact }}</small>
+            <small id="hd-pending-hint">
+              <template v-if="pendingResource">{{ pendingResource.disabled ? '已在共享列表，仍处于暂停状态。' : '已在共享列表' }}</template>
+              <template v-else>直接共享所选文件供下载，不另存副本。{{ additionImpact }}</template>
+            </small>
           </div>
           <div class="hd-actions">
             <button type="button" class="hd-button" :disabled="!!pending" @click="ignorePending">忽略</button>
-            <button type="button" class="hd-primary" :disabled="busy || locked" @click="acceptPending">添加到共享文件</button>
+            <button :key="JSON.stringify([state.settings.mode, system.pendingFile, pendingResource?.id ?? null])"
+              type="button" class="hd-primary" aria-describedby="hd-pending-hint" :disabled="busy || locked" @click="confirmPending">{{ pendingResource ? '在列表中查看' : '添加到共享文件' }}</button>
           </div>
         </section>
         <div v-if="notice" class="hd-banner" role="status">
@@ -207,7 +234,7 @@ async function closeTransfers() {
               <button class="hd-icon-button" type="button" aria-label="按名称排序" :aria-pressed="sorted" :title="sorted ? '恢复原顺序' : '按名称排序'" @click="sorted = !sorted"><HostIcon name="sort" :size="20" /></button>
               <button type="button" class="hd-add" aria-label="添加共享内容" :disabled="busy || locked" @click="open('add')"><HostIcon name="add" :size="18" />添加<span>共享内容</span></button>
             </div>
-            <ul v-if="rows.length" class="hd-items" aria-label="共享文件">
+            <ul v-if="rows.length" ref="resourceList" class="hd-items" aria-label="共享文件">
               <li v-for="{ resource, index } in rows" :key="resource.id || index" class="hd-item" data-testid="host-resource"
                 :class="{ 'is-selected': selected === index, 'is-disabled': resource.disabled }">
                 <button class="hd-resource" type="button" :aria-label="resource.name" :aria-describedby="`hd-scope-${index}`" :aria-pressed="selected === index" :disabled="busy" :title="resource.path" @click="selectResource(index)">
@@ -251,7 +278,7 @@ async function closeTransfers() {
         </footer>
         <ResourceEditor v-if="(panel === 'edit' && !toggling) || panel === 'add' || panel === 'add-folder'" :state="state" :resource="settings.resources[editing]"
           :dropped-folder="panel === 'add-folder'"
-          :inbox="state.inbox" :blocked="blocked" :pending="!!pending" :problem="error" @close="open()" @apply="saveResource" />
+          :inbox="state.inbox" :blocked="blocked" :pending="!!pending" :problem="error" @close="open()" @apply="locateResources(saveResource($event))" />
         <ServiceSettings v-else-if="panel === 'settings'" :settings="settings" :state="state" :system="system" :storage="storage" :pending="pending" :blocked="blocked"
           :initial-access="accessSettings" :error="error" @commit="save(false, $event)" @access="switchAccess" @storage="open('storage')" @close="open()" @toggle="toggleIntegration" />
         <HostTransfers v-else-if="panel === 'transfers'" :waiting-for-exit="waitingForExit" :stopping="locked" :pending="busy && !waitingForExit" :error="connectionError || error"
@@ -267,7 +294,7 @@ async function closeTransfers() {
           <p v-if="error || blocked" class="hd-error" role="alert">{{ error || blocked }}</p>
           <div class="hd-actions">
             <button class="hd-button" type="button" :disabled="!!pending" data-initial-focus @click="open()">取消</button>
-            <button class="hd-primary" type="button" :disabled="busy || locked" @click="importCopy">{{ pending ? '正在导入…' : error || importedPath ? '重试导入' : '导入' }}</button>
+            <button class="hd-primary" type="button" :disabled="busy || locked" @click="locateResources(importCopy())">{{ pending ? '正在导入…' : error || importedPath ? '重试导入' : '导入' }}</button>
           </div>
         </HostDialog>
         <HostDialog v-else-if="resourceAction || panel === 'stop'" :title="resourceAction?.title ?? '停止共享？'" :pending="!!pending" @close="open()">

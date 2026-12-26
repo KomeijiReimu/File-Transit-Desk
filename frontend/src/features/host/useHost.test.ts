@@ -482,6 +482,42 @@ describe('本机控制状态', () => {
     expect(host.selected.value).toBe(-1)
   })
 
+  it.each([
+    { label: '错误 ID', mismatch: { id: 'other' } },
+    { label: '旧 ID', mismatch: { id: 'a' } },
+    { label: '错误原路径', mismatch: { inputPath: '/other' } },
+    { label: '错误规范路径', mismatch: { path: '/other' } },
+  ])('保存回执含 $label 时不回退到同名同路径的新增项', async ({ mismatch }) => {
+    live.settings.revision = 'before'
+    await connect()
+    const draft = readOnlyFile('/three')
+    const receipt = { id: 'assigned', inputPath: draft.path, path: draft.path, ...mismatch }
+    vi.spyOn(control, 'save').mockImplementationOnce(async () => {
+      live.settings.revision = 'after'
+      live.settings.resources.unshift({ ...draft, id: 'assigned' })
+      return { ok: true, added: [receipt] }
+    })
+    expect(await host.saveResource(draft)).toBeUndefined()
+    expect(host.selected.value).toBe(-1)
+    expect(host.undoable.value).toBeUndefined()
+    expect(draft).toEqual(readOnlyFile('/three'))
+  })
+
+  it('回执不能替代对规范路径、权限和账号范围的复核', async () => {
+    live.settings = accounts
+    await connect()
+    const draft = { ...readOnlyFile('/alias'), accountAccess: { mode: 'selected' as const, members: ['alice'] } }
+    const receipt = { id: 'assigned', inputPath: draft.path, path: '/canonical' }
+    vi.spyOn(control, 'save').mockImplementationOnce(async () => {
+      live.settings.revision = 'after'
+      live.settings.resources.unshift({ ...draft, id: receipt.id, path: receipt.path, accountAccess: { mode: 'all' } })
+      return { ok: true, added: [receipt] }
+    })
+    expect(await host.saveResource(draft)).toBeUndefined()
+    expect(host.item.value).toBeUndefined()
+    expect(host.undoable.value).toBeUndefined()
+  })
+
   it('先确认再逐个导入，保存失败后复用副本，成功后按新 ID 确认选择', async () => {
     await connect()
     const files = [new File(['a'], 'A'), new File(['b'], 'B')]
@@ -495,14 +531,50 @@ describe('本机控制状态', () => {
     const saving = host.importCopy()
     expect(copy).toHaveBeenCalledTimes(1)
     resolve({ path: '/copies/A' })
-    await saving
+    expect(await saving).toBeUndefined()
     expect(host.panel.value).toBe('import')
     expect(host.settings.value?.resources).toHaveLength(2)
     failSave = false
-    await host.importCopy()
+    const additions = await host.importCopy()
+    expect(additions?.map(entry => entry.path)).toEqual(['/copies/A', '/copies/B'])
+    expect(additions?.[0]).toBe(host.item.value)
     expect(copy).toHaveBeenCalledTimes(2)
     expect(host.item.value).toMatchObject({ id: 'new2', path: '/copies/A' })
     expect(host.settings.value?.resources).toHaveLength(4)
+  })
+
+  it.each([0, 1])('右键查看已有文件 %i，不覆盖原错误、修改权限或阻塞下一项', async index => {
+    const file = live.settings.resources[index]
+    file.disabled = true
+    file.allowDownload = false
+    pendingFiles = [file.path, '/next']
+    await connect()
+    host.error.value = '上一次操作失败。'
+    const existing = host.pendingResource.value
+    expect(existing).toEqual(file)
+    const targets = await host.acceptPending()
+    await flushPromises()
+    expect(targets?.[0]).toBe(existing)
+    expect(host.item.value).toBe(existing)
+    expect(host.error.value).toBe('上一次操作失败。')
+    expect(host.notice.value).toBe('')
+    expect(host.undoable.value).toBeUndefined()
+    expect(host.system.value?.pendingFile).toBe('/next')
+    expect(host.pendingResource.value).toBeUndefined()
+    expect(requests('save')).toHaveLength(0)
+  })
+
+  it('右键新增未能核实返回项时不定位、不消费下一项，也不把同路径目录当成文件', async () => {
+    live.settings.resources[0].type = 'directory'
+    pendingFiles = ['/one', '/next']
+    await connect()
+    expect(host.pendingResource.value).toBeUndefined()
+    vi.spyOn(control, 'save').mockResolvedValueOnce({ ok: true })
+    expect(await host.acceptPending()).toBeUndefined()
+    expect(host.selected.value).toBe(-1)
+    expect(host.system.value?.pendingFile).toBe('/one')
+    expect(requests('system')).toHaveLength(1)
+    expect(host.undoable.value).toBeUndefined()
   })
 
   it('系统发送的文件依次处理，停止等待时快速刷新', async () => {

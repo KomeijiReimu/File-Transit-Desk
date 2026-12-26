@@ -3,7 +3,7 @@ import { accessChange, copyAccountAccess } from '@/features/settings/resource'
 import {
   clearSession, control, ControlError, messageFor, SessionError,
   type Access, type HostState, type LinkOptions, type Mode, type Resource, type SaveRequest,
-  type Settings, type StorageInfo, type SystemInfo,
+  type SaveResult, type Settings, type StorageInfo, type SystemInfo,
 } from './control'
 import { isAbsolutePath, readOnlyFile, shareKind, validPassword } from './sharing'
 
@@ -13,6 +13,7 @@ type Action = 'profile' | 'save' | 'start' | 'stop' | 'stop-now' | 'quit' | 'lin
 
 type ShareIntent = { resource: Resource; host: string; port: number; managementId: string; access: Access }
 type DropItem = { webkitGetAsEntry?: () => { isDirectory: boolean } | null }
+type Saved = { state: HostState; added: SaveResult['added'] }
 
 const drainDelays = [60, 120, 250, 500]
 const staleForm = '设置已更改，请关闭后重新打开再保存。'
@@ -40,11 +41,24 @@ function snapshot(resource: Resource) {
 
 // Go groups directories before files and assigns IDs during save. Never guess
 // by array position, or adopt an existing resource that happens to look alike.
-function savedTarget(draft: Resource, submitted: Resource[], previous: Resource[], actual: Resource[]) {
+function savedTarget(draft: Resource, submitted: Resource[], previous: Resource[], actual: Resource[], added: SaveResult['added']) {
   if (!submitted.includes(draft) || submitted.filter(r => !r.id && sameContent(r, draft)).length !== 1) return
   const existing = new Set([...previous, ...submitted].map(r => r.id))
-  const candidates = actual.filter(r => r.id && !existing.has(r.id) && sameContent(r, draft))
-  if (candidates.length === 1) return candidates[0]
+  // An explicit receipt is authoritative: never fall back to another ID, even
+  // when the original path happens to match the read-back path exactly.
+  let expected = draft
+  if (added !== undefined) {
+    const drafts = submitted.filter(r => !r.id)
+    if (!Array.isArray(added) || added.length !== drafts.length) return
+    const receipt = added.find(entry => entry?.inputPath === draft.path)
+    if (!receipt?.id || typeof receipt.id !== 'string' || !isAbsolutePath(receipt.path)) return
+    if (drafts.filter(r => r.path === draft.path).length !== 1 || added.some(entry => !entry)) return
+    if (added.filter(r => r.inputPath === draft.path || r.id === receipt.id || r.path === receipt.path).length !== 1) return
+    expected = { ...draft, id: receipt.id, path: receipt.path }
+  }
+  const candidates = actual.filter(r => r.id && !existing.has(r.id) && sameContent(r, expected))
+  if (candidates.length !== 1 || (expected.id && candidates[0].id !== expected.id)) return
+  if (resourceIndex(actual, candidates[0]) >= 0) return candidates[0]
 }
 
 export function useHost(launchKey: string | null) {
@@ -117,6 +131,10 @@ export function useHost(launchKey: string | null) {
   const selected = computed(() => settings.value && choice.value
     ? resourceIndex(settings.value.resources, choice.value) : -1)
   const item = computed(() => settings.value?.resources[selected.value])
+  const pendingResource = computed(() => {
+    const path = system.value?.pendingFile
+    return path ? state.value?.settings.resources.find(entry => entry.type === 'file' && entry.path === path) : undefined
+  })
   const link = shallowRef<ShareIntent & { path: string }>()
   const sharePath = computed(() => {
     if (!link.value || connectionError.value) return ''
@@ -128,14 +146,14 @@ export function useHost(launchKey: string | null) {
     link.value = undefined
   }
 
-  function reconcile(previous: Resource[] = [], submitted?: Resource[]) {
+  function reconcile(previous: Resource[] = [], submitted?: Resource[], added?: SaveResult['added']) {
     const profile = settings.value
     if (!profile) return
     if (choice.value === undefined) choose(profile.resources[0])
     const target = choice.value
     if (!target) return
     if (!target.id && submitted) {
-      choose(savedTarget(target, submitted, previous, profile.resources))
+      choose(savedTarget(target, submitted, previous, profile.resources, added))
     }
     if (selected.value < 0) {
       choose()
@@ -210,7 +228,7 @@ export function useHost(launchKey: string | null) {
     return next
   }
 
-  async function readState(submitted?: Resource[]) {
+  async function readState(submitted?: Settings, added?: SaveResult['added']) {
     pause()
     if (lifetime.signal.aborted || expired.value || exited.value) return
     const request = refreshRequest = new AbortController()
@@ -243,7 +261,8 @@ export function useHost(launchKey: string | null) {
           error.value = '服务已更改，请重新选择。'
         }
       }
-      reconcile(previous?.mode === next.settings.mode ? previous.resources : [], submitted)
+      if (submitted && submitted.access !== next.settings.access) choose()
+      reconcile(previous?.mode === next.settings.mode ? previous.resources : [], submitted?.resources, added)
       if (link.value && !confirmedTarget(link.value, next)) link.value = undefined
       if (staleSnapshot()) {
         if (!error.value.includes(staleForm)) error.value = error.value ? `${error.value} ${staleForm}` : staleForm
@@ -291,14 +310,14 @@ export function useHost(launchKey: string | null) {
     }
   }
 
-  async function run(action: Action, operation: () => Promise<void>) {
+  async function run<T>(action: Action, operation: () => Promise<T>) {
     if (busy.value || lifetime.signal.aborted || exited.value) return
     if (!state.value && !(storage.value && (action === 'storage' || action === 'quit'))) return
     pause()
     pending.value = action
     error.value = ''
     try {
-      await operation()
+      return await operation()
     } catch (reason) {
       if (action === 'quit') panel.value = undefined
       fail(reason)
@@ -442,23 +461,26 @@ export function useHost(launchKey: string | null) {
     const change = resourceChange(resource)
     if (!change) return
     const before = state.value!.settings
-    await run('save', async () => {
+    return run('save', async () => {
       const saved = await persist(change.profile, change.target)
-      if (saved && resource && !resource.id) rememberAddition(before, change.profile, saved, `已添加「${resource.name}」。`)
+      if (saved && resource && !resource.id) return rememberAddition(before, change.profile, saved, `已添加「${resource.name}」。`)
     })
   }
 
-  // The server assigns IDs and reorders resources. Offer undo only for an
-  // exact, unambiguous addition, bound to the version we actually read back.
-  function rememberAddition(before: Settings, submitted: Settings, saved: HostState, message: string) {
-    const { revision, resources } = saved.settings
-    if (!revision || saved.settings.access !== before.access || resources.length !== submitted.resources.length) return
+  // Return only confirmed additions, in submission order, even if the server
+  // reordered them. Undo additionally requires the version we read back.
+  function rememberAddition(before: Settings, submitted: Settings, saved: Saved, message: string) {
+    const { revision, resources, access } = saved.state.settings
+    if (access !== before.access || resources.length !== submitted.resources.length) return
     const added = submitted.resources.filter(entry => !entry.id)
-    const ids = new Set(added.map(entry => savedTarget(entry, submitted.resources, before.resources, resources)?.id))
-    if (!added.length || ids.has(undefined) || ids.size !== added.length) return
+    const confirmed = added.map(entry => savedTarget(entry, submitted.resources, before.resources, resources, saved.added))
+      .filter((entry): entry is Resource => !!entry)
+    const ids = new Set(confirmed.map(entry => entry.id))
+    if (!added.length || ids.size !== added.length || confirmed[0] !== item.value) return
     if (before.resources.some(entry => resourceIndex(resources, entry) < 0)) return
     notice.value = message
-    lastAddition.value = { revision, ids: new Set([...ids].filter((id): id is string => !!id)), message, imported: pending.value === 'import' }
+    if (revision) lastAddition.value = { revision, ids, message, imported: pending.value === 'import' }
+    return confirmed
   }
 
   function undoAddition() {
@@ -469,7 +491,7 @@ export function useHost(launchKey: string | null) {
     if (resources.length + added.ids.size !== profile.resources.length) return
     return run('save', async () => {
       const saved = await persist({ ...profile, resources }, resources[0])
-      if (saved && !saved.settings.resources.some(entry => added.ids.has(entry.id))) {
+      if (saved && !saved.state.settings.resources.some(entry => added.ids.has(entry.id))) {
         notice.value = '已撤销添加，本机文件已保留。'
       }
     })
@@ -490,10 +512,18 @@ export function useHost(launchKey: string | null) {
   async function acceptPending() {
     const path = system.value?.pendingFile
     if (!path || panel.value || !settings.value || !canSaveResource()) return
-    const index = settings.value.resources.findIndex(resource => resource.path === path && resource.type === 'file')
-    if (index < 0) await saveResource(readOnlyFile(path))
-    else selectResource(index)
-    if (!error.value && !connectionError.value && system.value?.pendingFile === path) ignorePending()
+    const existing = pendingResource.value
+    if (existing) {
+      const index = resourceIndex(settings.value.resources, existing)
+      if (index < 0) return
+      // Viewing an existing entry is not a save or a retry of a previous error.
+      if (index !== selected.value) choose(existing)
+      ignorePending()
+      return [existing]
+    }
+    const added = await saveResource(readOnlyFile(path))
+    if (added && system.value?.pendingFile === path) ignorePending()
+    return added
   }
 
   function offerImport(files: FileList | File[] | null, items: DropItem[] = []) {
@@ -536,22 +566,21 @@ export function useHost(launchKey: string | null) {
       const copies = files.map((file, i) => readOnlyFile(importedPaths.value[i], file.name))
       const submitted = { ...profile, resources: [...profile.resources, ...copies] }
       const saved = await persist(submitted, copies[0])
-      if (saved && item.value) {
-        notice.value = `已添加 ${copies.length} 个文件副本。`
-        rememberAddition(profile, submitted, saved, notice.value)
-      }
+      if (saved) return rememberAddition(profile, submitted, saved, `已添加 ${copies.length} 个文件副本。`)
     })
   }
 
-  async function persist(input: SaveRequest, target?: Resource) {
-    await control.save(input, lifetime.signal)
+  async function persist(input: SaveRequest, target?: Resource): Promise<Saved | undefined> {
+    const { ok, added } = await control.save(input, lifetime.signal)
+    if (!ok) throw new ControlError('未能保存设置，请重试。')
     if (lifetime.signal.aborted) return
     delete drafts[input.mode]
     preview.value = undefined
     closePanel()
     notice.value = ''
     choose(target)
-    return readState(input.resources)
+    const current = await readState(input, added)
+    if (current) return { state: current, added }
   }
 
   function save(andStart: boolean, payload?: SaveRequest) {
@@ -580,7 +609,7 @@ export function useHost(launchKey: string | null) {
       return
     }
     return run('save', async () => {
-      const saved = await persist(request, item.value)
+      const saved = (await persist(request, item.value))?.state
       if (!andStart || !saved || saved.running || saved.stopping || saved.settings.access !== request.access) return
       await startService()
     })
@@ -710,7 +739,7 @@ export function useHost(launchKey: string | null) {
 
   return {
     state, storage, settings, system, pending, locked, busy, dirty, hasDrafts, error, connectionError: connectionAlert, expired, exited,
-    selected, item, sharePath, panel, editing, waitingForExit,
+    selected, item, pendingResource, sharePath, panel, editing, waitingForExit,
     acceptPending, ignorePending, offerImport, importCopy, importFiles, importFile, importedPath, notice, undoable, undoAddition,
     refresh, open, discard, fail, switchAccess, selectResource, editResource, saveResource, setHost, setStorage,
     save, start, generateLink, stop, quit, toggleIntegration,

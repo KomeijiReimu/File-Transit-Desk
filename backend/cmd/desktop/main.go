@@ -54,8 +54,9 @@ func run() error {
 	if flag.NArg() != 0 || *initOnly && *serve || *send != "" && (*initOnly || *serve || *noOpen || !filepath.IsAbs(*send)) {
 		return errors.New("参数无效，请使用 -help 查看可用选项。")
 	}
-	if !fsutil.ValidResourcePathText(*send) {
-		return errors.New("无法使用这个路径，请重命名后再分享。")
+	pending, err := resolveSendPath(*send)
+	if err != nil {
+		return err
 	}
 	if !web.Available() {
 		return errors.New("未内嵌网页资源，请使用发行包或按构建说明启用 embedweb。")
@@ -65,11 +66,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	desk := &control{plan: plan, fixedRoot: *data != "", picking: make(chan struct{}, 1), pendingFile: *send}
+	desk := &control{plan: plan, fixedRoot: *data != "", picking: make(chan struct{}, 1), pendingFile: pending}
 	if plan.Root != "" {
 		if err := desk.attach(plan.Root); err != nil {
 			if interactive && errors.Is(err, errBusyProfile) {
-				return signalReopen(filepath.Join(plan.Root, "private"), *send)
+				return signalReopen(filepath.Join(plan.Root, "private"), pending)
 			}
 			return err
 		}
@@ -161,6 +162,20 @@ func waitControl(ctx context.Context, desk *control, httpd *http.Server, done <-
 		defer cancel()
 		return errors.Join(drainErr, httpd.Shutdown(shutdown))
 	}
+}
+
+// Resolve only the explicit -send selection, using the same spelling as a
+// saved resource. Unavailable paths still get the usual error on confirmation.
+func resolveSendPath(path string) (string, error) {
+	if path != "" && fsutil.ValidResourcePathText(path) {
+		if real, err := filepath.EvalSymlinks(path); err == nil {
+			path = real
+		}
+	}
+	if !fsutil.ValidResourcePathText(path) {
+		return "", errors.New("无法使用这个路径，请重命名后再分享。")
+	}
+	return path, nil
 }
 
 func signalReopen(dir, file string) error {

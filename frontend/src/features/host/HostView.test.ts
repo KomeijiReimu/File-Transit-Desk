@@ -1545,6 +1545,8 @@ describe('本机控制中心', () => {
     state.settings.visitorChat = true
     await openDesk()
     await click('添加共享内容')
+    expect(field('文件路径').attributes('aria-describedby')).toBe('hd-file-hint')
+    expect(dialog('添加共享内容').get('#hd-file-hint').text()).toContain('不另存副本')
     await field('文件路径').setValue('/home/photos.png')
     await click('应用')
     expect(wrapper.get('#hd-undo-impact').text()).toContain('访客消息会清空')
@@ -1561,6 +1563,7 @@ describe('本机控制中心', () => {
     const file = new File(['test'], 'A & B.pdf')
     await wrapper.get('main').trigger('drop', { dataTransfer: { files: [file] } })
     expect(dialog('导入文件').text()).toContain(file.name)
+    expect(dialog('导入文件').text()).toContain('共享的是副本')
     await click('取消', dialog('导入文件'))
     expect(requests('import?name=A%20%26%20B.pdf')).toHaveLength(0)
     expect(requests('save')).toHaveLength(0)
@@ -1572,6 +1575,7 @@ describe('本机控制中心', () => {
     const dropFolder = () => wrapper.get('main').trigger('drop', { dataTransfer: { files: [], items: [directory] } })
     await dropFolder()
     expect(dialog('添加共享内容').text()).toContain('选择原文件夹')
+    expect(wrapper.find('#hd-file-hint').exists()).toBe(false)
     expect(radio('文件夹').element.checked).toBe(true)
     expect(field('文件夹路径').element.value).toBe('')
     expect(field('显示名称').element.value).toBe('')
@@ -1603,6 +1607,173 @@ describe('本机控制中心', () => {
     }
     expect(requests('save')).toHaveLength(0)
     expect(calls.some(call => call.endpoint.startsWith('import?'))).toBe(false)
+  })
+
+  describe('定位共享文件', () => {
+    const search = () => wrapper.get<HTMLInputElement>('input[type="search"]')
+    const banner = () => wrapper.get('[aria-label="待分享文件"]')
+    function trackRows() {
+      const scrolled: HTMLElement[] = []
+      vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(function (this: HTMLElement) {
+        if (this.matches(rows)) scrolled.push(this)
+      })
+      return scrolled
+    }
+
+    it('右键查看已选中的暂停项会移除遮挡筛选，只在点恢复开关后才修改共享', async () => {
+      state.settings.resources.reverse()
+      state.settings.resources[0].disabled = true
+      system.pendingFile = '/home/notes.txt'
+      await openDesk()
+      expect(selectedName()).toBe('notes.txt')
+      expect(banner().text()).toContain('已在共享列表，仍处于暂停状态。')
+      expect(banner().text()).not.toMatch(/添加到共享文件|供下载|重启/)
+      await search().setValue('收件箱')
+      const scrolled = trackRows()
+      await click('在列表中查看')
+      expect(search().element.value).toBe('')
+      expect(scrolled).toHaveLength(1)
+      expect(scrolled[0]).toBe(row('notes.txt').element)
+      expect(document.activeElement).toBe(button('notes.txt').element)
+      expect(resourceSwitch('notes.txt').element.checked).toBe(false)
+      expect(requests('save')).toHaveLength(0)
+      expect(wrapper.find('[aria-label="待分享文件"]').exists()).toBe(false)
+      await press(resourceSwitch('notes.txt'))
+      expect(requests('save')).toHaveLength(1)
+      expect(resourceSwitch('notes.txt').element.checked).toBe(true)
+    })
+
+    it('账号域已有文件仅定位，保留命中路径的筛选，不提示重启或创建共享', async () => {
+      state.running = true
+      state.settings = server
+      server.resources.unshift({ ...readOnlyFile('/home/first'), id: 'first' })
+      system.pendingFile = '/home/server.txt'
+      await openDesk()
+      expect(banner().text()).toContain('已在共享列表')
+      expect(banner().text()).not.toMatch(/暂停|供下载|重启/)
+      await search().setValue(' /HOME/seR ')
+      const scrolled = trackRows()
+      await click('在列表中查看')
+      expect(search().element.value).toBe(' /HOME/seR ')
+      expect(selectedName()).toBe('server.txt')
+      expect(scrolled[0]).toBe(row('server.txt').element)
+      expect(requests('save')).toHaveLength(0)
+      expect(requests('link')).toHaveLength(0)
+    })
+
+    it('按住查看时共享项被移除，不复用旧按钮或把旧点击当成新增', async () => {
+      system.pendingFile = '/home/notes.txt'
+      await openDesk()
+      await search().setValue('notes')
+      const view = button('在列表中查看')
+      await view.trigger('pointerdown')
+      state.settings.resources.pop()
+      await poll()
+      const add = button('添加到共享文件')
+      expect(add.element).not.toBe(view.element)
+      expect(view.element.isConnected).toBe(false)
+      await view.trigger('click')
+      await flushPromises()
+      expect(requests('save')).toHaveLength(0)
+      expect(search().element.value).toBe('notes')
+      state.settings = server
+      await poll()
+      expect(search().element.value).toBe('')
+      expect(button('添加到共享文件').element).not.toBe(add.element)
+    })
+
+    it('右键新增说明原文件和重启影响；失败不定位，重试成功后才清除遮挡筛选', async () => {
+      state.running = true
+      state.settings = server
+      system.pendingFile = '/home/new.txt'
+      await openDesk()
+      const add = button('添加到共享文件')
+      const description = banner().get(`#${add.attributes('aria-describedby')}`).text()
+      expect(description).toContain('直接共享所选文件供下载，不另存副本。')
+      expect(description).toContain('共享服务将重启')
+      await search().setValue('server')
+      const scrolled = trackRows()
+      saveError = '保存失败'
+      await press(add)
+      expect(search().element.value).toBe('server')
+      expect(scrolled).toHaveLength(0)
+      expect(banner().text()).toContain('/home/new.txt')
+      saveError = ''
+      await click('添加到共享文件')
+      expect(search().element.value).toBe('')
+      expect(scrolled[0]).toBe(row('new.txt').element)
+      expect(selectedName()).toBe('new.txt')
+    })
+
+    it('添加别名路径后按同次回执定位规范路径，撤销只移除新增项', async () => {
+      state.settings.revision = 'before'
+      await openDesk()
+      await search().setValue('notes')
+      const scrolled = trackRows()
+      const inputPath = '/home/alias/'
+      const path = '/data/actual'
+      const id = 'assigned'
+      const original = [...state.settings.resources]
+      await (await newDirectory()).setValue(inputPath)
+      delayed.save = Promise.resolve(Response.json({ ok: true, added: [{ inputPath, path, id }] }))
+      state.settings = { ...state.settings, revision: 'after', resources: [
+        { id, path, name: 'alias', type: 'directory', allowUpload: true, allowDownload: false }, ...original,
+      ] }
+      await click('应用')
+      delete delayed.save
+      expect(payload('save').resources[2]).toMatchObject({ path: inputPath, id: '' })
+      expect(selectedName()).toBe('alias')
+      expect(row('alias').text()).toContain(path)
+      expect(scrolled[0]).toBe(row('alias').element)
+      expect(search().element.value).toBe('')
+      await click('撤销添加')
+      expect(payload('save', 1)).toMatchObject({ revision: 'after', resources: original })
+    })
+
+    it.each([['new', 'new'], ['notes', '']])('手动添加后按名称筛选「%s」，只在必要时清除', async (filter, remaining) => {
+      await openDesk()
+      await search().setValue(filter)
+      await click('按名称排序')
+      const scrolled = trackRows()
+      await addDirectory('/home/new')
+      expect(search().element.value).toBe(remaining)
+      expect(selectedName()).toBe('new')
+      expect(scrolled[0]).toBe(row('new').element)
+      expect(button('按名称排序').attributes('aria-pressed')).toBe('true')
+    })
+
+    it.each([['.pdf', ''], ['copies/', 'copies/']])('多文件导入对整批检查筛选「%s」，滚动到第一份而非列表第一行', async (filter, remaining) => {
+      afterSave = () => state.settings.resources.reverse()
+      await openDesk()
+      await search().setValue(filter)
+      const scrolled = trackRows()
+      const files = [new File(['a'], 'A & B.pdf'), new File(['b'], 'extra.txt')]
+      await wrapper.get('main').trigger('drop', { dataTransfer: { files } })
+      await click('导入')
+      expect(search().element.value).toBe(remaining)
+      expect(selectedName()).toBe(files[0].name)
+      expect(row(files[1].name).exists()).toBe(true)
+      expect(scrolled).toHaveLength(1)
+      expect(scrolled[0]).toBe(row(files[0].name).element)
+    })
+
+    it('取消导入、忽略右键文件及后续轮询都不改变筛选或把焦点移到列表', async () => {
+      system.pendingFile = '/home/notes.txt'
+      await openDesk()
+      await search().setValue('收件箱')
+      const scrolled = trackRows()
+      await click('忽略')
+      const files = [new File(['a'], 'extra.txt')]
+      await wrapper.get('main').trigger('drop', { dataTransfer: { files } })
+      await click('取消', dialog('导入文件'))
+      search().element.focus()
+      state.settings.resources.reverse()
+      await poll()
+      expect(search().element.value).toBe('收件箱')
+      expect(document.activeElement).toBe(search().element)
+      expect(scrolled).toHaveLength(0)
+      expect(requests('save')).toHaveLength(0)
+    })
   })
 
   it('右键菜单传来的文件必须先手动添加，不能自动保存或启动', async () => {

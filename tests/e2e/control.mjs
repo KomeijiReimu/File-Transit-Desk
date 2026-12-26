@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
-import { join, sep } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { guardLoopback } from './desktop.mjs'
 import { accessPassword } from './visitor.mjs'
 
@@ -189,6 +189,7 @@ export async function confirmImportCopy(desk, item) {
   const { page, api, outbox } = desk
   const form = dialog(page, '导入文件')
   await form.getByRole('listitem').filter({ hasText: item.name }).waitFor()
+  await form.getByText(/共享的是副本/).waitFor()
   const before = new Set(await readdir(outbox).catch(error => {
     if (error.code === 'ENOENT') return []
     throw error
@@ -219,7 +220,20 @@ export async function confirmImportCopy(desk, item) {
 export async function checkUndoAddition(desk, path, item) {
   const { page } = desk
   const previous = desk.state.settings.resources
-  const added = await setResource(desk, { name: item.name, path, file: true })
+  const search = page.getByRole('searchbox', { name: '搜索名称或路径' })
+  await search.fill('未匹配的共享名称')
+  await page.getByText('没有找到匹配的共享内容', { exact: true }).waitFor()
+  // Keep the redundant segment in the actual submitted path. The controller
+  // stores a canonical path; the UI must locate that row, not a lookalike.
+  const inputPath = `${dirname(path)}${sep}.${sep}${item.name}`
+  assert.notEqual(inputPath, path)
+  const [response, added] = await Promise.all([
+    page.waitForResponse(`${desk.api}/save`),
+    setResource(desk, { name: item.name, path, inputPath, file: true }),
+  ])
+  assert(response.request().postDataJSON().resources.some(entry => !entry.id && entry.path === inputPath))
+  assert.deepEqual((await response.json()).added, [{ inputPath, path, id: added.id }])
+  assert.equal(await search.inputValue(), '')
   await page.locator('#hd-undo-impact').filter({ hasText: '不删除本机文件' }).waitFor()
   const state = await transition(desk, 'save', button(page, '撤销添加'), next =>
     !next.running && next.settings.resources.every(entry => entry.id !== added.id))
@@ -243,7 +257,7 @@ export async function pauseVisitorResource(desk, target) {
   assert.equal(await button(row, '生成收件链接').count(), 0)
 }
 
-export async function setResource(desk, { path, name, file = false, download = false, upload = !file, edit = false }) {
+export async function setResource(desk, { path, inputPath = path, name, file = false, download = false, upload = !file, edit = false }) {
   const { page } = desk
   const row = resource(page, name)
   const editing = edit && await row.count() === 1
@@ -258,7 +272,11 @@ export async function setResource(desk, { path, name, file = false, download = f
     await form.getByRole('alert').waitFor()
     assert(await apply.isDisabled())
   }
-  await field.fill(path)
+  await field.fill(inputPath)
+  if (file && !editing) {
+    await form.getByText(/直接共享所选文件供下载，不另存副本/).waitFor()
+    assert.equal(await field.getAttribute('aria-describedby'), 'hd-file-hint')
+  }
   await form.getByLabel('显示名称').fill(name)
   if (!file) {
     await form.getByLabel('允许浏览和下载').setChecked(download)
