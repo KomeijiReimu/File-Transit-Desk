@@ -568,6 +568,8 @@ def check_no_auth_setup(page):
 
 
 def capture_first_location(page, origin, dialog, output, evidence):
+    from PIL import Image, ImageDraw
+
     # Only this fresh, isolated setup dialog. Never export storage paths or a
     # surrounding desktop; first-run.png separately records the resulting home.
     paths = dialog.locator('.hd-choice span > small')
@@ -588,9 +590,39 @@ def capture_first_location(page, origin, dialog, output, evidence):
             r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight && !button.disabled &&
             button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
     }'''), 'Unexpected first-screen text or layout on storage selection.')
-    dialog.screenshot(path=output / 'first-location.png', animations='disabled', timeout=5000,
-                      mask=[paths], mask_color='#737373')
-    evidence['firstLocation'] = {'portableSelected': True, 'pathsMasked': 2, 'continueHit': True}
+    # Playwright's overlay mask can sit *behind* a modal dialog in WebView2.
+    # Keep the original layout, but never write the unredacted frame to disk.
+    def geometry():
+        return dialog.evaluate('''panel => {
+            const box = panel.getBoundingClientRect();
+            const paths = [...panel.querySelectorAll('.hd-choice span > small')].map(node => {
+                const r = node.getBoundingClientRect();
+                return [Math.floor(r.left - box.left) - 2, Math.floor(r.top - box.top) - 2,
+                        Math.ceil(r.right - box.left) + 2, Math.ceil(r.bottom - box.top) + 2];
+            });
+            return [box.width, box.height, paths];
+        }''')
+
+    width, height, boxes = geometry()
+    frame = dialog.screenshot(animations='disabled', scale='css', timeout=5000,
+                              style='dialog[open] .hd-choice span > small { visibility: hidden !important; }')
+    image = Image.open(io.BytesIO(frame)).convert('RGB')
+    require(geometry() == [width, height, boxes] and abs(image.width - width) <= 2
+            and abs(image.height - height) <= 2 and len(boxes) == 2 and boxes[0][3] < boxes[1][1],
+            'Storage selection moved during capture.')
+    draw = ImageDraw.Draw(image)
+    for left, top, right, bottom in boxes:
+        require(0 <= left < right <= image.width and 0 <= top < bottom <= image.height
+                and right - left >= 40 and bottom - top >= 12, 'Invalid storage path rectangle.')
+        draw.rectangle((left, top, right - 1, bottom - 1), fill='#737373')
+    redacted = io.BytesIO()
+    image.save(redacted, format='PNG')
+    with Image.open(redacted) as saved:
+        require(all(saved.crop(box).getextrema() == ((115, 115),) * 3 for box in boxes),
+                'Storage paths not fully masked.')
+    (output / 'first-location.png').write_bytes(redacted.getvalue())
+    evidence['firstLocation'] = {'portableSelected': True, 'pathsMasked': len(boxes),
+                                 'maskPixelsVerified': True, 'continueHit': True}
 
 
 def check_storage_move(page, origin, source, destination, marker, evidence):

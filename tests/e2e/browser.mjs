@@ -78,6 +78,12 @@ async function shot(page, name, { fullPage = true } = {}) {
   if (!demo) mask.push(page.locator('img[alt*=二维码], .qr, [id*=qr i], [class*=qr i], canvas:not(.ft-optics canvas), .service-address-card, #picker-address-input, .hd-item-copy [title]'))
   await page.screenshot({
     path: join(output, `${name}-${width}x${height}-${scheme}.png`), fullPage,
+    // A native modal is above Playwright's mask overlay. Cover test-machine
+    // paths within the dialog itself, preserving the original line breaks.
+    style: `.host-desk .hd-path, .host-desk [aria-label="待分享文件"] p, dialog .hd-path {
+      color: transparent !important; -webkit-text-fill-color: transparent !important;
+      text-shadow: none !important; background: #737373 !important;
+    }`,
     animations: demo ? 'allow' : 'disabled', caret: 'hide', mask,
   })
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
