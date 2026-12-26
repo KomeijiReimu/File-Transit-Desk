@@ -18,8 +18,9 @@ import (
 )
 
 type downloadLeaseRequest struct {
-	DirID string `json:"dirId"`
-	Path  string `json:"path"`
+	DirID           string `json:"dirId"`
+	Path            string `json:"path"`
+	ResourceVersion string `json:"resourceVersion"`
 }
 
 type downloadLeaseResponse struct {
@@ -70,6 +71,16 @@ func (s *Server) createDownloadLease(c *fiber.Ctx) error {
 	if !dir.AllowDownload {
 		return fiber.ErrForbidden
 	}
+	// A selection can outlive the resource it was made on. Legacy clients
+	// omit the version; never use a stale selection to sign a replacement.
+	changed := func() error {
+		return newCodedAPIError(409, "resource_version_changed", "共享位置或权限已更改，请刷新后重新选择文件。")
+	}
+	if in.ResourceVersion != "" {
+		if fp := s.checkedResourceFingerprint(dir); fp == "" || resourceVersion(fp) != in.ResourceVersion {
+			return changed()
+		}
+	}
 	// 下载不直接暴露长期会话 URL，而是先把当前文件状态绑定到短期票据。
 	full, safePath, info, err := s.resolveDownloadFile(dir, in.Path)
 	if err != nil {
@@ -79,11 +90,14 @@ func (s *Server) createDownloadLease(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	full, info, err = s.revalidateDownloadFile(dir, safePath, checkedInfo)
+	_, info, err = s.revalidateDownloadFile(dir, safePath, checkedInfo)
 	if err != nil {
 		return err
 	}
-	_ = full
+	fingerprint := s.checkedResourceFingerprint(dir)
+	if fingerprint == "" || in.ResourceVersion != "" && resourceVersion(fingerprint) != in.ResourceVersion {
+		return changed()
+	}
 	lease, plain, err := s.createLeaseRecord(c, dir, nil, store.DownloadLease{
 		Source:              "session",
 		SessionID:           sql.NullString{String: sessionID, Valid: true},
@@ -93,7 +107,7 @@ func (s *Server) createDownloadLease(c *fiber.Ctx) error {
 		FileSize:            info.Size(),
 		FileMtime:           normalizedFileMtime(info),
 		FileSHA256:          fileSHA256,
-		ResourceFingerprint: resourceAuthorizationFingerprint(dir),
+		ResourceFingerprint: fingerprint,
 	})
 	if err != nil {
 		return s.creationStoreError(c, err)
