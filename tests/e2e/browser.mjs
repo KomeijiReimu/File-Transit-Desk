@@ -1164,15 +1164,8 @@ async function sendPublicFile(page, directory, item) {
   assert.deepEqual(await readFile(join(directory, item.name)), item.buffer)
 }
 
-// Let the real server commit a link but withhold its reply. The panel must
-// not repeat the POST, lose the original page or invent a usable URL.
-async function missingShareReply(admin, service) {
-  const name = 'receipt-check.txt'
-  await writeFile(join(service.shared, name), 'Isolated share fixture')
-  await admin.goto(`${service.origin}/files?dirId=${encodeURIComponent(service.dirId)}`)
-  await button(admin.locator('tr').filter({ hasText: name }), '分享').click()
-  const panel = admin.locator('.file-share-panel')
-  await panel.locator('select').selectOption(service.origin)
+// Commit on the real server, then withhold the reply. Neither UI may retry the POST.
+async function withMissingShareReply(admin, service, check) {
   const endpoint = `${service.origin}/api/tokens`
   let posts = 0, committed = false
   const loseReply = async route => {
@@ -1186,9 +1179,24 @@ async function missingShareReply(admin, service) {
   }
   await admin.route(endpoint, loseReply)
   try {
+    await check()
+    assert(committed)
+    assert.equal(posts, 1)
+  } finally {
+    await admin.unroute(endpoint, loseReply)
+  }
+}
+
+async function missingShareReply(admin, service) {
+  const name = 'receipt-check.txt'
+  await writeFile(join(service.shared, name), 'Isolated share fixture')
+  await admin.goto(`${service.origin}/files?dirId=${encodeURIComponent(service.dirId)}`)
+  await button(admin.locator('tr').filter({ hasText: name }), '分享').click()
+  const panel = admin.locator('.file-share-panel')
+  await panel.locator('select').selectOption(service.origin)
+  await withMissingShareReply(admin, service, async () => {
     await panel.locator('button[type=submit]').click()
     await panel.getByRole('alert').filter({ hasText: /无法确认.*receipt-check\.txt/ }).waitFor()
-    assert(committed)
     assert.equal(await panel.locator('input[readonly]').count(), 0)
     const [records] = await Promise.all([
       admin.context().waitForEvent('page'), link(panel, '查看分享记录').click(),
@@ -1200,51 +1208,88 @@ async function missingShareReply(admin, service) {
       assert.equal(await matches.count(), 1)
       assert.equal(await records.evaluate(() => window.opener === null), true)
       assert(await panel.isVisible())
-      assert.equal(posts, 1)
     } finally {
       await records.close()
     }
-  } finally {
-    await admin.unroute(endpoint, loseReply)
-  }
+  })
 }
 
 async function shareReceipt(browser, admin, service) {
-  // The preceding lost-reply fixture left an active link for this exact file.
-  const name = 'receipt-check.txt'
+  // Create both through the UI so we can actually download from the other
+  // address after revocation, not just trust that the list still says valid.
+  const name = 'receipt-pair.txt'
+  const bytes = Buffer.from('Two links to the same file')
+  await writeFile(join(service.shared, name), bytes, { flag: 'wx' })
   const query = new URLSearchParams({ type: 'download', dirId: service.dirId, path: name })
   await admin.goto(`${service.origin}/tokens?${query}`)
   const rows = admin.locator('.tokens-table tbody tr').filter({ hasText: name })
+  const created = admin.locator('.created-link')
+  const linkInput = created.getByLabel('分享链接', { exact: true })
+  await button(admin, '生成链接').click()
   await text(rows, '可用').waitFor()
   assert.equal(await rows.count(), 1)
+  const other = new URL(await linkInput.inputValue())
+  assert(other.origin === service.origin && /^\/share\/[^/]+$/.test(other.pathname))
   await button(admin, '生成链接').click()
+  await rows.nth(1).waitFor()
   const current = rows.filter({ hasText: '本次创建' })
   await current.waitFor()
   assert.equal(await rows.count(), 2)
-  const created = admin.locator('.created-link')
-  const address = new URL(await created.getByLabel('分享链接', { exact: true }).inputValue())
+  assert.equal(await admin.locator('.tokens-table tbody tr.is-receipt').count(), 1)
+  const address = new URL(await linkInput.inputValue())
   assert(address.origin === service.origin && /^\/share\/[^/]+$/.test(address.pathname))
+  assert(address.href !== other.href)
   await admin.locator('input[aria-describedby~="token-path-help"]').fill('note.txt')
   await text(created, `下载链接已创建：收件箱 · ${name}`).waitFor()
   await shot(admin, 'share-receipt')
+  const previous = rows.filter({ hasText: '上次创建' })
+  await withMissingShareReply(admin, service, async () => {
+    await button(admin, '生成链接').click()
+    await admin.getByRole('alert').filter({ hasText: /无法确认.*note\.txt/ }).waitFor()
+    await text(admin.locator('.tokens-table tbody tr').filter({ hasText: 'note.txt' }), '可用').waitFor()
+    await text(created, `上次创建的下载链接：收件箱 · ${name}`).waitFor()
+    await previous.waitFor()
+    assert(await previous.evaluate(row => row.classList.contains('is-receipt')))
+    assert.equal(await current.count(), 0)
+    assert(await button(admin, '等待核对').isDisabled())
+    assert(await linkInput.inputValue() === address.href)
+    await shot(admin, 'share-previous-receipt')
+    // Copy in the unresolved state, before dismissing the warning. Compare in
+    // memory only: an assertion error must not put the link in the run log.
+    await admin.bringToFront()
+    await admin.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: service.origin })
+    try {
+      await button(created, '复制链接').click()
+      await button(created, '已复制').waitFor()
+      assert(await admin.evaluate(async expected => await navigator.clipboard.readText() === expected, address.href))
+    } finally {
+      await admin.context().clearPermissions()
+    }
+    await button(admin, '已了解，返回表单').click()
+  })
   const visitor = await newPage(browser, phone)
   try {
     await visitor.goto(address.href)
     await visitor.getByRole('heading', { name, exact: true }).waitFor()
     await button(visitor, '下载文件').waitFor()
-    await button(current, '撤销').click()
+    await button(previous, '撤销').click()
     const confirm = dialog(admin, '撤销此分享链接？')
-    await confirm.getByText(/这是本次创建的链接/).waitFor()
+    await confirm.getByText(/这是上次创建的链接/).waitFor()
     await text(confirm, `下载 · 收件箱 · ${name}`).waitFor()
     await button(confirm, '确认撤销').click()
     await created.waitFor({ state: 'detached' })
     await text(rows, '已撤销').waitFor()
-    assert.equal(await current.count(), 0)
+    assert.equal(await previous.count(), 0)
+    assert.equal(await admin.locator('.tokens-table tbody tr.is-receipt').count(), 0)
     assert.equal(await text(rows, '可用').count(), 1)
     await visitor.reload()
     await text(visitor, '该分享链接已被撤销。').waitFor()
     assert.equal(await button(visitor, '下载文件').count(), 0)
-    report.at(-1).shareReceipt = { targetPreserved: true, revokedOnPhone: true, otherLinkStillListedAsValid: true }
+    await visitor.goto(other.href)
+    const [download] = await Promise.all([visitor.waitForEvent('download'), tap(button(visitor, '下载文件'))])
+    assert.deepEqual(await readFile(await download.path()), bytes)
+    report.at(-1).shareReceipt = { targetPreserved: true, previousAfterLostReply: true, copiedBeforeDismissal: true, revokedOnPhone: true,
+      otherLinkStillListedAsValid: true, otherDownloadMatchedBytes: bytes.length }
   } finally {
     await visitor.close()
   }

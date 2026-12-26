@@ -29,7 +29,8 @@ const lastSuccessfulAt = ref<Date | null>(null)
 const dataStale = ref(false)
 const error = ref('')
 const uncertainTarget = ref('')
-const receipt = ref<{ id?: TokenInfo['id']; token: string; target: string }>()
+const receipt = ref<{ id?: TokenInfo['id']; token: string; purpose: string; target: string; previous: boolean }>()
+const receiptLabel = computed(() => receipt.value?.previous ? '上次创建' : '本次创建')
 const createdToken = computed(() => receipt.value?.token || '')
 const createdLink = computed(() => createdToken.value ? buildShareUrl(createdToken.value) : '')
 const createdPath = computed(() => createdToken.value ? buildSharePath(createdToken.value) : '')
@@ -109,8 +110,8 @@ function unidentifiedReceipt(token: TokenInfo) {
 
 function receiptNotice(token: TokenInfo | null) {
   if (!token) return ''
-  if (matchesReceipt(token)) return '这是本次创建的链接。'
-  if (unidentifiedReceipt(token)) return '无法确认这条记录是否对应刚创建的链接。继续后将不再显示刚创建的链接，如需保留，请先取消并复制。'
+  if (matchesReceipt(token)) return `这是${receiptLabel.value}的链接。`
+  if (unidentifiedReceipt(token)) return '无法确认这条记录是否对应表单中的链接。继续后将不再显示该链接，如需保留，请先取消并复制。'
   return ''
 }
 
@@ -296,20 +297,21 @@ async function createToken() {
     if (!(await validateForm()) || !active()) return
     const payload = { ...form, path: selectedDirIsFile.value ? '' : form.path }
     const target = `${selectedDir.value?.label || selectedDir.value?.name || form.dirId} · ${payload.path || '/'}`
+    // 列表无法取回明文。只有拿到新链接才替换旧回执，核对后也不能把旧链接标成新建结果。
+    if (receipt.value) receipt.value.previous = true
     const result = await createShare(payload)
     if (!active()) return
     if (result.status === 'rejected') {
       error.value = result.message
       return
     }
-    // 列表不能取回明文。下一次创建明确被拒绝时，上一条回执仍然有效。
-    clearReceipt()
     if (result.status === 'uncertain') {
       // 刷新只供人工核对；同一路径可以有多条分享，不能据此判断这次创建是否成功。
       uncertainTarget.value = target
     } else {
+      clearCopyFeedback()
       const purpose = payload.type === 'download' ? '下载' : '收件'
-      receipt.value = { id: result.id, token: result.token, target: `${purpose}链接已创建：${target}` }
+      receipt.value = { id: result.id, token: result.token, purpose, target, previous: false }
     }
     await load()
   } finally {
@@ -491,11 +493,11 @@ onBeforeUnmount(() => {
         </template>
 
         <div v-if="receipt" class="created-link">
-          <strong id="created-target" role="status">{{ receipt.target }}</strong>
+          <strong id="created-target" role="status">{{ receipt.previous ? `上次创建的${receipt.purpose}链接` : `${receipt.purpose}链接已创建` }}：{{ receipt.target }}</strong>
           <small>链接只在此次创建后显示，请及时复制保存。</small>
           <div class="share-link-row">
             <span id="created-link-label">分享链接</span>
-            <input class="share-link-input" :value="createdLink" readonly aria-label="分享链接" :aria-describedby="primaryLocalOnly ? 'created-local-address' : undefined" @focus="selectReadonlyText" />
+            <input class="share-link-input" :value="createdLink" readonly aria-label="分享链接" :aria-describedby="primaryLocalOnly ? 'created-target created-local-address' : 'created-target'" @focus="selectReadonlyText" />
             <button class="mini-btn" type="button" :aria-describedby="primaryLocalOnly ? 'created-target created-link-label created-local-address' : 'created-target created-link-label'" @click="copyValue(createdLink, 'link-ok')">{{ copyState === 'link-ok' ? '已复制' : '复制链接' }}</button>
             <span v-if="primaryLocalOnly" id="created-local-address">这个地址只能在本机打开。</span>
           </div>
@@ -537,9 +539,9 @@ onBeforeUnmount(() => {
       <table class="data-table tokens-table">
         <thead><tr><th scope="col">类型</th><th scope="col">文件位置</th><th scope="col">使用</th><th scope="col">到期</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
         <tbody>
-          <tr v-for="(token, index) in tokens" :key="token.id">
+          <tr v-for="(token, index) in tokens" :key="token.id" :class="{ 'is-receipt': matchesReceipt(token) }">
             <td data-label="类型"><span class="pill">{{ tokenType(token) === 'upload' ? '上传' : '下载' }}</span></td>
-            <td :id="`token-target-${index}`" data-label="文件位置">{{ locationName(token) }}<br /><small>{{ token.path || '/' }}</small><span v-if="matchesReceipt(token)" class="pill">本次创建</span></td>
+            <td :id="`token-target-${index}`" data-label="文件位置">{{ locationName(token) }}<br /><small>{{ token.path || '/' }}</small><span v-if="matchesReceipt(token)" class="pill">{{ receiptLabel }}</span></td>
             <td data-label="使用">{{ token.uses ?? token.used ?? 0 }}{{ token.maxUses && token.maxUses > 0 ? ` / ${token.maxUses}` : ' 次 · 不限' }}</td>
             <td data-label="到期">{{ formatDate(token.expiresAt) }}</td>
             <td data-label="状态">

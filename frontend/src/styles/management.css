@@ -97,6 +97,9 @@
 .tokens-table th:nth-child(4) { width: 180px; }
 .tokens-table th:nth-child(5) { width: 99px; }
 .tokens-table th:nth-child(6) { width: 258px; }
+.tokens-table tbody tr.is-receipt { background: var(--accent-soft); }
+.tokens-table tbody tr.is-receipt:hover { background: color-mix(in srgb, var(--accent-soft) 70%, var(--accent-line)); }
+.tokens-table tr.is-receipt td:nth-child(2) .pill { color: var(--accent-text); }
 .filter-bar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, 220px) auto; align-items: end; gap: 14px; padding: var(--pad); }
 .filter-scope-note { grid-column: 1 / -1; color: var(--muted); font-size: .84rem; }
 .pagination-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px var(--pad); color: var(--muted); border-top: 1px solid var(--line); font-size: .9rem; }
