@@ -32,7 +32,7 @@ private fun DeskState.importNotice(compact: Boolean = false): String? {
     }
 }
 
-internal data class TransferNotice(val title: String, val text: String)
+internal data class TransferNotice(val title: String, val text: String, val canStop: Boolean)
 
 internal fun DeskState.transferNotice(): TransferNotice {
     val address = addresses.firstOrNull { it.isNotBlank() }
@@ -48,20 +48,21 @@ internal fun DeskState.transferNotice(): TransferNotice {
         active == 0 -> access
         else -> "$access · $active 项传输中"
     }
-    return TransferNotice(importNotice() ?: TITLE, status)
+    return TransferNotice(importNotice() ?: TITLE, status, canStop = running && !stopping && !waitingForTransfers)
 }
 
 internal data class TransferTileInfo(val state: Int, val label: String, val subtitle: String?, val description: String)
 
 internal fun DeskState.transferTileInfo(hasSubtitle: Boolean): TransferTileInfo {
     val state = when {
-        !ready || stopping || busy || (!running && importing) -> Tile.STATE_UNAVAILABLE
+        !ready || stopping || waitingForTransfers || busy || (!running && importing) -> Tile.STATE_UNAVAILABLE
         running -> Tile.STATE_ACTIVE
         else -> Tile.STATE_INACTIVE
     }
     val notice = importNotice(compact = true)
     val short = when {
         starting -> "正在开启"
+        waitingForTransfers -> "等待传输完成"
         stopping -> "正在停止"
         !ready -> "状态未知"
         notice != null -> notice
@@ -70,7 +71,7 @@ internal fun DeskState.transferTileInfo(hasSubtitle: Boolean): TransferTileInfo 
         host.isBlank() -> "请连接 Wi-Fi"
         else -> "轻触开启"
     }
-    val label = if (!hasSubtitle && notice != null) short else TITLE
+    val label = if (!hasSubtitle && (notice != null || waitingForTransfers || stopping)) short else TITLE
     return TransferTileInfo(state, label, short.takeIf { hasSubtitle }, "$TITLE，${importNotice() ?: short}")
 }
 
@@ -106,7 +107,7 @@ class TransferService : Service() {
         val port = intent.getIntExtra("port", 0)
         try {
             notifications.createNotificationChannel(NotificationChannel(CHANNEL, "传输服务", NotificationManager.IMPORTANCE_LOW))
-            val initial = notification(TransferNotice(TITLE, "正在开启共享…"))
+            val initial = notification(TransferNotice(TITLE, "正在开启共享…", canStop = true))
             if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIFICATION, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
@@ -123,7 +124,7 @@ class TransferService : Service() {
             // neither post new notifications nor reset the polling deadline.
             val notices = launch {
                 desk.state.map { state ->
-                    if (state.serviceId == id && state.ready && (state.running || state.draining)) state.transferNotice() else null
+                    if (state.serviceId == id && state.ready && (state.running || state.stopping)) state.transferNotice() else null
                 }.distinctUntilChanged().collect { notice ->
                     if (notice != null) runCatching { notifications.notify(NOTIFICATION, notification(notice)) }
                 }
@@ -144,10 +145,7 @@ class TransferService : Service() {
 
     private fun notification(notice: TransferNotice): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), FLAGS)
-        // PendingIntent identity excludes extras. Scope Stop by action so an old
-        // notification can never be retargeted by FLAG_UPDATE_CURRENT.
-        val stop = PendingIntent.getService(this, 1, Intent(this, TransferService::class.java).setAction("$STOP.$owner"), FLAGS)
-        return Notification.Builder(this, CHANNEL)
+        val builder = Notification.Builder(this, CHANNEL)
             .apply {
                 if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             }
@@ -159,8 +157,12 @@ class TransferService : Service() {
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "停止共享", stop).build())
-            .build()
+        if (notice.canStop) {
+            // Scope Stop by action: FLAG_UPDATE_CURRENT must not retarget an old notification.
+            val stop = PendingIntent.getService(this, 1, Intent(this, TransferService::class.java).setAction("$STOP.$owner"), FLAGS)
+            builder.addAction(Notification.Action.Builder(null, "停止共享", stop).build())
+        }
+        return builder.build()
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {

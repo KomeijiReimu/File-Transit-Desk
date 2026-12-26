@@ -799,9 +799,22 @@ class QuickTransferTest {
 
     private fun cancelDuringDrain() {
         step(Phase.DRAIN) {
-            await { state.let { s -> s.waitingForTransfers && s.draining && !s.busy && s.transfers.any { it.fileName == pausedName && it.canCancel } } }
+            await {
+                val s = state
+                if (!s.waitingForTransfers || !s.draining || s.busy || s.active != 1 ||
+                    s.transfers.none { it.fileName == pausedName && it.canCancel }) return@await false
+                val notice = foreground ?: return@await false
+                notice.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() == "正在等待 1 项传输完成" &&
+                    notice.actions.isNullOrEmpty() && notice.contentIntent != null
+            }
+            // Verify the existing activity destination without sending the intent
+            // or creating a second Activity over the controlled upload.
+            val open = PendingIntent.getActivity(app, 0, Intent(app, MainActivity::class.java),
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
+            check(checkNotNull(foreground?.contentIntent) == open)
             check(!state.running && !state.canStart && !state.canImport && state.serviceId != null)
             ui.onNodeWithText("正在等待传输完成").assertIsDisplayed()
+            ui.onNodeWithText("立即停止").assertIsEnabled()
             ui.onAllNodes(hasText("停止共享") and isEnabled()).assertCountEquals(0)
             ui.onAllNodes(hasText("生成收件链接") and isEnabled()).assertCountEquals(0)
             ui.onNodeWithContentDescription("取消上传：$pausedName").assertIsEnabled().performClick()
@@ -873,7 +886,7 @@ class QuickTransferTest {
         check(lan.copy(networkHint = "未连接").copyAccessHint.contains("确认地址后开启共享"))
         val copying = preparing.copy(importProgress = task.copy(phase = ImportPhase.Copying, name = "private.txt", bytes = 4096L))
         val warning = "停止共享时会尝试取消当前导入"
-        check(preparing.transferNotice() == TransferNotice(warning, "仅本机可访问 · $base · 1 项传输中"))
+        check(preparing.transferNotice() == TransferNotice(warning, "仅本机可访问 · $base · 1 项传输中", canStop = true))
         check(copying.transferNotice() == preparing.transferNotice())
         check(copying.copy(importProgress = null).transferNotice().title == "文件传输台")
         for (hasSubtitle in listOf(false, true)) {
@@ -905,8 +918,19 @@ class QuickTransferTest {
         check(!moving.copy(running = false, serviceId = null).sameImportTarget(target))
         val draining = running.copy(running = false, draining = true).releaseIfStopped("old")
         check(draining.serviceId == "old" && draining.canCancelUploads && !draining.canStart)
-        check(draining.copy(active = 1).transferNotice().text == "正在停止共享 · 1 项传输未结束")
-        check(draining.copy(active = 1, waitingForTransfers = true).transferNotice().text == "正在等待 1 项传输完成")
+        val cleanup = draining.copy(active = 1)
+        val waiting = cleanup.copy(waitingForTransfers = true)
+        check(cleanup.transferNotice() == TransferNotice("文件传输台", "正在停止共享 · 1 项传输未结束", canStop = false))
+        check(waiting.transferNotice() == TransferNotice("文件传输台", "正在等待 1 项传输完成", canStop = false))
+        check(draining.transferNotice() == TransferNotice("文件传输台", "正在停止共享…", canStop = false))
+        val releasing = draining.copy(draining = false)
+        check(releasing.stopping && !releasing.transferNotice().canStop)
+        for ((snapshot, status) in listOf(waiting to "等待传输完成", cleanup to "正在停止", releasing to "正在停止")) {
+            val tile = snapshot.transferTileInfo(true)
+            check(tile.state == android.service.quicksettings.Tile.STATE_UNAVAILABLE)
+            check(tile.label == "文件传输台" && tile.subtitle == status && tile.description == "文件传输台，$status")
+            check(snapshot.transferTileInfo(false) == tile.copy(label = status, subtitle = null))
+        }
         val stopped = draining.copy(draining = false).releaseIfStopped("old")
         check(stopped.serviceId == null && stopped.canStart)
         val next = stopped.copy(serviceId = "next", starting = true)
