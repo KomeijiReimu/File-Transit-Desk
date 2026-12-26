@@ -22,6 +22,7 @@ let stage = 'setup', context, desktop, sender
 try {
   stage = 'dependencies'
   for (const bin of ['/usr/bin/xdg-open', '/usr/bin/google-chrome']) await access(bin, constants.X_OK)
+  await mkdir('artifacts', { recursive: true })
   await mkdir(data)
   // Select the generic xdg-open BROWSER route for this app only. Restore the
   // display in the launcher and forward the single argument to our own profile.
