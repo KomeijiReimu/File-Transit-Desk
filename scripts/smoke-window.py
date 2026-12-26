@@ -1119,10 +1119,152 @@ def check_inbox(proc, page, origin, data, state, output, evidence):
         print('Inbox reveal:', json.dumps(result), flush=True)
 
 
+# The DOM File placeholder and a FileSystemHandle are different WebView2
+# transports. Observe each independently, without changing the app's drop action.
+WATCH_DIRECTORY = r'''() => {
+  const host = window.chrome?.webview
+  function send(probe, object) {
+    if (!object) return {stage: 'missing'}
+    if (!host?.postMessageWithAdditionalObjects) return {stage: 'unavailable'}
+    return new Promise(resolve => {
+      function finish(result) {
+        clearTimeout(timer)
+        host.removeEventListener('message', receive)
+        resolve(result)
+      }
+      function receive(event) {
+        if (event.data?.probe === probe) finish(event.data)
+      }
+      const timer = setTimeout(() => finish({stage: 'no-reply'}), 3000)
+      host.addEventListener('message', receive)
+      try { host.postMessageWithAdditionalObjects(`ftd-test:${probe}`, [object]) }
+      catch { finish({stage: 'send-rejected'}) }
+    })
+  }
+  const result = {input: 'no-drop'}
+  window.addEventListener('drop', async event => {
+    const items = Array.from(event.dataTransfer?.items ?? []).filter(item => item.kind === 'file')
+    if (!event.isTrusted) { result.input = 'untrusted'; return }
+    if (items.length !== 1) { result.input = 'item-count'; return }
+    const item = items[0]
+    let entry
+    try { entry = item.webkitGetAsEntry?.() } catch { result.input = 'entry-rejected'; return }
+    if (!entry?.isDirectory) { result.input = entry?.isFile ? 'file-entry' : 'no-entry'; return }
+    result.input = 'directory'
+    // Both objects must be requested in the synchronous drop callback.
+    let handle
+    try { handle = item.getAsFileSystemHandle?.() } catch { result.handle = {stage: 'get-rejected'} }
+    let pending
+    try { pending = send('directory-file', item.getAsFile()) }
+    catch { pending = {stage: 'get-rejected'} }
+    try {
+      const object = await handle
+      result.handle ??= object?.kind === 'directory'
+        ? await send('directory-handle', object) : {stage: 'missing'}
+    } catch { result.handle = {stage: 'get-rejected'} }
+    result.file = await pending
+    result.done = true
+  }, {capture: true, once: true})
+  return result
+}'''
+
+
+def check_directory_drop(page, origin, data, resources, output, evidence):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    # CDP-generated drag in the ordinary windowed controller, not physical OLE input.
+    session = page.context.new_cdp_session(page)
+    result = evidence['directoryDrop'] = {'input': 'CDP Input.dispatchDragEvent', 'samples': [], 'matchedBoth': []}
+    outbox = data / 'outbox'
+    # A fresh controller creates the outbox lazily on the first file import.
+    require(data.resolve(strict=True) == data and not os.path.lexists(outbox), 'Expected no prior outbox.')
+    writes = []
+
+    def observe(request):
+        if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            writes.append(True)
+
+    page.on('request', observe)
+    try:
+        result['runtime'] = page.context.browser.version
+        for empty in (True, False):
+            directory = data.parent / ('空文件夹' if empty else '行程 资料')
+            directory.mkdir()
+            if not empty:
+                with (directory / 'sample.txt').open('x', encoding='ascii') as f:
+                    f.write('Disposable folder drop check.')
+            target = page.locator('.hd-dropzone')
+            target.scroll_into_view_if_needed(timeout=5000)
+            point = target.evaluate('''el => {
+                const r = el.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2
+                return el.contains(document.elementFromPoint(x,y)) ? {x,y} : null
+            }''')
+            require(point, 'Directory drop target not reachable.')
+            sample = {'empty': empty, 'entry': 'dispatch', 'manualFallback': False}
+            result['samples'].append(sample)
+            probe = page.evaluate_handle(WATCH_DIRECTORY)
+            try:
+                for action in ('dragEnter', 'dragOver', 'drop'):
+                    session.send('Input.dispatchDragEvent', dict(point, type=action, data={
+                        'items': [], 'files': [str(directory)], 'dragOperationsMask': 1,
+                    }))
+                try:
+                    page.wait_for_function("p => p.input !== 'no-drop'", arg=probe, timeout=3000)
+                except PlaywrightTimeout:
+                    # Record a missing event separately from an unsupported object.
+                    pass
+                sample['entry'] = probe.evaluate('p => p.input')
+                if sample['entry'] != 'directory':
+                    # A File-only CDP injection cannot establish support for an
+                    # Explorer directory. Never accept a file-import dialog here.
+                    print('::warning::CDP did not provide a trusted directory entry; path transport not exercised.')
+                    break
+                page.wait_for_function('p => p.done', arg=probe, timeout=10000)
+                value = probe.json_value()
+            finally:
+                probe.dispose()
+            for key in ('file', 'handle'):
+                reply = value[key]
+                stage = reply['stage']
+                require(stage in ('ok', 'args2', 'objects', 'count', 'item', 'file', 'handle', 'kind', 'path',
+                                  'missing', 'unavailable', 'send-rejected', 'get-rejected', 'no-reply'),
+                        'Unexpected directory transport stage.')
+                if stage == 'ok':
+                    require(Path(reply['path']) == directory, 'Directory probe returned a different path.')
+                else:
+                    require('path' not in reply, 'Unexpected path on failed directory probe.')
+                sample[key] = 'path-matched' if stage == 'ok' else stage
+            form = page.get_by_role('dialog', name='添加共享内容', exact=True)
+            form.wait_for(state='visible', timeout=5000)
+            require(form.locator('#hd-folder-hint').is_visible() and not form.locator('#hd-path').input_value()
+                    and form.get_by_role('button', name='应用', exact=True).is_disabled(), 'Unsafe folder fallback.')
+            sample['manualFallback'] = True
+            form.get_by_role('button', name='取消', exact=True).click(timeout=5000)
+            form.wait_for(state='hidden', timeout=5000)
+        with page.expect_response(origin + '/control/api/state', timeout=15000) as poll:
+            pass
+        require(poll.value.ok and poll.value.json()['settings']['resources'] == resources,
+                'Shared items changed during the directory probe.')
+        require(not page.get_by_role('dialog', name='导入文件', exact=True).count(),
+                'Directory drop unexpectedly offered a file import.')
+        require(not writes and not os.path.lexists(outbox), 'Unexpected write request or outbox creation during directory probe.')
+        result['resourcesUnchanged'] = result['outboxEmpty'] = result['noPageWriteRequests'] = True
+        for key in ('file', 'handle'):
+            if len(result['samples']) == 2 and all(s.get(key) == 'path-matched' for s in result['samples']):
+                result['matchedBoth'].append(key)
+        if not result['matchedBoth']:
+            print('::warning::Directory path transport not verified on both samples; retain the manual picker.')
+    finally:
+        page.remove_listener('request', observe)
+        session.detach()
+        (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
+        print('Directory drop probe:', json.dumps(result), flush=True)
+
+
 def measure_loopback(exe, data, output, playwright, evidence):
     # New, empty smoke profile only. No captures here, and no direct API calls or credentials.
     data.mkdir()
-    proc = subprocess.Popen([exe, '-data', data], stdin=subprocess.DEVNULL,
+    proc = subprocess.Popen([exe, '-data', data], env=dict(os.environ, FTD_SMOKE_DIRECTORY='1'), stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         pair = wait_for(proc, lambda: windows(proc), 'interaction HWNDs', 45)
@@ -1190,6 +1332,7 @@ def measure_loopback(exe, data, output, playwright, evidence):
             (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
         print('Loopback button timing:', json.dumps(timing), flush=True)
         check_inbox(proc, page, origin, data, state, output, evidence)
+        check_directory_drop(page, origin, data, settings['resources'], output, evidence)
         quit_from_tray(proc, pair)
     finally:
         if proc.poll() is None:

@@ -20,6 +20,9 @@ type navigationCompleted func(*webCompletedArgs)
 type newWindowRequested func(*webPopupArgs)
 type processFailed func(*webFailedArgs)
 
+// Only the windows_smoke build installs a probe after the normal restrictions.
+var configureSmokeWebView func(*nativeControl) bool
+
 var registerWebViewEvents = sync.OnceFunc(func() {
 	combridge.RegisterVTable[combridge.IUnknown, controllerCreated]("{6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}",
 		func(this uintptr, hr int32, controller *webController) uintptr {
@@ -71,7 +74,7 @@ func (v *nativeControl) created(hr int32, controller *webController) {
 	controller.vtbl.AddRef(unsafe.Pointer(controller))
 	v.controller = controller
 	v.view = controller.getView()
-	if v.view == nil || !v.configure() {
+	if v.view == nil || !v.configure() || (configureSmokeWebView != nil && !configureSmokeWebView(v)) {
 		v.exit()
 		return
 	}

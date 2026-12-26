@@ -181,6 +181,7 @@ jobs:
           (success() || (startsWith(github.ref, 'refs/heads/candidate/') && steps.desktop_build.outcome == 'success'))
         timeout-minutes: 6
         run: |
+          go test -C backend -mod=readonly -tags windows_smoke -count=1 -v ./cmd/desktop -run '^TestWindowsSmokeDirectoryProbe'
           go build -C backend -mod=readonly -trimpath -buildvcs=false -tags 'embedweb windows_smoke' -ldflags '-H=windowsgui' -o "$RUNNER_TEMP/window-smoke.exe" ./cmd/desktop
           python -m pip install --only-binary=:all: playwright==1.58.0 Pillow==12.1.1 psutil==7.2.2
           python scripts/smoke-window.py "$RUNNER_TEMP/window-smoke.exe" --render
