@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { button, configure, dialog, setResource, startSharing, stopSharing } from './control.mjs'
+import { button, configure, dialog, pauseVisitorResource, setResource, startSharing, stopSharing } from './control.mjs'
 import { tap } from './visitor.mjs'
 
 // Hold the first real request so a second tap can't replace its pending result.
@@ -15,7 +15,7 @@ export async function homeDownloads(page, desk, root, shot) {
     const bytes = Buffer.from(`手机收件：${name}`)
     await writeFile(path, bytes, { flag: 'wx' })
     const resource = await setResource(desk, { path, name, file: true })
-    files.push({ name, bytes, id: resource.id })
+    files.push({ name, path, bytes, id: resource.id })
   }
   await startSharing(desk)
   await page.setViewportSize({ width: 320, height: 568 })
@@ -64,9 +64,22 @@ export async function homeDownloads(page, desk, root, shot) {
     assert(selected.dirId === file.id && selected.path === '' && selected.resourceVersion)
     assert(await home.isVisible() && await button(page, '发送文件').isVisible())
   }
+  // Stay on the original home page when the host leaves a single file and no inbox.
+  const inbox = desk.state.settings.resources.find(item => item.path === desk.inbox)
+  assert(inbox)
+  await pauseVisitorResource(desk, files[0])
+  await pauseVisitorResource(desk, inbox)
+  await first.waitFor({ state: 'hidden' })
+  await button(page, '发送文件').waitFor({ state: 'hidden' })
+  await second.waitFor()
+  await shot(page, 'visitor-home-single', { fullPage: false })
+  const [remaining] = await Promise.all([page.waitForEvent('download'), tap(second)])
+  assert.deepEqual(await readFile(await remaining.path()), files[1].bytes)
+  assert.equal(requests.length, 3)
+  assert(requests[2].dirId === files[1].id && requests[2].path === '' && requests[2].resourceVersion)
   await page.goto('about:blank')
   await stopSharing(desk)
-  return { blockedWhilePending: true, matchedFiles: files.length, leases: requests.length }
+  return { blockedWhilePending: true, matchedFiles: files.length, singleRemainingMatched: true, leases: requests.length }
 }
 
 // Use generated local files only, never a network image or a user's document.
@@ -182,9 +195,23 @@ export async function previewLibrary(page, desk, root, shot) {
   assert.deepEqual(documents, ['通知.docx', '用量.xlsx', '路线.pptx'])
   assert.equal(originals, 0)
   assert.equal(missingBinding, 0)
-  const [download] = await Promise.all([page.waitForEvent('download'), tap(button(sheet, '下载文件'))])
-  assert.deepEqual(await readFile(await download.path()), await readFile(join(folder, '路线.pptx')))
+  assert((await preview.getByRole('status').innerText()).includes('预览 2/2'))
+  // Only now request the three originals, after all preview-only paths have run.
+  const matched = []
+  for (const name of ['路线.pptx', '通知.docx', '用量.xlsx']) {
+    const slides = name === '路线.pptx'
+    if (!slides) await search.fill(name)
+    const action = slides ? button(sheet, '下载文件') : button(page, `下载 ${name}`)
+    const [download, lease] = await Promise.all([
+      page.waitForEvent('download'), page.waitForResponse(`${desk.origin}/api/files/download-lease`), tap(action),
+    ])
+    const payload = lease.request().postDataJSON()
+    assert(lease.ok() && payload.dirId === library.id && payload.path === name && payload.resourceVersion)
+    assert.deepEqual(await readFile(await download.path()), await readFile(join(folder, name)))
+    matched.push(name.split('.').at(-1))
+    if (slides) await page.setViewportSize({ width: 320, height: 568 })
+  }
   await page.goto('about:blank')
   await stopSharing(desk)
-  return { images: 48, initiallyLoaded, scrolledToLast: true, documents: documents.length, originalsBeforeDownload: 0, downloadedOriginalMatched: true }
+  return { images: 48, initiallyLoaded, scrolledToLast: true, documents: documents.length, originalsBeforeDownload: 0, matched }
 }

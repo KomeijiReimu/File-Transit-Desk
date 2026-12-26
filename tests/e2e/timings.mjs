@@ -106,7 +106,7 @@ async function observeRows(action, expected) {
   return measurement
 }
 
-export async function observeDirectory(page, service, shot) {
+export async function observeDirectory(page, service, shot, record) {
   const path = join(service.shared, 'library')
   await mkdir(path)
   const files = Array.from({ length: 1000 }, (_, i) => `文件-${String(i).padStart(4, '0')}.txt`)
@@ -131,15 +131,24 @@ export async function observeDirectory(page, service, shot) {
   await anchor.scrollIntoViewIfNeeded()
   const saved = await main.evaluate(el => el.scrollTop)
   assert(saved > 0)
+  const mobileScroll = { saved }
+  record.directory = { total: files.length, first, more, mobileScroll }
+  async function reopen(label) {
+    await button(page, '打开 library').click()
+    await anchor.waitFor()
+    try {
+      await page.waitForFunction(top => Math.abs(document.getElementById('main-content').scrollTop - top) <= 1, saved)
+    } finally {
+      mobileScroll[label] = await main.evaluate(el => el.scrollTop)
+    }
+    assert(Math.abs(mobileScroll[label] - saved) <= 1)
+    assert(await anchor.evaluate(el => {
+      const r = el.getBoundingClientRect()
+      return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+    }))
+  }
   await page.goBack()
-  await button(page, '打开 library').click()
-  await anchor.waitFor()
-  await page.waitForFunction(top => Math.abs(document.getElementById('main-content').scrollTop - top) <= 1, saved)
-  const restored = await main.evaluate(el => el.scrollTop)
-  assert(await anchor.evaluate(el => {
-    const r = el.getBoundingClientRect()
-    return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
-  }))
+  await reopen('restored')
   await shot(page, 'directory-grid-restored', { fullPage: false })
   // Check the original viewport before Playwright can scroll the action into view.
   const back = button(page, '返回上级')
@@ -153,11 +162,23 @@ export async function observeDirectory(page, service, shot) {
         r.left >= main.left && r.right <= main.right && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
     }))
   }
-  await back.click()
-  await button(page, '打开 library').click()
-  await anchor.waitFor()
-  await page.waitForFunction(top => Math.abs(document.getElementById('main-content').scrollTop - top) <= 1, saved)
-  const afterUp = await main.evaluate(el => el.scrollTop)
+  // locator.click() can scroll a sticky target into its *normal flow* position.
+  // Exercise the exact visible hit target, without an automation scroll first.
+  const press = await back.evaluateHandle(el => {
+    const main = document.getElementById('main-content')
+    const r = el.getBoundingClientRect()
+    const sample = { x: r.x + r.width / 2, y: r.y + r.height / 2, beforeUp: main.scrollTop }
+    for (const event of ['pointerdown', 'click']) {
+      el.addEventListener(event, e => { if (e.isTrusted) sample[event] = main.scrollTop }, { capture: true, once: true })
+    }
+    return sample
+  })
+  const { x, y } = await press.jsonValue()
+  await page.mouse.click(x, y)
+  const { beforeUp, pointerdown, click } = await press.jsonValue()
+  await press.dispose()
+  Object.assign(mobileScroll, { beforeUp, pointerdown, click })
+  assert([beforeUp, pointerdown, click].every(top => Math.abs(top - saved) <= 1))
+  await reopen('afterUp')
   await page.setViewportSize(original)
-  return { total: files.length, first, more, mobileScroll: { saved, restored, afterUp } }
 }

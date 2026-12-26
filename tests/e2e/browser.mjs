@@ -8,6 +8,7 @@ import { adminUsername, button, checkUndoAddition, configure, confirmDelivery, c
 import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
 import { mobileWorkspace } from './mobile.mjs'
 import { homeDownloads, previewLibrary } from './previews.mjs'
+import { stopStreamingUpload, stopUpload } from './stop-upload.mjs'
 import { observeDirectory, observeUpload } from './timings.mjs'
 
 const output = 'artifacts'
@@ -23,7 +24,7 @@ const batch = [file('note.txt', 'Hello, 文件传输台!\n'), file('empty.txt', 
 // Only allowlisted flags and source positions leave this function.
 function failureInfo(error) {
   return {
-    location: error.stack?.match(/(?:browser|desktop|visitor|control|mobile|previews|timings)\.mjs:\d+:\d+/g),
+    location: error.stack?.match(/(?:browser|desktop|visitor|control|mobile|previews|timings|stop-upload)\.mjs:\d+:\d+/g),
     timeout: error.name === 'TimeoutError',
     assertion: error.code === 'ERR_ASSERTION',
     detached: /element (?:is not attached to|(?:is|was) detached from) the DOM/i.test(error.message),
@@ -1224,6 +1225,32 @@ async function run() {
   await mkdir(output, { recursive: true })
   const browser = await step('Launch Chromium', () => chromium.launch())
   try {
+    // Each case owns a fresh server, storage and browser profiles. Collect the
+    // other cases even if one fails; every failure still fails the job below.
+    const failures = []
+    for (const [name, key, check] of [
+      ['Visitor: download two files from home with a delayed first response', 'homeDownloads', homeDownloads],
+      ['Visitor: lazy thumbnails and read-only documents without fetching originals', 'previews', previewLibrary],
+      ['Visitor: stop a batch before the first body reaches the host', 'stopUpload', stopUpload],
+      ['Visitor: stop a batch while the host is receiving the first file', 'stopStreamingUpload', stopStreamingUpload],
+    ]) {
+      try {
+        await step(name, () => withDesktop(async (control, root) => {
+          const desktopPage = await newPage(browser)
+          const mobile = await newPage(browser, phone)
+          try {
+            const desk = await connectDesk(desktopPage, control, root)
+            const record = report.at(-1)
+            record[key] = await check(mobile, desk, root, shot, record)
+          } finally {
+            await mobile.close()
+            await desktopPage.close()
+          }
+        }))
+      } catch (error) {
+        failures.push(error)
+      }
+    }
     await step('Offline QR fixture: keyboard, motion and theme', () => qrPreview(browser))
     await withDesktop(async (control, root) => {
       const desk = await step('Desktop: start passwordless loopback sharing without issuing a link', () => startOpen(browser, control, root))
@@ -1272,28 +1299,12 @@ async function run() {
       await step('Anonymous: use a single-use download', () => oneTimeShare(browser, admin, service, 'download'))
       await step('Anonymous: use a single-use upload', () => oneTimeShare(browser, admin, service, 'upload'))
       await step('Administrator: check records after losing a committed share response', () => missingShareReply(admin, service))
-      await step('Administrator: render and page a thousand-file directory', async () => {
-        report.at(-1).directory = await observeDirectory(admin, service, shot)
-      })
+      await step('Administrator: render and page a thousand-file directory', () =>
+        observeDirectory(admin, service, shot, report.at(-1)))
       await step('Administrator: add a path without an ID and change access between two signed-in phones', () =>
         accountScope(browser, admin, service, root, local, personal))
       await admin.close()
     })
-    for (const [name, key, check] of [
-      ['Visitor: download two files from home with a delayed first response', 'homeDownloads', homeDownloads],
-      ['Visitor: lazy thumbnails and read-only documents without fetching originals', 'previews', previewLibrary],
-    ]) await step(name, () =>
-      withDesktop(async (control, root) => {
-        const desktopPage = await newPage(browser)
-        const mobile = await newPage(browser, phone)
-        try {
-          const desk = await connectDesk(desktopPage, control, root)
-          report.at(-1)[key] = await check(mobile, desk, root, shot)
-        } finally {
-          await mobile.close()
-          await desktopPage.close()
-        }
-      }))
     await step('Desktop: drop a file, confirm import and download the copy after removing the source', () =>
       withDesktop(async (control, root) => {
         const page = await newPage(browser)
@@ -1308,13 +1319,14 @@ async function run() {
       withDesktop((control, root) => visitorMessages(browser, control, root)))
     await step('Desktop: touch target sizes, label edges and reduced motion', () =>
       withDesktop((control, root) => touchDesk(browser, control, root)))
+    if (failures.length) throw new AggregateError(failures)
   } finally {
     await browser.close()
   }
 }
 
 run().catch(async error => {
-  if (report.at(-1)?.status !== 'failed') {
+  if (report.at(-1)?.status !== 'failed' && !(error instanceof AggregateError && report.some(step => step.status === 'failed'))) {
     report.push({ name: 'Fixture setup or teardown', status: 'failed', ...failureInfo(error) })
     await writeFile(join(output, 'report.json'), JSON.stringify(report, null, 2)).catch(() => {})
   }
