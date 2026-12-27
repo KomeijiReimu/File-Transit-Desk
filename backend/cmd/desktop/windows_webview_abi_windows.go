@@ -36,6 +36,14 @@ type webControllerVtbl struct {
 	positionChanged, close, getView uintptr // 23..25
 }
 
+// ICoreWebView2Controller4 adds these accessors after Controller2 and 3.
+type webController4Vtbl struct {
+	webControllerVtbl
+	_                    [10]uintptr // 26..35
+	getAllowExternalDrop uintptr     // 36
+	putAllowExternalDrop uintptr     // 37
+}
+
 type webView struct{ vtbl *webViewVtbl }
 type webViewVtbl struct {
 	combridge.IUnknownVtbl
@@ -116,6 +124,19 @@ func (c *webController) getView() *webView {
 		return nil
 	}
 	return view
+}
+
+func (c *webController) enableExternalDrop() bool {
+	// Older windowed controllers have no switch; keep their default behavior.
+	c4 := webQuery(combridge.IUnknownFromPointer(unsafe.Pointer(c)), "{97D418D5-A426-4E49-A151-E1A10F327D9E}")
+	if c4 == nil {
+		return true
+	}
+	defer c4.Release()
+	t := *(**webController4Vtbl)(unsafe.Pointer(c4))
+	hr, _, _ := syscall.SyscallN(t.putAllowExternalDrop, uintptr(unsafe.Pointer(c4)), 1)
+	enabled, ok := webInt32(unsafe.Pointer(c4), t.getAllowExternalDrop)
+	return int32(hr) >= 0 && ok && enabled != 0
 }
 
 func (c *webController) setBounds(rect windows.Rect) {

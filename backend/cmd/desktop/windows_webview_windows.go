@@ -3,6 +3,7 @@
 package main
 
 import (
+	"log"
 	"strings"
 	"sync"
 	"syscall"
@@ -70,6 +71,9 @@ func (v *nativeControl) created(hr int32, controller *webController) {
 	}
 	controller.vtbl.AddRef(unsafe.Pointer(controller))
 	v.controller = controller
+	if !controller.enableExternalDrop() {
+		log.Print("无法确认 WebView2 已启用外部拖放。请用「添加共享内容」选择文件或文件夹。")
+	}
 	winUser.NewProc("KillTimer").Call(v.hwnd, loadingTimer)
 	if v.loading != 0 {
 		v.visible(0) // Keep the native label in front until the first Navigate succeeds.

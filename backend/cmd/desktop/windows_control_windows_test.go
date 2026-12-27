@@ -153,6 +153,7 @@ func TestWindowsWebViewABISlots(t *testing.T) {
 		{unsafe.Offsetof(webEnvironmentVtbl{}.createController), 3},
 		{unsafe.Offsetof(c.putVisible), 4}, {unsafe.Offsetof(c.putBounds), 6}, {unsafe.Offsetof(c.moveFocus), 12},
 		{unsafe.Offsetof(c.positionChanged), 23}, {unsafe.Offsetof(c.close), 24}, {unsafe.Offsetof(c.getView), 25},
+		{unsafe.Offsetof(webController4Vtbl{}.getAllowExternalDrop), 36}, {unsafe.Offsetof(webController4Vtbl{}.putAllowExternalDrop), 37},
 		{unsafe.Offsetof(w.getSettings), 3}, {unsafe.Offsetof(w.navigate), 5}, {unsafe.Offsetof(w.addNavigationStarting), 7},
 		{unsafe.Offsetof(w.addNavigationCompleted), 15}, {unsafe.Offsetof(w.addFrameNavigationStarting), 17},
 		{unsafe.Offsetof(w.addProcessFailed), 25}, {unsafe.Offsetof(w.addNewWindowRequested), 44},

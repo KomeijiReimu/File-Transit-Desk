@@ -3,7 +3,6 @@
 package main
 
 import (
-	"errors"
 	"runtime"
 	"strings"
 	"sync"
@@ -15,6 +14,8 @@ import (
 )
 
 const wmControlRequest = 0x8004
+
+var winOLE = windows.NewLazySystemDLL("ole32.dll")
 
 // Only windows_smoke builds supply additional arguments. In particular, do
 // not read environment variables or accept CLI flags that expose debugging.
@@ -117,10 +118,12 @@ func (v *nativeControl) run(dir string) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	v.launchForeground = windows.GetForegroundWindow()
-	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil && !errors.Is(err, syscall.Errno(1)) {
+	// Explorer uses OLE drag-and-drop. CoInitializeEx alone creates an STA
+	// but does not enable RegisterDragDrop for the windowed WebView2 child.
+	if hr, _, _ := winOLE.NewProc("OleInitialize").Call(0); int32(hr) < 0 {
 		return
 	}
-	defer windows.CoUninitialize()
+	defer winOLE.NewProc("OleUninitialize").Call()
 	setContext := winUser.NewProc("SetThreadDpiAwarenessContext")
 	if setContext.Find() == nil {
 		if old, _, _ := setContext.Call(^uintptr(3)); old != 0 { // PER_MONITOR_AWARE_V2

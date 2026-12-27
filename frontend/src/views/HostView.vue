@@ -121,17 +121,19 @@ function confirmPending(event: MouseEvent) {
   }
 }
 
+const canDrop = computed(() => !!state.value && !locked.value && !busy.value && !panel.value)
+watch(canDrop, allowed => { if (!allowed) dragging.value = false })
 function dragOver(event: DragEvent) {
   const data = event.dataTransfer
   if (!data || (!data.types?.includes('Files') && !Array.from(data.items ?? []).some(item => item.kind === 'file'))) return
   event.preventDefault()
-  dragging.value = !!state.value && !locked.value && !busy.value && !panel.value
+  dragging.value = canDrop.value
   data.dropEffect = dragging.value ? 'copy' : 'none'
 }
 function drop(event: DragEvent) {
   dragging.value = false
   const data = event.dataTransfer
-  if (!data || !state.value) return
+  if (!data || !canDrop.value) return
   const items = Array.from(data.items ?? []).filter(item => item.kind !== 'string')
   if (!items.length && !data.files?.length && !data.types?.includes('Files')) return
   offerImport(data.files, items, event.isTrusted)
@@ -179,7 +181,7 @@ async function closeTransfers() {
 
 <template>
   <main id="main-content" class="host-desk" tabindex="-1" data-route-focus
-    @dragover="dragOver" @dragleave="!$event.relatedTarget && (dragging = false)" @drop.prevent="drop">
+    @dragenter.capture="dragOver" @dragover.capture="dragOver" @dragleave="!$event.relatedTarget && (dragging = false)" @drop.capture.prevent="drop">
     <LightField />
     <div class="hd-shell">
       <header class="hd-top hd-row">
