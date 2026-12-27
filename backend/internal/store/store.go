@@ -307,6 +307,9 @@ CREATE INDEX IF NOT EXISTS idx_upload_leases_expires_at ON upload_leases(expires
 	if _, err := tx.Exec(uploadOperationSchema); err != nil {
 		return err
 	}
+	if err := s.addColumnIfMissing(tx, "upload_operations", "totp_owner", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := s.migrateChat(tx); err != nil {
 		return err
 	}

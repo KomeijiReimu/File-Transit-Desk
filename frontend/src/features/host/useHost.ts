@@ -692,9 +692,13 @@ export function useHost(launchKey: string | null) {
     const resources = profile.revision === undefined && current?.mode === profile.mode && !drafts[profile.mode]
       ? current.resources : profile.resources
     const input: SaveRequest = { ...profile, ...payload }
-    const { password, guestPassword, accessPassword, disableGuest, ...base } = input
+    const { password, guestPassword, accessPassword, disableGuest, totpSecret, totpCode, ...base } = input
     const request: SaveRequest = { ...base, resources, revision: profile.revision }
     if (request.access === 'accounts') {
+      if (request.totpEnabled && (totpSecret || totpCode)) {
+        request.totpSecret = totpSecret
+        request.totpCode = totpCode
+      }
       if (password) request.password = password
       if (disableGuest) request.disableGuest = true
       else if (guestPassword) request.guestPassword = guestPassword

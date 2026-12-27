@@ -76,10 +76,10 @@ func createUploadOperation(tx *sql.Tx, lease *UploadLease) error {
 		return err
 	}
 	err := uploadChanged(tx.Exec(`INSERT INTO upload_operations
-		(lease_id, operation_key, credential_hash, target_hash, session_id, token_id, state, retain_until)
-		VALUES(?,?,?,?,?,?,'ready',?)
+		(lease_id, operation_key, credential_hash, target_hash, session_id, token_id, state, retain_until, totp_owner)
+		VALUES(?,?,?,?,?,?,'ready',?,EXISTS(SELECT 1 FROM sessions WHERE id=?5 AND auth_method IN ('totp','legacy') AND role='user' AND user_id IS NULL))
 		ON CONFLICT(operation_key) DO UPDATE SET lease_id=excluded.lease_id,
-		  credential_hash=excluded.credential_hash, state='ready', reserved_bytes=NULL,
+		  credential_hash=excluded.credential_hash, totp_owner=excluded.totp_owner, state='ready', reserved_bytes=NULL,
 		  retain_until=excluded.retain_until, file_name=''
 		WHERE target_hash=excluded.target_hash AND (state IN ('cancelled','failed') OR
 		  (state='ready' AND NOT EXISTS (SELECT 1 FROM upload_leases WHERE id=upload_operations.lease_id)))`,

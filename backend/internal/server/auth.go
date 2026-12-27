@@ -46,6 +46,7 @@ func (s *Server) auth(next fiber.Handler) fiber.Handler {
 		}
 		var sess store.Session
 		var err error
+		generation := s.totpGeneration.Load()
 		if s.lookupSession != nil {
 			sess, err = s.lookupSession(id)
 		} else {
@@ -53,6 +54,12 @@ func (s *Server) auth(next fiber.Handler) fiber.Handler {
 		}
 		if err == nil && !s.acceptsSession(sess) {
 			err = sql.ErrNoRows
+		}
+		if err == nil && isTOTPSession(sess) {
+			if generation != s.totpGeneration.Load() {
+				err = sql.ErrNoRows
+			}
+			c.Locals("totpGeneration", generation)
 		}
 		now := time.Now()
 		grace := time.Duration(s.cfg().Auth.IdleGraceSeconds) * time.Second
@@ -87,12 +94,19 @@ func (s *Server) auth(next fiber.Handler) fiber.Handler {
 	}
 }
 
+func isTOTPSession(sess store.Session) bool {
+	return sess.AuthMethod == "totp" || sess.AuthMethod == "legacy" && sess.Role == "user" && !sess.UserID.Valid
+}
+
 func (s *Server) acceptsSession(sess store.Session) bool {
 	if s.visitor != nil {
 		return sess.AuthMethod == "visitor" && sess.Role == "user" && !sess.UserID.Valid
 	}
 	if s.disableRemoteAdmin && (sess.Role == "admin" || sess.AuthMethod == "admin") {
 		return false
+	}
+	if isTOTPSession(sess) {
+		return s.cfg().Accounts.TOTPEnabled && sess.Role == "user" && !sess.UserID.Valid
 	}
 	return sess.AuthMethod != "visitor"
 }
@@ -142,6 +156,12 @@ func (s *Server) login(c *fiber.Ctx) error {
 	if len(in.Code) != 6 {
 		s.recordLoginFailure("user", ip)
 		return fiber.NewError(fiber.StatusBadRequest, "请输入 6 位动态验证码。")
+	}
+	// Don't mint a session between the web policy's revocation and publish.
+	s.configWriteMu.Lock()
+	defer s.configWriteMu.Unlock()
+	if !s.cfg().Accounts.TOTPEnabled {
+		return fiber.NewError(403, "动态验证码登录已关闭。")
 	}
 	if !s.validateLoginCode(in.Code) {
 		s.recordLoginFailure("user", ip)

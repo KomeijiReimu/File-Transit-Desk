@@ -487,9 +487,17 @@ func (s *Server) updateConfigWithBeforePublish(mutator func(*config.Config) erro
 			return fiber.NewError(fiber.StatusInternalServerError, "无法保存设置，请稍后重试。")
 		}
 	}
-	gateHeld := afterPublished != nil
+	totpChanged := old.Accounts.TOTPEnabled != normalized.Accounts.TOTPEnabled || old.Auth.TOTPSecret != normalized.Auth.TOTPSecret
+	gateHeld := afterPublished != nil || totpChanged
 	if gateHeld {
 		s.transferGateMu.Lock()
+	}
+	if totpChanged {
+		if err := s.store.RevokeTOTPAccess(); err != nil {
+			s.transferGateMu.Unlock()
+			return fiber.NewError(fiber.StatusInternalServerError, "无法停用原有的动态码会话，请重试。")
+		}
+		s.totpGeneration.Add(1)
 	}
 	published, commitErr := s.commitConfigSave(prepared)
 	if published {

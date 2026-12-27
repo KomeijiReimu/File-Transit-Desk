@@ -63,6 +63,7 @@ type transferRegistry struct {
 
 type uploadPermit struct {
 	ID                  string
+	totpGeneration      *uint64
 	leaseID             int64
 	waitID              string
 	published           bool

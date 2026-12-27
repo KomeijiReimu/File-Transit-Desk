@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"filetrans-backend/internal/config"
@@ -32,6 +33,7 @@ type Server struct {
 	runtime        *Runtime
 	configMu       sync.RWMutex
 	configWriteMu  sync.Mutex
+	totpGeneration atomic.Uint64
 	transferGateMu sync.RWMutex
 	config         *config.Config
 	configRevision uint64 // guarded by configMu; scoped to the current runtime
@@ -182,6 +184,11 @@ func NewWithOptions(cfg *config.Config, st *store.Store, configPath string, opti
 	}
 	if err := st.RecoverUploadOperations(); err != nil {
 		return nil, fmt.Errorf("recover upload operations: %w", err)
+	}
+	if visitor == nil {
+		if err := st.CheckTOTPBinding(cfg.Accounts.TOTPEnabled, cfg.Auth.TOTPSecret); err != nil {
+			return nil, fmt.Errorf("check TOTP binding: %w", err)
+		}
 	}
 	disableRemoteAdmin := visitor == nil && options.DisableRemoteAdmin
 	if disableRemoteAdmin {

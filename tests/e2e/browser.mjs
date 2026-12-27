@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
 import { password, scratch, withDesktop } from './desktop.mjs'
-import { adminUsername, button, checkUndoAddition, checkUploadOnlyHint, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, savePrivateFile, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
+import { adminUsername, button, checkUndoAddition, checkUploadOnlyHint, configure, confirmDelivery, confirmImportCopy, connectDesk, dialog, inboxLink, resource, savePrivateFile, saveTotp, setInboxAccess, setResource, startSharing, stopSharing } from './control.mjs'
 import { accessPassword, downloadCopy, openInbox, passwordInbox, replacementPassword, tap } from './visitor.mjs'
 import { mobileWorkspace, staleDelivery } from './mobile.mjs'
 import { homeDownloads, previewLibrary, refreshFolder } from './previews.mjs'
@@ -205,7 +206,7 @@ async function shot(page, name, { fullPage = true } = {}) {
     assert(fullPage)
     await page.evaluate(() => window.scrollTo({ top: 0, left: 0, behavior: 'instant' }))
   }
-  const mask = [page.locator('input[type=password], [autocomplete*=password], input[readonly], textarea[readonly]')]
+  const mask = [page.locator('input[type=password], [autocomplete*=password], input[readonly], textarea[readonly], [autocomplete=one-time-code]:not(:placeholder-shown)')]
   if (!demo) mask.push(page.locator('img[alt*=二维码], .qr, [id*=qr i], [class*=qr i], canvas:not(.ft-optics canvas), .service-address-card'))
   const options = {
     fullPage, maskColor: '#737373',
@@ -1141,6 +1142,78 @@ async function createDeskMember(page, username) {
   return { username, secret }
 }
 
+// Interoperate with the freshly paired 160-bit Base32 key like a phone
+// authenticator. No request bodies, keys, codes or pairing images are saved.
+function authenticatorCode(secret) {
+  assert(/^[A-Z2-7]{32}$/.test(secret))
+  const bits = Array.from(secret, c => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('')
+  const key = Buffer.from(bits.match(/.{8}/g).map(byte => parseInt(byte, 2)))
+  const counter = Buffer.alloc(8)
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)))
+  const mac = createHmac('sha1', key).update(counter).digest()
+  return String((mac.readUInt32BE(mac[19] & 15) & 0x7fffffff) % 1000000).padStart(6, '0')
+}
+
+async function pairedLogin(mobile, desk, _root, shot) {
+  const { page, origin } = desk
+  await configure(desk, 'accounts', { localOnly: true })
+  const member = await createDeskMember(page, 'paired-login-member')
+  const form = dialog(page, '设置')
+  const openAccess = async () => {
+    await button(page, '设置').click()
+    await button(form, '访问方式').click()
+  }
+  await openAccess()
+  const toggle = form.getByRole('switch', { name: '允许使用动态验证码', exact: true })
+  assert(!await toggle.isChecked())
+  await toggle.check()
+  await form.getByRole('img', { name: '绑定验证器二维码' }).waitFor()
+  await button(form, '手动输入密钥').click()
+  const secret = await form.locator('#hd-totp-secret').inputValue()
+  await form.locator('#hd-totp-code').fill(authenticatorCode(secret))
+  await saveTotp(desk, form, true)
+  await startSharing(desk)
+  const account = await newPage(mobile.context().browser())
+  try {
+    for (const device of [mobile, account]) {
+      await device.goto(origin)
+      await device.getByRole('tab', { name: '账号登录', exact: true }).waitFor()
+      await device.getByRole('tab', { name: '动态验证码', exact: true }).waitFor()
+      assert.equal(await device.getByRole('tab').count(), 2)
+    }
+    await login(account, member.username, member.secret, '/files')
+    const before = (await accountSession(account, origin)).user
+    assert(before.authMethod === 'account' && before.username === member.username)
+    const loginURL = mobile.url()
+    await mobile.getByRole('tab', { name: '动态验证码', exact: true }).click()
+    const field = mobile.locator('#login-panel-totp input[autocomplete=one-time-code]')
+    await field.waitFor()
+    assert(mobile.url() === loginURL && !await mobile.locator('[autocomplete=username], [autocomplete=current-password]').count())
+    await shot(mobile, 'login-totp')
+    await field.fill(authenticatorCode(secret))
+    await button(mobile, '登录').click()
+    await mobile.waitForURL(url => url.pathname === '/files')
+    const { user } = await accountSession(mobile, origin)
+    assert(user.role === 'user' && user.authMethod === 'totp' && !user.username)
+    await openAccess()
+    await text(form, '已绑定验证器').waitFor()
+    assert(await toggle.isChecked() && !await form.locator('.hd-pairing').count())
+    await shot(page, 'control-totp-enabled')
+    await toggle.uncheck()
+    await saveTotp(desk, form, false)
+    assert.equal((await mobile.request.get(`${origin}/api/auth/me`)).status(), 401)
+    assert.equal((await accountSession(account, origin)).user.sessionBinding, before.sessionBinding)
+    await mobile.goto(origin)
+    await mobile.getByRole('tab', { name: '账号登录', exact: true }).waitFor()
+    assert.equal(await mobile.getByRole('tab', { name: '动态验证码', exact: true }).count(), 0)
+    await stopSharing(desk)
+    return { paired: true, sameLoginPage: true, passwordLogin: true, codeOnlyLogin: true,
+      adminDisabled: true, disabledCodeSessionRejected: true, personalSessionRetained: true }
+  } finally {
+    await account.close()
+  }
+}
+
 async function localAccount(browser, desk) {
   const { page, origin } = desk
   await configure(desk, 'accounts', { localOnly: true })
@@ -2027,6 +2100,7 @@ async function run() {
     // other cases even if one fails; every failure still fails the job below.
     const failures = []
     for (const [name, key, check] of [
+      ['Desktop: bind an authenticator and sign in by password or code on one page', 'pairedLogin', pairedLogin],
       ['Visitor: download two files from home with a delayed first response', 'homeDownloads', homeDownloads],
       ['Visitor: lazy thumbnails and read-only documents without fetching originals', 'previews', previewLibrary],
       ['Visitor: refresh an open subfolder after the host adds a file', 'folderRefresh', refreshFolder],

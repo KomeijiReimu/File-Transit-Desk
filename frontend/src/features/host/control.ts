@@ -39,6 +39,13 @@ export interface SaveRequest extends Settings {
   password?: string
   guestPassword?: string
   disableGuest?: boolean
+  totpSecret?: string
+  totpCode?: string
+}
+
+export interface TotpSetup {
+  secret: string
+  uri: string
 }
 
 export interface SaveResult {
@@ -231,8 +238,8 @@ async function request<T>(endpoint: string, payload?: object, signal?: AbortSign
   const data = await response.json()
   if (!response.ok) {
     const message = typeof data?.error === 'string' ? data.error : ''
-    const { password, guestPassword, accessPassword } = (payload ?? {}) as Partial<SaveRequest>
-    const sensitive = [session, password, guestPassword, accessPassword].some(value => value && message.includes(value))
+    const { password, guestPassword, accessPassword, totpSecret, totpCode } = (payload ?? {}) as Partial<SaveRequest>
+    const sensitive = [session, password, guestPassword, accessPassword, totpSecret, totpCode].some(value => value && message.includes(value))
     throw new ControlError(!sensitive && message || '操作未完成，请重试。', response.status)
   }
   return data as T
@@ -258,6 +265,7 @@ export const control = {
   storage: (signal?: AbortSignal) => request<StorageInfo>('storage', undefined, signal),
   setStorage: (path: string, migrate = false) => request<{ ok: boolean }>('storage', { path, migrate }),
   profile: (mode: Mode, signal?: AbortSignal) => request<Settings>(`profile?mode=${mode}`, undefined, signal),
+  totpSetup: (signal: AbortSignal) => request<TotpSetup>('totp-setup', {}, signal),
   save: (settings: SaveRequest, signal?: AbortSignal) => request<SaveResult>('save', settings, signal),
   command: (name: 'start' | 'stop' | 'stop-now' | 'quit', signal?: AbortSignal) => request(name, {}, signal),
   integration: (name: 'autostart' | 'contextMenu', enabled: boolean) => request(name === 'autostart' ? name : 'context-menu', { enabled }),

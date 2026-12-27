@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"filetrans-backend/internal/config"
@@ -17,6 +18,7 @@ import (
 	"filetrans-backend/internal/security"
 	"filetrans-backend/internal/server"
 	"filetrans-backend/internal/store"
+	"github.com/pquerna/otp/totp"
 )
 
 const (
@@ -30,6 +32,8 @@ type Settings struct {
 	RegistrationApprovalRequired bool         `json:"registrationApprovalRequired"`
 	TOTPEnabled                  bool         `json:"totpEnabled"`
 	TOTPConfigured               bool         `json:"totpConfigured"`
+	TOTPSecret                   string       `json:"-" yaml:"-"`
+	TOTPCode                     string       `json:"-" yaml:"-"`
 	RemoteAdmin                  bool         `json:"remoteAdmin"`
 	VisitorChat                  bool         `json:"visitorChat,omitempty"`
 	Mode                         string       `json:"mode"`
@@ -300,8 +304,8 @@ func (c *Controller) apply(in Settings, restart bool, added *[]ResourceAddition)
 	if in.Revision != "" && in.Revision != target.Revision {
 		return errSettingsChanged
 	}
-	if c.desk && in.Mode == service && in.TOTPEnabled && !target.TOTPConfigured {
-		return errors.New("请先配置动态口令密钥，再启用动态口令。")
+	if err := c.validateTOTP(&in, target); err != nil {
+		return err
 	}
 	if err := c.validateAccess(in); err != nil {
 		return err
@@ -433,6 +437,39 @@ func (c *Controller) apply(in Settings, restart bool, added *[]ResourceAddition)
 	return nil
 }
 
+// Validate the draft before draining the service. Only the local desk can
+// supply credentials, and only an existing key may be enabled without proof.
+func (c *Controller) validateTOTP(in *Settings, target Settings) error {
+	pairing := in.TOTPSecret != "" || in.TOTPCode != ""
+	if in.Mode != service && (pairing || in.TOTPEnabled || in.TOTPConfigured) || !c.desk && pairing {
+		return errors.New("请在控制中心的账号登录设置中配对动态码。")
+	}
+	if !c.desk || in.Mode != service {
+		return nil
+	}
+	if in.TOTPConfigured && !target.TOTPConfigured {
+		return errSettingsChanged
+	}
+	if !pairing {
+		if in.TOTPEnabled && !target.TOTPConfigured {
+			return errors.New("请先配对验证器，再启用动态码登录。")
+		}
+		return nil
+	}
+	if !in.TOTPEnabled {
+		return errors.New("请先开启动态码登录。")
+	}
+	secret, err := config.PairingSecret(in.TOTPSecret)
+	if err != nil {
+		return err
+	}
+	if len(in.TOTPCode) != 6 || strings.Trim(in.TOTPCode, "0123456789") != "" || !totp.Validate(in.TOTPCode, secret, time.Now()) {
+		return errors.New("动态码无效，请输入验证器当前显示的 6 位数字。")
+	}
+	in.TOTPSecret, in.TOTPCode = secret, ""
+	return nil
+}
+
 func (c *Controller) validateAccess(in Settings) error {
 	if c.desk {
 		if err := config.ValidateHostLimits(in.UploadMaxMB, in.UploadMaxFileMB); err != nil {
@@ -493,6 +530,10 @@ func (c *Controller) validateAccess(in Settings) error {
 func (c *Controller) saveService(in Settings, old, next *config.Config, paused []config.Dir) error {
 	if c.desk {
 		next.Accounts = in.accountPolicy()
+		if in.TOTPSecret != "" {
+			next.Auth.TOTPSecret = in.TOTPSecret
+			next.Auth.DevAllowFixedCode = false
+		}
 	}
 	password := in.Password
 	localOnly := c.disk.AdminLocalOnly
@@ -529,6 +570,7 @@ func (c *Controller) saveService(in Settings, old, next *config.Config, paused [
 		ID:                 id,
 		AdminChanged:       old.Auth.Admin != next.Auth.Admin,
 		RemoteAdminChanged: c.desk && c.remoteAdmin() != in.RemoteAdmin,
+		TOTPChanged:        old.Accounts.TOTPEnabled != next.Accounts.TOTPEnabled || old.Auth.TOTPSecret != next.Auth.TOTPSecret,
 		ResourceIDs:        server.ChangedHostResourceIDs(old, next),
 		DisableGuest:       in.DisableGuest,
 	}

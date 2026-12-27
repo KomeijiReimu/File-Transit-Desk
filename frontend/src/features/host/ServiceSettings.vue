@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import HostDialog from './HostDialog.vue'
 import HostIcon from './HostIcon.vue'
-import type { Access, HostState, SaveRequest, Settings, StorageInfo, SystemInfo } from './control'
+import TotpPairing from './TotpPairing.vue'
+import { control, SessionError, type Access, type HostState, type SaveRequest, type Settings, type StorageInfo, type SystemInfo, type TotpSetup } from './control'
 import { interfaceName, isLoopbackHost, permissionLabel, restartNotice, validPassword } from './sharing'
 
 const props = defineProps<{
@@ -36,6 +37,36 @@ const ips = computed(() => [...new Set([...(props.state.interfaces ?? []), '127.
 const hasPassword = computed(() => props.state.settings.access === 'password')
 const canUpload = computed(() => props.settings.resources.some(item => item.type === 'directory' && !item.disabled && item.allowUpload))
 const policy = ref(policyFrom(props.settings))
+const replacingTotp = ref(false)
+const needsPairing = computed(() => props.settings.access === 'accounts' && !!policy.value.totpEnabled
+  && (!props.settings.totpConfigured || replacingTotp.value))
+const totpSetup = shallowRef<TotpSetup>()
+const totpCode = ref('')
+const pairingError = ref('')
+const pairingAttempt = ref(0)
+const pairing = ref<InstanceType<typeof TotpPairing>>()
+const invalidCode = '请输入验证器显示的 6 位动态验证码。'
+
+// Keep the binding in this dialog, not in a profile or a persisted settings draft.
+watch([needsPairing, pairingAttempt], async ([needed], _, invalidate) => {
+  pairingError.value = ''
+  if (!needed) return
+  const request = new AbortController()
+  invalidate(() => {
+    request.abort()
+    totpSetup.value = undefined
+    totpCode.value = ''
+  })
+  try {
+    const setup = await control.totpSetup(request.signal)
+    if (request.signal.aborted) return
+    if (!setup.secret || !setup.uri) throw new Error()
+    totpSetup.value = setup
+  } catch (error) {
+    if (!request.signal.aborted) pairingError.value = error instanceof SessionError ? error.message : '无法获取验证器密钥，请重试。'
+  }
+}, { immediate: true })
+
 // Opening the storage panel discards this form. Compare the editable values
 // with the opening snapshot, not live polls or immediately applied OS options.
 const initial = { ...props.settings, guestEnabled: props.state.guestEnabled }
@@ -52,7 +83,7 @@ const unsaved = computed(() => {
     || !!draft.registrationApprovalRequired !== !!initial.registrationApprovalRequired
     || !!draft.remoteAdmin !== !!initial.remoteAdmin
     || (!!draft.remoteAdmin && (username.value.trim() !== (initial.username || 'admin').trim() || !!password.value))
-    || (!!initial.totpConfigured && !!draft.totpEnabled !== !!initial.totpEnabled)
+    || !!draft.totpEnabled !== !!initial.totpEnabled || needsPairing.value
     || guest.value !== initial.guestEnabled || (guest.value && !!guestPassword.value)
 })
 const impact = computed(() => {
@@ -87,6 +118,7 @@ watch(() => props.settings, (next, before) => {
   }
   username.value = next.username || 'admin'
   guest.value = props.state.guestEnabled
+  replacingTotp.value = false
   policy.value = policyFrom(next)
   password.value = guestPassword.value = accessPassword.value = ''
 })
@@ -123,7 +155,17 @@ function submit() {
     input.registrationEnabled = policy.value.registrationEnabled
     input.registrationApprovalRequired = policy.value.registrationApprovalRequired
     input.remoteAdmin = policy.value.remoteAdmin
-    if (input.totpConfigured) input.totpEnabled = policy.value.totpEnabled
+    input.totpEnabled = policy.value.totpEnabled
+    if (needsPairing.value) {
+      if (!totpSetup.value) return invalid('访问方式', '')
+      if (!/^\d{6}$/.test(totpCode.value)) {
+        invalid('访问方式', invalidCode)
+        void nextTick(() => pairing.value?.focusCode())
+        return
+      }
+      input.totpSecret = totpSetup.value.secret
+      input.totpCode = totpCode.value
+    }
     input.username = props.settings.username || 'admin'
     if (input.remoteAdmin) {
       input.username = username.value.trim()
@@ -195,6 +237,28 @@ function submit() {
           </label>
           <template v-else>
             <div class="hd-account-group">
+              <label class="hd-toggle">允许使用动态验证码
+                <input id="hd-totp-enabled" v-model="policy.totpEnabled" type="checkbox" class="ft-switch" role="switch"
+                  aria-describedby="hd-totp-help" @change="replacingTotp = false" />
+              </label>
+              <small id="hd-totp-help">可用验证器生成的动态码（TOTP）直接登录，无需账号密码。动态码登录没有管理员权限，也不能访问仅限指定账号的内容。</small>
+              <div v-if="settings.totpConfigured" class="hd-totp-current">
+                <small v-if="!policy.totpEnabled">关闭后保留原密钥，重新开启即可继续使用。</small>
+                <template v-else>
+                  <small>{{ replacingTotp ? '保存后，原验证器生成的动态码将失效。' : '已绑定验证器' }}</small>
+                  <button type="button" class="hd-inline" @click="replacingTotp = !replacingTotp; problem = ''">{{ replacingTotp ? '取消更换' : '更换验证器' }}</button>
+                </template>
+              </div>
+              <template v-if="needsPairing">
+                <TotpPairing v-if="totpSetup" ref="pairing" v-model="totpCode" :setup="totpSetup" :invalid="problem === invalidCode" />
+                <div v-else-if="pairingError" class="hd-totp-current">
+                  <small role="alert">{{ pairingError }}</small>
+                  <button type="button" class="hd-inline" @click="pairingAttempt++; problem = ''">重试</button>
+                </div>
+                <p v-else class="hd-tip" role="status">正在准备绑定信息…</p>
+              </template>
+            </div>
+            <div class="hd-account-group">
               <label class="hd-toggle">允许访客访问<input v-model="guest" type="checkbox" class="ft-switch" role="switch" /></label>
               <div v-if="guest" class="hd-account-fields">
                 <small id="hd-guest-account">访客登录时，用户名为 <strong>guest</strong>。</small>
@@ -210,7 +274,6 @@ function submit() {
                 <label>管理员账号<input v-model="username" autocomplete="username" spellcheck="false" required /></label>
                 <label>管理员密码<input v-model="password" type="password" autocomplete="new-password" :placeholder="state.adminConfigured ? '留空保留原密码' : '设置管理员密码'" :aria-required="!state.adminConfigured" /></label>
               </div>
-              <label v-if="settings.totpConfigured" class="hd-toggle">允许使用动态验证码<input v-model="policy.totpEnabled" type="checkbox" class="ft-switch" role="switch" /></label>
             </div>
           </template>
           <div v-if="settings.access !== 'accounts'">
@@ -247,13 +310,17 @@ function submit() {
         </template>
       </fieldset>
       <div class="hd-settings-foot">
-        <p v-if="blocked || problem || error" class="hd-error" role="alert">{{ blocked || problem || error }}</p>
+        <p v-if="blocked || problem || error" id="hd-settings-error" class="hd-error" role="alert">{{ blocked || problem || error }}</p>
         <small v-if="impact && !blocked" class="hd-restart-note" role="status">{{ impact }}</small>
         <div class="hd-actions">
           <button class="hd-button" type="button" :disabled="!!pending" @click="emit('close')">取消</button>
-          <button class="hd-primary" type="submit" :disabled="!!pending || !!blocked">{{ pending === 'save' ? '正在保存…' : '保存设置' }}</button>
+          <button class="hd-primary" type="submit" :disabled="!!pending || !!blocked || (page === '访问方式' && needsPairing && !totpSetup)">{{ pending === 'save' ? '正在保存…' : '保存设置' }}</button>
         </div>
       </div>
     </form>
   </HostDialog>
 </template>
+
+<style scoped>
+.hd-totp-current { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; margin-top: 8px; }
+</style>

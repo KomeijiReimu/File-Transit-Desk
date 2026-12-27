@@ -13,6 +13,7 @@ type HostChange struct {
 	AdminChanged       bool
 	NewAdminUsername   string
 	RemoteAdminChanged bool
+	TOTPChanged        bool
 	ResourceIDs        []string
 	GuestHash          string
 	DisableGuest       bool
@@ -57,6 +58,11 @@ func (s *Store) ApplyHostChange(change HostChange, publish func() error) (bool, 
 	}
 	if change.AdminChanged || change.RemoteAdminChanged {
 		if err := revokeHostAdmin(tx); err != nil {
+			return false, err
+		}
+	}
+	if change.TOTPChanged {
+		if err := revokeTOTP(tx); err != nil {
 			return false, err
 		}
 	}

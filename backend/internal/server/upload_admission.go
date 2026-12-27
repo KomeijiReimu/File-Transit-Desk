@@ -48,6 +48,9 @@ func (s *Server) acquireUploadPermit(c *fiber.Ctx, dirID, expectedFingerprint, o
 			_ = conn.Close()
 		}
 	}}
+	if generation, ok := c.Locals("totpGeneration").(uint64); ok {
+		permit.totpGeneration = &generation
+	}
 	s.transferGateMu.RLock()
 	defer s.transferGateMu.RUnlock()
 	if s.runtime != nil && s.runtime.forceStop {
@@ -107,6 +110,10 @@ func (s *Server) commitUploadCandidate(ctx context.Context, permitID, dirID, exp
 	permit, bound := s.transfers.boundUploadPermit(permitID, dirID, expectedFingerprint)
 	if !bound {
 		return false, fiber.NewError(fiber.StatusForbidden, "上传位置已变化，请重新开始上传。")
+	}
+	// Direct multipart uploads have no lease in SQLite to revoke.
+	if permit.totpGeneration != nil && *permit.totpGeneration != s.totpGeneration.Load() {
+		return false, fiber.ErrUnauthorized
 	}
 	currentDir, ok := s.cfg().Dir(dirID)
 	if !ok || !s.matchesUploadBinding(permit.OwnerType, expectedFingerprint, currentDir) {

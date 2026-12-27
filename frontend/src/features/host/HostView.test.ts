@@ -15,6 +15,8 @@ const loopback = 'http://127.0.0.1:17878'
 const address = '[data-testid="host-address"]'
 const mainQR = 'img[alt="局域网共享二维码"]'
 const linkQR = 'img[alt="临时收件二维码"], img[alt="临时下载二维码"]'
+const totpQR = 'img[alt="绑定验证器二维码"]'
+const totpSetup = { secret: 'JBSWY3DPEHPK3PXP', uri: 'otpauth://totp/Desk?secret=JBSWY3DPEHPK3PXP' }
 const rows = '[data-testid="host-resource"]'
 const transfer = '[data-testid="host-transfer"]'
 let wrapper: VueWrapper
@@ -55,6 +57,7 @@ function fixture(endpoint: string, request: RequestInit) {
     }
     case 'profile?mode=server': return Response.json(server)
     case 'profile?mode=quick': return Response.json(state.settings)
+    case 'totp-setup': return Response.json(totpSetup)
     case 'start':
       state.running = true
       state.managementId = `generation-${requests('start').length}`
@@ -69,9 +72,10 @@ function fixture(endpoint: string, request: RequestInit) {
       break
     case 'save': {
       if (saveError) return Response.json({ error: saveError }, { status: 409 })
-      const { password, guestPassword, accessPassword, disableGuest, dropId, resources, ...settings } = JSON.parse(request.body as string) as SaveRequest
+      const { password, guestPassword, accessPassword, disableGuest, totpSecret, totpCode, dropId, resources, ...settings } = JSON.parse(request.body as string) as SaveRequest
       if (password) state.adminConfigured = true
       if (guestPassword || disableGuest) state.guestEnabled = !disableGuest
+      if (totpSecret && totpCode) settings.totpConfigured = true
       // Match Go SetResources + Resources: allocate IDs first, read directories before files.
       const assigned = resources.map((r, i) => ({ ...r, id: r.id || `new${i}` }))
       const ordered = [...assigned.filter(r => r.type === 'directory'), ...assigned.filter(r => r.type === 'file')]
@@ -615,7 +619,7 @@ describe('本机控制中心', () => {
     expect(requests('start')).toHaveLength(0)
   })
 
-  it('未设置密钥时不得启用动态验证码；允许浏览器登录管理员账号不隐式开启其他权限', async () => {
+  it('没有密钥时也显示动态验证码开关；允许浏览器登录管理员账号不隐式开启其他权限', async () => {
     state.settings = server
     state.adminConfigured = true
     await openDesk()
@@ -624,10 +628,95 @@ describe('本机控制中心', () => {
     await press(toggle('允许浏览器登录管理员账号'))
     expect(field('管理员账号').element.value).toBe(server.username)
     expect(field('管理员密码').element.value).toBe('')
-    const usable = dialog('设置').findAll('[role="switch"]:not(:disabled):not([aria-disabled="true"])')
-    expect(usable.map(control => nameOf(control.element))).not.toContain('允许使用动态验证码')
+    expect(toggle('允许使用动态验证码').element.checked).toBe(false)
+    expect(requests('totp-setup')).toHaveLength(0)
     await click('保存设置')
     expect(payload('save')).toEqual({ ...server, remoteAdmin: true })
+  })
+
+  it('不开放管理员登录也能扫码或手动绑定；仅在首次绑定时提交密钥和六位动态码', async () => {
+    state.settings = server
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    await press(toggle('允许使用动态验证码'))
+    expectAdminFieldsHidden()
+    const setup = requests('totp-setup')[0].request
+    expect(setup.method).toBe('POST')
+    expect(payload('totp-setup')).toEqual({})
+    expect(new Headers(setup.headers).get('Authorization')).toBe('Bearer session-for-tab')
+    expect(toDataURL).toHaveBeenCalledWith(totpSetup.uri, expect.any(Object))
+    expect(dialog('设置').get(totpQR).attributes('src')).toMatch(/^data:image/)
+    await click('手动输入密钥')
+    expect(field('验证器密钥').element.value).toBe(totpSetup.secret)
+    await field('动态验证码').setValue('12345a')
+    await click('保存设置')
+    expect(requests('save')).toHaveLength(0)
+    expect(document.activeElement).toBe(field('动态验证码').element)
+    expect(field('动态验证码').attributes('aria-invalid')).toBe('true')
+    await field('动态验证码').setValue('012345')
+    await click('保存设置')
+    expect(payload('save')).toEqual({ ...server, totpEnabled: true, totpSecret: totpSetup.secret, totpCode: '012345' })
+    for (const enabled of [false, true]) {
+      await click('设置')
+      await click('访问方式')
+      expect(toggle('允许使用动态验证码').element.checked).toBe(!enabled)
+      await press(toggle('允许使用动态验证码'))
+      expect(wrapper.find(totpQR).exists()).toBe(false)
+      await click('保存设置')
+      expect(payload('save', enabled ? 2 : 1)).toEqual({ ...server, totpConfigured: true, totpEnabled: enabled })
+    }
+    expect(requests('totp-setup')).toHaveLength(1)
+  })
+
+  it('更换验证器时可取消；迟到的密钥不能覆盖新绑定，保存错误不能泄露验证码或密钥', async () => {
+    state.settings = { ...server, totpConfigured: true, totpEnabled: true }
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    const finish = holdRequest('totp-setup')
+    await click('更换验证器')
+    expect(button('保存设置').element.disabled).toBe(true)
+    await click('取消更换')
+    expect(requests('totp-setup')[0].request.signal?.aborted).toBe(true)
+    expect(button('保存设置').element.disabled).toBe(false)
+    delete delayed['totp-setup']
+    await click('更换验证器')
+    await click('数据位置')
+    expect(button('迁移数据').element.disabled).toBe(true)
+    await click('访问方式')
+    await click('手动输入密钥')
+    finish(Response.json({ secret: 'STALE', uri: 'otpauth://totp/Desk?secret=STALE' }))
+    await flushPromises()
+    expect(field('验证器密钥').element.value).toBe(totpSetup.secret)
+    await field('动态验证码').setValue('123456')
+    for (const secret of [totpSetup.secret, '123456']) {
+      saveError = `拒绝保存 ${secret}`
+      await click('保存设置')
+      expect(dialog('设置').get('[role="alert"]').text()).not.toContain(secret)
+    }
+    saveError = ''
+    await click('保存设置')
+    expect(payload('save', 2)).toEqual({ ...server, totpConfigured: true, totpEnabled: true, totpSecret: totpSetup.secret, totpCode: '123456' })
+  })
+
+  it('绑定失败可重试，二维码生成失败可手动绑定，关闭开关后不提交绑定信息', async () => {
+    state.settings = server
+    await openDesk()
+    await click('设置')
+    await click('访问方式')
+    delayed['totp-setup'] = Promise.resolve(Response.json({ error: '失败' }, { status: 409 }))
+    await press(toggle('允许使用动态验证码'))
+    expect(button('保存设置').element.disabled).toBe(true)
+    delete delayed['totp-setup']
+    vi.mocked(toDataURL).mockRejectedValueOnce(new Error('QR failed'))
+    await click('重试')
+    expect(field('验证器密钥').element.value).toBe(totpSetup.secret)
+    await field('动态验证码').setValue('123456')
+    await press(toggle('允许使用动态验证码'))
+    expect(wrapper.find('#hd-totp-secret').exists()).toBe(false)
+    await click('保存设置')
+    expect(payload('save')).toEqual(server)
   })
 
   it.each(['open', 'password'] as const)('%s 访问方式可以单独启停访客消息，不能更改账号权限或重置密码', async access => {

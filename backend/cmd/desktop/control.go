@@ -18,6 +18,7 @@ import (
 	"filetrans-backend/internal/host"
 	"filetrans-backend/internal/security"
 	"filetrans-backend/web"
+	"github.com/pquerna/otp/totp"
 )
 
 // The local control plane must stay available even while the data plane
@@ -233,7 +234,7 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 	// Even commands without arguments send {}. Don't change lifecycle state
 	// on a partial request: closing a connection with unread bytes can also
 	// reset it before the caller receives the response.
-	if path == "start" || path == "stop" || path == "stop-now" || path == "quit" {
+	if path == "start" || path == "stop" || path == "stop-now" || path == "quit" || path == "totp-setup" {
 		var command *struct{}
 		if !parseBody(w, r, &command) {
 			return
@@ -245,10 +246,21 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 	}
 	var err error
 	switch path {
+	case "totp-setup":
+		// Generate a new candidate only. Never export the configured key.
+		key, err := totp.Generate(totp.GenerateOpts{Issuer: "File Transit Desk", AccountName: "Desk", SecretSize: 20})
+		if err != nil {
+			reject(w, http.StatusInternalServerError, "无法生成配对密钥，请重试。")
+			return
+		}
+		respond(w, http.StatusOK, map[string]string{"secret": key.Secret(), "uri": key.URL()})
+		return
 	case "save":
 		var settings struct {
 			host.Settings
-			DropID dropID `json:"dropId"`
+			DropID     dropID  `json:"dropId"`
+			TOTPSecret *string `json:"totpSecret"`
+			TOTPCode   *string `json:"totpCode"`
 		}
 		if !parseBody(w, r, &settings) {
 			return
@@ -256,6 +268,13 @@ func (c *control) change(w http.ResponseWriter, r *http.Request, path string) {
 		if settings.Revision == "" {
 			reject(w, http.StatusConflict, "请重新打开设置，确认最新内容后再保存。")
 			return
+		}
+		if settings.TOTPSecret != nil || settings.TOTPCode != nil {
+			if settings.TOTPSecret == nil || *settings.TOTPSecret == "" || settings.TOTPCode == nil || *settings.TOTPCode == "" {
+				reject(w, http.StatusBadRequest, "请提供配对密钥和 6 位动态码。")
+				return
+			}
+			settings.Settings.TOTPSecret, settings.Settings.TOTPCode = *settings.TOTPSecret, *settings.TOTPCode
 		}
 		var added []host.ResourceAddition
 		if settings.DropID != "" {

@@ -130,6 +130,15 @@ export async function configure(desk, access, { admin, guest, visitorChat = fals
   return state
 }
 
+export async function saveTotp(desk, form, enabled) {
+  const running = desk.state.running
+  const state = await transition(desk, 'save', button(form, '保存设置'), next =>
+    next.settings.access === 'accounts' && next.settings.totpEnabled === enabled && next.settings.totpConfigured
+    && next.running === running, { localOnly: true })
+  assert(!Object.hasOwn(state.settings, 'totpSecret') && !Object.hasOwn(state.settings, 'totpCode'))
+  await form.waitFor({ state: 'hidden' })
+}
+
 async function checkAddress(page, origin) {
   const address = page.getByTestId('host-address')
   await address.waitFor()

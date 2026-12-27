@@ -86,6 +86,10 @@ func TestDeskAccountPolicy(t *testing.T) {
 		t.Fatal("accepted TOTP without a configured secret")
 	}
 	in.TOTPEnabled = false
+	if err := c.Save(in); !errors.Is(err, errSettingsChanged) {
+		t.Fatal("accepted forged pairing state")
+	}
+	in.TOTPConfigured = false
 	in.RegistrationEnabled, in.RegistrationApprovalRequired = true, true
 	if err := c.Save(in); err != nil {
 		t.Fatal(err)

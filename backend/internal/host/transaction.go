@@ -64,7 +64,8 @@ func (c *Controller) publishService(next *config.Config, change store.HostChange
 		if err != nil {
 			return err
 		}
-		if cfg.Legacy() || cfg.Database.Path != next.Database.Path || cfg.Auth.Admin != next.Auth.Admin {
+		if cfg.Legacy() || cfg.Database.Path != next.Database.Path || cfg.Auth.Admin != next.Auth.Admin ||
+			cfg.Accounts != next.Accounts || cfg.Auth.TOTPSecret != next.Auth.TOTPSecret {
 			return errors.New("账号设置写入后校验失败。")
 		}
 		loaded = cfg

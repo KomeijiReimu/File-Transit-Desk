@@ -53,6 +53,9 @@ func addedMembers(previous, next *config.AccountAccess) []string {
 }
 
 func (s *Server) canAccessResource(c *fiber.Ctx, dir config.Dir) bool {
+	if generation, ok := c.Locals("totpGeneration").(uint64); ok && generation != s.totpGeneration.Load() {
+		return false
+	}
 	a := dir.AccountAccess
 	if a == nil || c.Locals("role") == "admin" {
 		return true

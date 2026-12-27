@@ -11,6 +11,7 @@ const mode = ref<LoginMode>('account')
 const options = computed(() => authState.options)
 const passwordAccess = computed(() => options.value?.access === 'password')
 const adminLoginEnabled = computed(() => options.value?.adminLoginEnabled !== false)
+const totpLoginEnabled = computed(() => !!options.value?.totpEnabled && (!options.value.access || options.value.access === 'accounts'))
 const registering = ref(false)
 const registrationDone = ref<'pending' | 'active' | ''>('')
 const code = ref('')
@@ -37,13 +38,14 @@ const registrationBackButton = ref<HTMLButtonElement | null>(null)
 const tabsRef = ref<HTMLElement | null>(null)
 const modes = computed<Array<{ value: LoginMode; label: string }>>(() => [
   { value: 'account', label: '账号登录' },
-  ...(options.value?.totpEnabled ? [{ value: 'totp' as const, label: '动态验证码' }] : []),
+  ...(totpLoginEnabled.value ? [{ value: 'totp' as const, label: '动态验证码' }] : []),
   ...(adminLoginEnabled.value ? [{ value: 'admin' as const, label: '管理员' }] : []),
 ])
 const sessionUnavailable = computed(() => authState.status === 'unavailable')
 const showUnavailableState = computed(() => sessionUnavailable.value || (reconnecting.value && authState.status === 'authenticated'))
 
 function setMode(nextMode: LoginMode, focusTab = false) {
+  if (nextMode !== 'totp') code.value = ''
   mode.value = nextMode
   registering.value = false
   error.value = ''
@@ -99,6 +101,7 @@ async function reconnect() {
 async function submit() {
   if (loading.value || !options.value || options.value.access === 'open') return
   if (mode.value === 'admin' && !adminLoginEnabled.value) return
+  if (mode.value === 'totp' && !totpLoginEnabled.value) return
   error.value = ''
   codeError.value = ''
   usernameError.value = ''
@@ -111,8 +114,7 @@ async function submit() {
       return
     }
   } else if (mode.value === 'totp') {
-    code.value = code.value.replace(/\D/g, '').slice(0, 6)
-    if (code.value.length !== 6) {
+    if (!/^\d{6}$/.test(code.value)) {
       codeError.value = '请输入 6 位动态验证码。'
       codeInput.value?.focus()
       return
@@ -161,6 +163,9 @@ watch(adminLoginEnabled, (enabled) => {
   username.value = ''
   setMode('account')
 })
+watch(totpLoginEnabled, (enabled) => {
+  if (!enabled && mode.value === 'totp') setMode('account')
+})
 watch(code, () => { codeError.value = '' })
 watch(username, () => { usernameError.value = '' })
 watch(password, () => { passwordError.value = ''; confirmationError.value = '' })
@@ -173,6 +178,7 @@ watch(() => authState.status, (status) => {
   passwordVisible.value = false
   if (status === 'anonymous') void prepareAccess()
   else {
+    code.value = ''
     password.value = ''
     confirmPassword.value = ''
     registering.value = false
@@ -234,10 +240,12 @@ watch(() => authState.status, (status) => {
         </div>
 
         <div :id="`login-panel-${mode}`" :key="registering ? 'register' : mode" class="login-fields" :role="registering ? undefined : 'tabpanel'" :aria-labelledby="registering ? undefined : `login-tab-${mode}`">
-          <label v-if="mode === 'totp'">动态验证码
-            <input ref="codeInput" v-model="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位数字" :aria-invalid="Boolean(codeError)" aria-describedby="login-code-error" :disabled="loading" />
-            <small v-if="codeError" id="login-code-error" class="field-error">{{ codeError }}</small>
-          </label>
+          <template v-if="mode === 'totp'">
+            <label>动态验证码
+              <input ref="codeInput" v-model="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位数字" :aria-invalid="Boolean(codeError)" :aria-describedby="codeError ? 'login-code-error' : undefined" :disabled="loading" />
+            </label>
+            <small v-if="codeError" id="login-code-error" class="field-error" role="alert">{{ codeError }}</small>
+          </template>
           <template v-else>
             <label>账号
               <input ref="usernameInput" v-model="username" autocomplete="username" autocapitalize="none" spellcheck="false" :aria-invalid="Boolean(usernameError)" aria-describedby="login-username-error" :disabled="loading" />

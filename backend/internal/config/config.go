@@ -804,6 +804,26 @@ func normalizeTOTPSecret(secret string) string {
 	return strings.ToUpper(secret)
 }
 
+// PairingSecret accepts Base32 with optional grouping spaces or padding. Do
+// not forward decoder errors or the submitted text to the control client.
+func PairingSecret(raw string) (string, error) {
+	invalid := errors.New("配对密钥格式有误，请重新配对。")
+	if len(raw) > 256 || strings.ContainsAny(raw, "\r\n") {
+		return "", invalid
+	}
+	secret := normalizeTOTPSecret(raw)
+	decoded, err := base32.StdEncoding.DecodeString(secret + strings.Repeat("=", (8-len(secret)%8)%8))
+	if err != nil || validateSecretLength(decoded) != nil {
+		return "", invalid
+	}
+	canonical := base32.StdEncoding.EncodeToString(decoded)
+	unpadded := strings.TrimRight(canonical, "=")
+	if secret != canonical && secret != unpadded {
+		return "", invalid
+	}
+	return unpadded, nil
+}
+
 func validateBase32Secret(secret string) error {
 	if decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret); err == nil {
 		return validateSecretLength(decoded)
