@@ -72,7 +72,7 @@ func TestDeskTOTPBindingAndRotation(t *testing.T) {
 	}
 	shared("GET", "/api/files/list?dirId=inbox", "", 404)
 	for _, pair := range [][2]string{{"bad-secret!", "000000"}, {"", "123456"}, {second, ""}, {second, "no-code"}, {second, "1234567"}, {second, "000000"}} {
-		if pair[0] == second && totp.Validate(pair[1], second, time.Now()) {
+		if pair[0] == second && totp.Validate(pair[1], second) {
 			// Even 000000 is occasionally a legitimate time-based code.
 			continue
 		}

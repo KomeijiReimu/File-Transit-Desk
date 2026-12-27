@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"filetrans-backend/internal/config"
@@ -463,7 +462,7 @@ func (c *Controller) validateTOTP(in *Settings, target Settings) error {
 	if err != nil {
 		return err
 	}
-	if len(in.TOTPCode) != 6 || strings.Trim(in.TOTPCode, "0123456789") != "" || !totp.Validate(in.TOTPCode, secret, time.Now()) {
+	if len(in.TOTPCode) != 6 || strings.Trim(in.TOTPCode, "0123456789") != "" || !totp.Validate(in.TOTPCode, secret) {
 		return errors.New("动态码无效，请输入验证器当前显示的 6 位数字。")
 	}
 	in.TOTPSecret, in.TOTPCode = secret, ""
