@@ -1434,17 +1434,27 @@ def drop_directory(page, session, directory):
 
 
 def shell_drop(proc, main, page, path):
-    target = page.locator('.hd-dropzone')
-    target.scroll_into_view_if_needed(timeout=5000)
-    point = target.evaluate('''el => {
-        const r = el.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2
-        return el.contains(document.elementFromPoint(x, y)) && !el.disabled
-            ? [Math.round(x * devicePixelRatio), Math.round(y * devicePixelRatio)] : null
-    }''')
-    require(point and owned(proc, main) and user.IsWindowVisible(main), 'No visible Shell drop target.')
-    helper = Path(os.environ['RUNNER_TEMP']) / 'smoke-drop.exe'
-    result = subprocess.run([helper, str(main), str(proc.pid), *map(str, point), path], timeout=12)
-    require(result.returncode == 0, f'Native Shell drop failed at stage {result.returncode}.')
+    # The -send check hides/restores the owner twice. A successful DOM hit
+    # test alone doesn't mean another runner window isn't covering that point.
+    require(owned(proc, main) and user.IsWindowVisible(main) and not user.IsIconic(main),
+            'No visible Shell drop target.')
+    flags = 0x13  # SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    require(user.SetWindowPos(main, W.HWND(-1), 0, 0, 0, 0, flags), 'Cannot expose the test window.')
+    try:
+        target = page.locator('.hd-dropzone')
+        target.scroll_into_view_if_needed(timeout=5000)
+        point = target.evaluate('''el => {
+            const r = el.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2
+            return el.contains(document.elementFromPoint(x, y)) && !el.disabled
+                ? [Math.round(x * devicePixelRatio), Math.round(y * devicePixelRatio)] : null
+        }''')
+        require(point and owned(proc, main), 'No active drop zone in the test window.')
+        helper = Path(os.environ['RUNNER_TEMP']) / 'smoke-drop.exe'
+        result = subprocess.run([helper, str(main), str(proc.pid), *map(str, point), path], timeout=12)
+        require(result.returncode == 0, f'Native Shell drop failed at stage {result.returncode}.')
+    finally:
+        if owned(proc, main):
+            require(user.SetWindowPos(main, W.HWND(-2), 0, 0, 0, 0, flags), 'Cannot restore test window order.')
 
 
 def check_directory_drop(proc, main, page, origin, data, resources, output, evidence):

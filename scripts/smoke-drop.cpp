@@ -101,7 +101,8 @@ static int drag(const wchar_t *path) {
         L"STATIC", L"", WS_POPUP | WS_VISIBLE | SS_NOTIFY, point.x - 32, point.y - 6,
         12, 12, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     POINT from = {point.x - 26, point.y};
-    if (!origin || !SetCursorPos(from.x, from.y) || WindowFromPoint(from) != origin ||
+    if (!origin || !SetWindowPos(origin, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE) ||
+        !SetCursorPos(from.x, from.y) || WindowFromPoint(from) != origin ||
         (GetAsyncKeyState(VK_LBUTTON) & 0x8000) || !button(MOUSEEVENTF_LEFTDOWN)) {
         if (origin) DestroyWindow(origin);
         data->Release();
@@ -144,9 +145,14 @@ int wmain(int argc, wchar_t **argv) {
     wchar_t name[64] = {};
     point = { _wtol(argv[3]), _wtol(argv[4]) };
     POINT previous;
-    if (!GetWindowThreadProcessId(target, &pid) || pid != wcstoul(argv[2], nullptr, 10) ||
-        !GetClassNameW(target, name, 64) || wcscmp(name, L"FileTransitDeskControl") ||
-        !ClientToScreen(target, &point) || !overControl(point) || !GetCursorPos(&previous)) return 2;
+    if (!GetWindowThreadProcessId(target, &pid) || pid != wcstoul(argv[2], nullptr, 10)) return 2;
+    if (!GetClassNameW(target, name, 64) || wcscmp(name, L"FileTransitDeskControl")) return 8;
+    if (!ClientToScreen(target, &point)) return 9;
+    // Never press through an unrelated window, even during a z-order change.
+    const auto deadline = GetTickCount64() + 1500;
+    while (!overControl(point) && GetTickCount64() < deadline) Sleep(30);
+    if (!overControl(point)) return 10;
+    if (!GetCursorPos(&previous)) return 11;
     if (FAILED(OleInitialize(nullptr))) return 3;
     int result = drag(argv[5]);
     SetCursorPos(previous.x, previous.y);
