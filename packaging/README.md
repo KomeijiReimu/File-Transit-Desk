@@ -69,4 +69,6 @@ curl -fsS --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:17878/
 | Android 正式签名 | `android-signing` | `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` |
 | GHCR 双架构镜像 | `container-release`，`PUBLISH_GHCR=true` | 作业的 `GITHUB_TOKEN` 需要 `packages: write` |
 
-推送受保护的 `v` 版本标签（如 `v2.0.0`）触发 [Draft release](../.github/workflows/release.yml)。开启 GHCR 时，该任务会在创建草稿前发布版本镜像。Windows 签名开关关闭时生成未签名程序，macOS 关闭时使用临时签名、不公证；启用后签名失败会阻止打包。缺少 Android 签名材料时，草稿不含 APK。检查草稿列出的提交、签名状态、校验和及下载项后再公开发布。
+推送受保护的 `v` 版本标签（如 `v2.0.0`）触发 [Draft release](../.github/workflows/release.yml)。开启 GHCR 时，该任务会在创建草稿前发布版本镜像。Windows 签名开关关闭时生成未签名程序，macOS 关闭时使用临时签名、不公证；启用后签名失败会阻止打包。
+
+Android 正式版沿用 `v2.0.0` 的发行密钥，包名为 `desk.transit`。签名证书 SHA-256 为 `14f9c1b4b24d0dc8e776a218934213a7c633f2e6e234a743a54295897237fe0a`。签名材料不全或证书不匹配时，发行流程会停止。公开发布前，确认 APK 的 `versionCode` 高于上一正式版，并核对草稿中的提交、签名状态、校验和及下载项。

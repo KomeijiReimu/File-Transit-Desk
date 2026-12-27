@@ -10,6 +10,15 @@ on:
         type: boolean
         default: false
   workflow_call:
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: true
+      ANDROID_KEYSTORE_PASSWORD:
+        required: true
+      ANDROID_KEY_ALIAS:
+        required: true
+      ANDROID_KEY_PASSWORD:
+        required: true
     outputs:
       signed_release:
         description: A protected version tag was signed and verified using the Android release key
@@ -130,7 +139,7 @@ jobs:
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref_protected
         with:
           name: android-signing-input
-          path: packages/*.apk
+          path: packages/unsigned.apk
           retention-days: 1
           if-no-files-found: error
 
@@ -196,26 +205,28 @@ jobs:
       signed_release: ${{ steps.release.outputs.signed_release }}
     steps:
       # Do not check out or execute project code in the signing environment.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: android-signing-input
           path: packages
-      - *android
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
       - run: sdkmanager "build-tools;$BUILD_TOOLS"
       - id: release
-        name: Sign and verify release (debug only without credentials)
+        name: Sign the release APK and verify the v2.0.0 signing identity
         shell: bash
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CERT_SHA256: '14f9c1b4b24d0dc8e776a218934213a7c633f2e6e234a743a54295897237fe0a'
         run: |
           set -euo pipefail
           if [[ -z "$KEYSTORE" || -z "$STORE_PASS" || -z "$KEY_ALIAS" || -z "$KEY_PASS" ]]; then
-            echo 'signed_release=false' >> "$GITHUB_OUTPUT"
-            echo '::warning::Release credentials missing. Only a debug APK will be available.'
-            exit 0
+            echo '::error::Android release signing credentials are incomplete.'
+            exit 1
           fi
           umask 077
           key=$(mktemp "$RUNNER_TEMP/android-signing.XXXXXXXX")
@@ -225,11 +236,16 @@ jobs:
           apk=packages/FileTransitDesk-Android-arm64.apk
           "$tools/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS \
             --key-pass env:KEY_PASS --out "$apk" packages/unsigned.apk
-          "$tools/apksigner" verify --verbose "$apk"
+          report=$("$tools/apksigner" verify --verbose --print-certs "$apk")
+          grep -Fxq 'Number of signers: 1' <<< "$report"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $CERT_SHA256" <<< "$report" || {
+            echo '::error::The Android signing certificate does not match the published app.'
+            exit 1
+          }
           "$tools/zipalign" -c -P 16 4 "$apk"
           echo 'signed_release=true' >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-apk
-          path: packages/FileTransitDesk-Android-arm64*.apk
+          path: packages/FileTransitDesk-Android-arm64.apk
           if-no-files-found: error
