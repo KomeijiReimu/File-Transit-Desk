@@ -5092,9 +5092,6 @@ func TestCapabilityResponsesAlwaysSetSecurityHeadersIncludingRange(t *testing.T)
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.DB.Close()
-	if err := st.CreateSession("capability-session", time.Now().Add(time.Hour), "user", ""); err != nil {
-		t.Fatalf("create session: %v", err)
-	}
 	fingerprint := testResourceFingerprint(t, cfg, "default")
 	for _, token := range []*store.Token{
 		{Hash: security.HashToken("capability-download"), Type: "download", DirID: "default", Path: "capability.txt", ResourceFingerprint: fingerprint, MaxUses: 2, ExpiresAt: sqlNullTime(time.Now().Add(time.Hour))},
@@ -5105,6 +5102,9 @@ func TestCapabilityResponsesAlwaysSetSecurityHeadersIncludingRange(t *testing.T)
 		}
 	}
 	app := New(cfg, st)
+	if err := st.CreateSession("capability-session", time.Now().Add(time.Hour), "user", ""); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
 	request := func(method, path, body, sessionID string, headers map[string]string) *http.Response {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		if body != "" {
@@ -6177,13 +6177,13 @@ func TestDirectoryAndPickerBoundedPaginationContract(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.DB.Close()
+	app := New(cfg, st)
 	if err := st.CreateSession("bounded-user", time.Now().Add(time.Hour), "user", ""); err != nil {
 		t.Fatalf("create user session: %v", err)
 	}
 	if err := st.CreateSession("bounded-admin", time.Now().Add(time.Hour), "admin", ""); err != nil {
 		t.Fatalf("create admin session: %v", err)
 	}
-	app := New(cfg, st)
 
 	list := func(path, session string, out any) *http.Response {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -6332,13 +6332,13 @@ func TestListingPageSizeClampsBeforeOffsetForFilesAndPicker(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.DB.Close()
+	app := New(cfg, st)
 	if err := st.CreateSession("clamp-user", time.Now().Add(time.Hour), "user", ""); err != nil {
 		t.Fatalf("create user session: %v", err)
 	}
 	if err := st.CreateSession("clamp-admin", time.Now().Add(time.Hour), "admin", ""); err != nil {
 		t.Fatalf("create admin session: %v", err)
 	}
-	app := New(cfg, st)
 	filePage := func(page, pageSize string) fileListResponse {
 		req := httptest.NewRequest(http.MethodGet, "/api/files/list?dirId=default&page="+page+"&pageSize="+pageSize, nil)
 		req.AddCookie(&http.Cookie{Name: "sid", Value: "clamp-user"})

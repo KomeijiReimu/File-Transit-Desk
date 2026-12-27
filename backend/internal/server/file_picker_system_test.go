@@ -31,13 +31,13 @@ func TestAdminPickerSystemResolveAndRestrictedMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.DB.Close()
+	app := New(cfg, st)
 	if err := st.CreateSession("admin", time.Now().Add(time.Hour), "admin", "admin"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.CreateSession("user", time.Now().Add(time.Hour), "user", ""); err != nil {
 		t.Fatal(err)
 	}
-	app := New(cfg, st)
 	type resolveResponse struct {
 		Root     filePickerRootDTO `json:"root"`
 		Path     string            `json:"path"`

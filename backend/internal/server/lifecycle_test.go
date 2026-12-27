@@ -333,7 +333,8 @@ func TestStartupMaintenanceRunsImmediatelyInBackground(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	past := time.Now().Add(-time.Hour)
-	if err := st.CreateSession("expired-startup-session", past, "user", ""); err != nil {
+	// Exercise expiry maintenance, not first-binding revocation.
+	if err := st.CreateSession("expired-startup-session", past, "admin", ""); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
 	if err := st.CreateToken(&store.Token{Hash: "expired-startup-token", Type: "download", DirID: "default", ExpiresAt: sql.NullTime{Time: past, Valid: true}}); err != nil {

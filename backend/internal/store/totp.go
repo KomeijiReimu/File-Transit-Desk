@@ -3,7 +3,6 @@ package store
 import (
 	"crypto/sha256"
 	"database/sql"
-	"errors"
 )
 
 // CheckTOTPBinding runs before serving account requests. The digest detects
@@ -18,9 +17,10 @@ func (s *Store) CheckTOTPBinding(enabled bool, secret string) error {
 		return err
 	}
 	digest := sha256.Sum256([]byte(secret))
+	// An upgraded database has no binding to prove that its existing grants
+	// were issued under this key. Retire them once, in the same transaction.
 	var changed bool
-	err = tx.QueryRow(`SELECT digest<>? FROM totp_binding WHERE slot=1`, digest[:]).Scan(&changed)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM totp_binding WHERE slot=1 AND digest=?)`, digest[:]).Scan(&changed); err != nil {
 		return err
 	}
 	if !enabled || changed {
@@ -28,7 +28,7 @@ func (s *Store) CheckTOTPBinding(enabled bool, secret string) error {
 			return err
 		}
 	}
-	if changed || errors.Is(err, sql.ErrNoRows) {
+	if changed {
 		if _, err := tx.Exec(`INSERT OR REPLACE INTO totp_binding(slot,digest) VALUES (1,?)`, digest[:]); err != nil {
 			return err
 		}
