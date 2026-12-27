@@ -128,12 +128,20 @@ func (v *nativeControl) configure() bool {
 }
 
 func (v *nativeControl) popup(a *webPopupArgs) {
-	syscall.SyscallN(a.vtbl.putHandled, uintptr(unsafe.Pointer(a)), 1)
+	if a == nil || a.vtbl == nil {
+		return
+	}
+	hr, _, _ := syscall.SyscallN(a.vtbl.putHandled, uintptr(unsafe.Pointer(a)), 1)
+	if int32(hr) < 0 || v.exiting {
+		return
+	}
 	user, ok := webInt32(unsafe.Pointer(a), a.vtbl.getUserInitiated)
 	if !ok || user == 0 {
 		return
 	}
-	go openControlLink(webURI(unsafe.Pointer(a), a.vtbl.getURI), v.document, true)
+	// Resolve the borrowed COM arguments on this STA before returning to WebView2.
+	uri := webURI(unsafe.Pointer(a), a.vtbl.getURI)
+	go openControlLink(uri, v.document, true)
 }
 
 func (v *nativeControl) allowNavigation(a *webStartingArgs) bool {

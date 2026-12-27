@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -16,9 +17,26 @@ func openControlLink(raw, document string, userInitiated bool) {
 	if !externalControlLink(raw, document, userInitiated) {
 		return
 	}
-	if target, err := windows.UTF16PtrFromString(raw); err == nil {
-		_ = windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), target, nil, nil, windows.SW_SHOWNORMAL)
+	if err := launchControlURL(raw); err != nil {
+		showDesktopError("无法打开链接。请检查 Windows 的默认浏览器设置。")
 	}
+}
+
+var launchControlURL = shellOpenURL
+
+func shellOpenURL(raw string) error {
+	target, err := windows.UTF16PtrFromString(raw)
+	if err != nil {
+		return err
+	}
+	// Shell extensions may use COM. This runs off the WebView2 callback thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if hr, _, _ := winOLE.NewProc("OleInitialize").Call(0); int32(hr) < 0 {
+		return errControlWindow
+	}
+	defer winOLE.NewProc("OleUninitialize").Call()
+	return windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), target, nil, nil, windows.SW_SHOWNORMAL)
 }
 
 const (

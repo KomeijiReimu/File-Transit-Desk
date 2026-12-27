@@ -160,7 +160,8 @@ func TestWindowsWebViewABISlots(t *testing.T) {
 		{unsafe.Offsetof(s.putWebMessage), 6}, {unsafe.Offsetof(s.putStatusBar), 10}, {unsafe.Offsetof(s.putDevTools), 12},
 		{unsafe.Offsetof(s.putContextMenus), 14}, {unsafe.Offsetof(s.putHostObjects), 16},
 		{unsafe.Offsetof(webStartingVtbl{}.getURI), 3}, {unsafe.Offsetof(webStartingVtbl{}.putCancel), 8},
-		{unsafe.Offsetof(webPopupVtbl{}.getURI), 3}, {unsafe.Offsetof(webPopupVtbl{}.putHandled), 7},
+		{unsafe.Offsetof(webPopupVtbl{}.getURI), 3}, {unsafe.Offsetof(webPopupVtbl{}.putHandled), 6},
+		{unsafe.Offsetof(webPopupVtbl{}.getHandled), 7},
 		{unsafe.Offsetof(webPopupVtbl{}.getUserInitiated), 8}, {unsafe.Offsetof(webFailedVtbl{}.getFailedKind), 3},
 		{unsafe.Offsetof(webCompletedVtbl{}.getSuccess), 3}, {unsafe.Offsetof(webCompletedVtbl{}.getErrorStatus), 4},
 	} {

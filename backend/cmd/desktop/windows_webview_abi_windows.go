@@ -93,9 +93,12 @@ type webStartingVtbl struct {
 type webPopupArgs struct{ vtbl *webPopupVtbl }
 type webPopupVtbl struct {
 	combridge.IUnknownVtbl
-	getURI                       uintptr // 3
-	_                            [3]uintptr
-	putHandled, getUserInitiated uintptr // 7..8
+	getURI                     uintptr // 3
+	putNewWindow, getNewWindow uintptr // 4..5
+	// Unlike Cancel, the setter comes first. Calling slot 7 with TRUE makes
+	// the runtime write a BOOL through address 1 instead of handling the popup.
+	putHandled, getHandled uintptr // 6..7
+	getUserInitiated       uintptr // 8
 }
 
 type webCompletedArgs struct{ vtbl *webCompletedVtbl }
