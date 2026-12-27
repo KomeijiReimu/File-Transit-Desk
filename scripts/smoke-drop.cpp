@@ -3,13 +3,14 @@
 // bypass WebView2's native drop target. Only our test window may receive it.
 #include <windows.h>
 #include <shlobj.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 
 static HWND target;
 static POINT point;
-static bool accepted, released;
+static std::atomic_bool entered{false}, accepted{false}, dropping{false}, finished{false};
 static ULONGLONG started;
 
 static bool overControl(POINT p) {
@@ -23,15 +24,30 @@ static bool button(DWORD flags) {
     return SendInput(1, &input, sizeof(input)) == 1;
 }
 
-static void CALLBACK moveWithinTarget(HWND, UINT, UINT_PTR, DWORD) {
-    if (released) return;
-    static bool alternate;
-    alternate = !alternate;
-    POINT p = {point.x + alternate, point.y};
-    if (!overControl(p) || GetTickCount64() - started >= 5000) accepted = false;
-    else if (!accepted && SetCursorPos(p.x, p.y)) return;
-    // OLE queries the source on button changes. Movement alone isn't enough.
-    released = button(MOUSEEVENTF_LEFTUP);
+// DoDragDrop owns the source STA's modal loop. A WM_TIMER on that thread
+// cannot reliably drive the gesture (or its timeout). Keep COM entirely on
+// the STA; only move and release the mouse from this runner input thread.
+static DWORD WINAPI driveMouse(void *) {
+    unsigned moves = 0;
+    while (!finished && GetTickCount64() - started < 5000) {
+        Sleep(40);
+        // Some OLE versions first query the source only after input changes.
+        if (finished) break;
+        POINT p = {point.x + LONG(moves % 2), point.y};
+        if (!overControl(p)) break;
+        POINT actual;
+        if (moves && accepted && GetCursorPos(&actual) && overControl(actual)) {
+            dropping = true;
+            break;
+        }
+        if (!SetCursorPos(p.x, p.y)) break;
+        ++moves;
+    }
+    const bool released = button(MOUSEEVENTF_LEFTUP);
+    std::printf("Shell gesture entered=%d moves=%u accepted=%d dropping=%d released=%d\n",
+                entered.load(), moves, accepted.load(), dropping.load(), released);
+    std::fflush(stdout);
+    return released ? 0 : 1;
 }
 
 class Source final : public IDropSource {
@@ -49,12 +65,14 @@ public:
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override { return --refs; }
     HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape, DWORD keys) override {
+        entered = true;
         POINT p;
         if (escape || GetTickCount64() - started >= 5000) return DRAGDROP_S_CANCEL;
         if (keys & MK_LBUTTON) return S_OK;
-        return released && accepted && GetCursorPos(&p) && overControl(p) ? DRAGDROP_S_DROP : DRAGDROP_S_CANCEL;
+        return dropping && accepted && GetCursorPos(&p) && overControl(p) ? DRAGDROP_S_DROP : DRAGDROP_S_CANCEL;
     }
     HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD effect) override {
+        entered = true;
         accepted = (effect & DROPEFFECT_COPY) != 0;
         return DRAGDROP_S_USEDEFAULTCURSORS;
     }
@@ -96,14 +114,20 @@ static int drag(const wchar_t *path) {
     }
     Source source;
     DWORD effect = DROPEFFECT_NONE;
-    UINT_PTR timer = down ? SetTimer(nullptr, 0, 40, moveWithinTarget) : 0;
-    HRESULT hr = timer ? DoDragDrop(data, &source, DROPEFFECT_COPY, &effect) : E_FAIL;
-    if (timer) KillTimer(nullptr, timer);
-    if (!released) button(MOUSEEVENTF_LEFTUP);
+    HANDLE driver = down ? CreateThread(nullptr, 0, driveMouse, nullptr, 0, nullptr) : nullptr;
+    std::printf("Shell source down=%d driver=%d\n", down, driver != nullptr);
+    std::fflush(stdout);
+    HRESULT hr = driver ? DoDragDrop(data, &source, DROPEFFECT_COPY, &effect) : E_FAIL;
+    finished = true;
+    if (driver) {
+        WaitForSingleObject(driver, INFINITE);
+        CloseHandle(driver);
+    }
+    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) button(MOUSEEVENTF_LEFTUP);
     DestroyWindow(origin);
     data->Release();
-    std::printf("Shell OLE drop down=%d released=%d hr=0x%08lx effect=%lu\n", down, released, static_cast<unsigned long>(hr), effect);
-    return hr == DRAGDROP_S_DROP && effect == DROPEFFECT_COPY ? 0 : 6;
+    std::printf("Shell OLE drop hr=0x%08lx effect=%lu\n", static_cast<unsigned long>(hr), effect);
+    return dropping && hr == DRAGDROP_S_DROP && effect == DROPEFFECT_COPY ? 0 : 6;
 }
 
 int wmain(int argc, wchar_t **argv) {
