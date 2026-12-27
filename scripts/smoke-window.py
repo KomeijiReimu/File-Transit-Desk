@@ -6,11 +6,13 @@ from collections import Counter
 from contextlib import nullcontext
 import ctypes as C
 from ctypes import wintypes as W
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 from statistics import median
 import subprocess
@@ -1431,11 +1433,25 @@ def drop_directory(page, session, directory):
         }))
 
 
-def check_directory_drop(page, origin, data, resources, output, evidence):
+def shell_drop(proc, main, page, path):
+    target = page.locator('.hd-dropzone')
+    target.scroll_into_view_if_needed(timeout=5000)
+    point = target.evaluate('''el => {
+        const r = el.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2
+        return el.contains(document.elementFromPoint(x, y)) && !el.disabled
+            ? [Math.round(x * devicePixelRatio), Math.round(y * devicePixelRatio)] : null
+    }''')
+    require(point and owned(proc, main) and user.IsWindowVisible(main), 'No visible Shell drop target.')
+    helper = Path(os.environ['RUNNER_TEMP']) / 'smoke-drop.exe'
+    result = subprocess.run([helper, str(main), str(proc.pid), *map(str, point), path], timeout=12)
+    require(result.returncode == 0, f'Native Shell drop failed at stage {result.returncode}.')
+
+
+def check_directory_drop(proc, main, page, origin, data, resources, output, evidence):
 
     # CDP-generated drag in the ordinary windowed controller, not physical OLE input.
     session = page.context.new_cdp_session(page)
-    result = evidence['directoryDrop'] = {'input': 'CDP Input.dispatchDragEvent', 'samples': [], 'matchedBoth': []}
+    result = evidence['directoryDrop'] = {'probeInput': 'CDP Input.dispatchDragEvent', 'samples': [], 'matchedBoth': []}
     outbox = data / 'outbox'
     # A fresh controller creates the outbox lazily on the first file import.
     require(data.resolve(strict=True) == data and not os.path.lexists(outbox), 'Expected no prior outbox.')
@@ -1525,7 +1541,8 @@ def check_directory_drop(page, origin, data, resources, output, evidence):
         result['stage'] = 'unassisted drop'
         folder = data.parent / '行程 资料'
         original = (folder / 'sample.txt').stat()
-        drop_directory(page, session, folder)
+        result['input'] = 'Shell IDataObject / DoDragDrop'
+        shell_drop(proc, main, page, folder)
         prefilled(folder, 3)
         form.get_by_role('checkbox', name='允许上传', exact=True).check(timeout=5000)
         require(not form.locator('[role=alert]').count() and page.url == origin + '/control'
@@ -1739,11 +1756,73 @@ def check_send_file(exe, proc, pair, page, origin, data, resources, output, evid
         document.dispose()
 
 
+def check_shell_file(proc, main, page, origin, data, evidence):
+    source = data.parent / '拖入 文件.txt'
+    contents = b'Disposable native file drop.\r\n'
+    source.write_bytes(contents)
+    shell_drop(proc, main, page, source)
+    form = page.get_by_role('dialog', name='导入文件', exact=True)
+    form.get_by_role('listitem').filter(has_text=source.name).wait_for(timeout=5000)
+    outbox = data / 'outbox'
+    require(not outbox.exists(), 'File copied before confirmation.')
+    with page.expect_response(origin + '/control/api/save', timeout=10000) as saved:
+        form.get_by_role('button', name='导入', exact=True).click(timeout=5000)
+    form.wait_for(state='hidden', timeout=5000)
+    require(saved.value.ok and saved.value.json().get('ok'), 'Import did not persist.')
+    page.get_by_test_id('host-resource').get_by_role('button', name=source.name, exact=True).wait_for(timeout=5000)
+    copies = list(outbox.rglob(source.name))
+    require(len(copies) == 1 and copies[0].read_bytes() == source.read_bytes() == contents,
+            'Native file drop contents mismatch.')
+    evidence['fileDrop'] = {'input': 'Shell IDataObject / DoDragDrop', 'confirmedCopyBytes': len(contents)}
+    print('Native file drop:', json.dumps(evidence['fileDrop']), flush=True)
+
+
+def check_management(proc, pair, page, origin, receipt, evidence):
+    # Exercise the actual target=_blank link. Capture neither credentials nor
+    # browser UI. A successful ShellExecute is not proof of browser rendering.
+    page.get_by_role('button', name='设置', exact=True).click(timeout=5000)
+    form = page.get_by_role('dialog', name='设置', exact=True)
+    form.get_by_role('button', name='访问方式', exact=True).click(timeout=5000)
+    form.get_by_role('radio', name='账号登录', exact=True).locator('..').click(timeout=5000)
+    form.get_by_role('switch', name='允许浏览器登录管理员账号', exact=True).check(timeout=5000)
+    form.get_by_label('管理员密码', exact=True).fill(secrets.token_hex(24), timeout=5000)
+    form.get_by_role('button', name='网络', exact=True).click(timeout=5000)
+    form.get_by_role('switch', name='自动选择网络', exact=True).uncheck(timeout=5000)
+    form.get_by_label('本机 IP 地址', exact=True).fill('127.0.0.1', timeout=5000)
+    with page.expect_response(origin + '/control/api/save', timeout=10000) as saved:
+        form.get_by_role('button', name='保存设置', exact=True).click(timeout=5000)
+    form.wait_for(state='hidden', timeout=5000)
+    with page.expect_response(origin + '/control/api/state', timeout=15000) as poll:
+        pass
+    state = poll.value.json()
+    settings = state['settings']
+    require(saved.value.ok and not state['running'] and not state['stopping'] and settings['access'] == 'accounts'
+            and settings['remoteAdmin'] and not settings['autoHost'] and settings['host'] == '127.0.0.1'
+            and control_origin(proc) == origin, 'Refusing non-loopback management check.')
+    service = f"http://127.0.0.1:{settings['port']}/"
+    start_button(page).click(timeout=5000)
+    link = page.get_by_role('link', name='打开管理', exact=True)
+    link.wait_for(timeout=10000)
+    require(link.evaluate('a => a.href') == service and not receipt.exists(), 'Unexpected management link.')
+    document = page.evaluate_handle('document')
+    link.click(timeout=5000, no_wait_after=True)
+    wait_for(proc, lambda: receipt.exists() and receipt.stat().st_size, 'management handoff', timeout=15)
+    page.get_by_role('button', name='停止共享', exact=True).click(timeout=5000)
+    start_button(page).wait_for(timeout=10000)
+    require(receipt.read_text('ascii').splitlines() == [hashlib.sha256(service.encode()).hexdigest() + ' true']
+            and document.evaluate('original => original === document') and page.context.pages == [page]
+            and windows(proc) == pair and control_origin(proc) == origin, 'Management handoff or window continuity failed.')
+    document.dispose()
+    evidence['management'] = {'shellExecute': True, 'matchingHandoffs': 1, 'sameWindowAndDocument': True, 'stopped': True}
+    print('Management link:', json.dumps(evidence['management']), flush=True)
+
+
 def measure_loopback(exe, data, output, playwright, evidence):
-    # New, empty smoke profile only. Only a masked folder dialog may be saved;
-    # no direct API calls or credentials.
+    # New, empty smoke profile only. Never capture the account credentials.
     data.mkdir()
-    proc = subprocess.Popen([exe, '-data', data], env=dict(os.environ, FTD_SMOKE_DIRECTORY='1'), stdin=subprocess.DEVNULL,
+    receipt = data.parent / 'open-receipt'
+    env = dict(os.environ, FTD_SMOKE_DIRECTORY='1', FTD_SMOKE_OPEN_RECEIPT=str(receipt))
+    proc = subprocess.Popen([exe, '-data', data], env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         pair = wait_for(proc, lambda: windows(proc), 'interaction HWNDs', 45)
@@ -1811,10 +1890,17 @@ def measure_loopback(exe, data, output, playwright, evidence):
             (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
         print('Loopback button timing:', json.dumps(timing), flush=True)
         check_inbox(proc, page, origin, data, state, output, evidence)
-        check_directory_drop(page, origin, data, settings['resources'], output, evidence)
-        check_send_file(exe, proc, pair, page, origin, data, settings['resources'], output, evidence)
+        try:
+            check_directory_drop(proc, pair[0], page, origin, data, settings['resources'], output, evidence)
+            check_send_file(exe, proc, pair, page, origin, data, settings['resources'], output, evidence)
+            check_shell_file(proc, pair[0], page, origin, data, evidence)
+        finally:
+            if proc.poll() is None and not page.get_by_role('dialog').count():
+                check_management(proc, pair, page, origin, receipt, evidence)
+        require('management' in evidence, 'No management handoff result.')
         quit_from_tray(proc, pair)
     finally:
+        (output / 'scales.json').write_text(json.dumps(evidence, indent=2), encoding='utf-8')
         if proc.poll() is None:
             proc.kill()
             proc.wait()

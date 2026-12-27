@@ -29,6 +29,8 @@ def matrix():
         ]
     if os.environ["WINDOWS_ARM64"] == "true":
         targets.append(("windows-11-arm", "windows", "arm64"))
+    if os.environ.get("WINDOWS_ONLY") == "true":
+        targets = [entry for entry in targets if entry[1] == "windows"]
     entries = []
     for runner, system, arch in targets:
         sign = (system == "windows" and os.environ["SIGN_WINDOWS"] == "true") or (
