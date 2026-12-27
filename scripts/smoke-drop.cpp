@@ -43,7 +43,13 @@ static DWORD WINAPI driveMouse(void *) {
         if (!SetCursorPos(p.x, p.y)) break;
         ++moves;
     }
-    const bool released = button(MOUSEEVENTF_LEFTUP);
+    // The STA cannot do its cleanup while DoDragDrop still sees the button
+    // pressed. Retry here on a transient SendInput failure, not on a drop.
+    bool released = button(MOUSEEVENTF_LEFTUP);
+    for (int retry = 0; !released && retry < 3; ++retry) {
+        Sleep(30);
+        released = button(MOUSEEVENTF_LEFTUP);
+    }
     std::printf("Shell gesture entered=%d moves=%u accepted=%d dropping=%d released=%d\n",
                 entered.load(), moves, accepted.load(), dropping.load(), released);
     std::fflush(stdout);
